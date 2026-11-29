@@ -23,7 +23,7 @@ TASK = (
 )
 
 
-def read_pages(paths):
+def read_pages(paths, *, include_translation=False):
     from manga_translator.utils.path_manager import find_json_path
 
     result = {}
@@ -47,8 +47,15 @@ def read_pages(paths):
         regions = entry.get("regions")
         if not isinstance(regions, list):
             continue
-        lines = [row["text"].replace("[BR]", " ").strip() for row in regions
-                 if isinstance(row, dict) and isinstance(row.get("text"), str)]
+        lines = []
+        for row in regions:
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                continue
+            source_text = row["text"].replace("[BR]", " ").strip()
+            translated = row.get("translation")
+            if source_text and include_translation and isinstance(translated, str) and translated.strip():
+                source_text += "\n→ " + translated.replace("[BR]", " ").strip()
+            lines.append(source_text)
         block = "\n".join(line for line in lines if line)[:1800]
         if block.strip():
             result[index] = block

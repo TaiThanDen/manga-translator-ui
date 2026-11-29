@@ -44,7 +44,7 @@ def handle(caller):
     if not 0 < length <= 65536:
         raise ValueError("Yêu cầu vượt giới hạn kích thước.")
     request = json.loads(sys.stdin.buffer.read(length))
-    if request.get("kind") not in ("title", "chapter"):
+    if request.get("kind") not in ("title", "chapter", "pair"):
         raise ValueError("Chỉ nhận link truyện hoặc chapter MangaDex.")
     python = RUNTIME / ".venv/bin/python"
     if not python.is_file():

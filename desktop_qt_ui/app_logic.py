@@ -1915,7 +1915,7 @@ class MainAppLogic(QObject):
             generate_and_export=False, colorize_only=False, upscale_only=False,
             inpaint_only=False, save_to_source_dir=False, replace_translation=False,
             export_from_local_json=False, export_editable_psd=False, psd_script_only=False,
-            save_text=reference, overwrite=False, format="png",
+            save_text=True, overwrite=False, format="png",
         )
         self._stop_requested = False
         return self._start_translation_worker(paths, task, source_map={}) is not False

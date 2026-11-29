@@ -4,12 +4,11 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-from uuid import uuid4
 
 from PyQt6.QtCore import QEvent, QSettings, QSize, QTimer, Qt
 from PyQt6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
-    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QListWidgetItem, QMessageBox,
+    QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QListWidgetItem, QMessageBox,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
@@ -19,9 +18,10 @@ from qfluentwidgets import (
 )
 
 from desktop_qt_ui.mangat_store import (
-    ROOT, URL, MangaDex, database, eligible_memory, enqueue, order,
+    ROOT, URL, MangaDex, database, enqueue, order,
 )
 from desktop_qt_ui.mangat_memory import SUPPORTED, extract as extract_memory, read_pages, sample_pages
+from desktop_qt_ui import mangat_continuation as continuation
 from desktop_qt_ui.ui.mangat_reader_strip import ReaderStrip, fit_size, page_size, read_pixmap
 
 
@@ -86,6 +86,9 @@ class Library(QWidget):
         self.analysis_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mangat-memory")
         self.job = self.future = self.active_translation = None
         self.analysis_future = self.reference_scan = None
+        self.continuation_job = None
+        self.memory_revision = None
+        self.last_preview = None
         self.chapter_id = self.work_id = self.memory_id = None
         self.index = 0
         self.pages = []
@@ -105,6 +108,7 @@ class Library(QWidget):
         self.url.returnPressed.connect(self.import_url)
         bar.addWidget(self.url, 1)
         button("Nhập link", self.import_url, bar, primary=True)
+        button("Nhập cặp Anh–Việt", self.import_pair, bar)
         button("Hàng đợi", self.show_inbox, bar)
         layout.addLayout(bar)
         layout.addWidget(self.status)
@@ -249,6 +253,11 @@ class Library(QWidget):
         self.cancel_button = button("Dừng", self.cancel_task, translation)
         self.cancel_button.setEnabled(False)
         tools.addLayout(translation)
+        self.preview_button = button("Dịch thử trang · Gemini", self.preview_page, tools)
+        self.paired_button = button("Rút ngữ cảnh từ cặp ảnh", self.analyze_pair, tools)
+        self.paired_button.hide()
+        self.paired_manual = button("Chọn trang đối chiếu", self.pick_pair_pages, tools)
+        self.paired_manual.hide()
         if hasattr(self.window, "_switch_main_page"):
             button("Cấu hình API", lambda: self.window._switch_main_page("env"), tools)
         self.ocr_button = button("OCR bản tham khảo", self.ocr_reference, tools)
@@ -312,6 +321,7 @@ class Library(QWidget):
         actions = QHBoxLayout()
         button("Mục mới", self.new_memory, actions)
         button("Lưu ngữ cảnh", self.save_memory, actions)
+        button("Thử lại bộ nhớ chương", self.retry_memory, actions)
         layout.addLayout(actions)
         self.tabs.addTab(page, "Ngữ cảnh")
 
@@ -351,6 +361,133 @@ class Library(QWidget):
         self.queue(*match.groups())
         self.url.clear()
 
+    def import_pair(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Nhập cặp bản Anh và Việt")
+        layout = QFormLayout(dialog)
+        english, vietnamese = LineEdit(), LineEdit()
+        if self.reader_row and self.reader_row["language"] == "en":
+            english.setText(f"https://mangadex.org/chapter/{self.chapter_id}")
+        layout.addRow("Link chương bản Anh", english)
+        layout.addRow("Link cùng chương bản Việt", vietnamese)
+        actions = QHBoxLayout()
+        button("Nhập", dialog.accept, actions, primary=True)
+        button("Hủy", dialog.reject, actions)
+        layout.addRow(actions)
+        if not dialog.exec():
+            return
+        source, reference = (URL.fullmatch(field.text().strip()) for field in (english, vietnamese))
+        if not source or not reference or source[1] != "chapter" or reference[1] != "chapter":
+            self.status.setText("Nhập hai link chapter MangaDex.")
+            return
+        self.queue("pair", source[2], "translate", {"reference": reference[2]})
+
+    def start_continuation_job(self, kind, function, *args):
+        if self.continuation_job:
+            self.status.setText("Đang có một tác vụ Gemini trong Thư viện.")
+            return False
+        self.continuation_job = kind, self.analysis_executor.submit(function, *args)
+        return True
+
+    def preview_page(self, *, with_context=True):
+        if not self.pages:
+            return
+        language, chapter = self.target.currentData(), self.chapter_id
+        context = continuation.continuation_context(chapter, language) if with_context else []
+        if self.start_continuation_job("preview", continuation.preview,
+                                       chapter, self.index + 1, self.pages[self.index], language, context):
+            self.status.setText(f"Gemini đang dịch thử trang {self.index + 1}…")
+
+    def analyze_pair(self, *, selected=None):
+        with database() as db:
+            pair = db.execute("SELECT source,reference FROM edition_pairs WHERE source=? OR reference=?",
+                              (self.chapter_id, self.chapter_id)).fetchone()
+        if pair and self.start_continuation_job("pair", continuation.compare, *pair, selected):
+            self.status.setText("Gemini đang đọc các cặp ảnh đã khớp từ hai bản…")
+
+    def pick_pair_pages(self):
+        raw, accepted = QInputDialog.getText(
+            self, "Cặp trang Anh–Việt", "Nhập tối đa 3 cặp, ví dụ 25:24, 26:25 (Anh:Việt)."
+        )
+        if not accepted:
+            return
+        try:
+            pairs = [tuple(int(value.strip()) for value in part.split(":")) for part in raw.split(",")]
+            if not 1 <= len(pairs) <= 3 or any(len(pair) != 2 or min(pair) <= 0 for pair in pairs):
+                raise ValueError
+        except ValueError:
+            self.status.setText("Nhập số trang theo mẫu 25:24, 26:25.")
+            return
+        self.analyze_pair(selected=pairs)
+
+    def show_preview(self, result):
+        self.last_preview = result
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Dịch thử · Trang {result['page']}")
+        dialog.resize(640, 540)
+        layout = QVBoxLayout(dialog)
+        text = TextEdit()
+        text.setReadOnly(True)
+        text.setPlainText("\n\n".join(
+            line["source"] + "\n" + line["translation"] for line in result["lines"]
+        ))
+        layout.addWidget(text)
+        button("Đóng", dialog.accept, layout)
+        self.preview_dialog = dialog
+        dialog.open()
+
+    def poll_continuation(self):
+        if not self.continuation_job:
+            with database() as db:
+                job = db.execute("SELECT * FROM chapter_memory_jobs WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
+            if job and self.start_continuation_job(
+                "memory", continuation.publish_chapter, job["chapter"], job["target"],
+                json.loads(job["paths"]), job["revision"]
+            ):
+                self.memory_revision = job["revision"]
+            return
+        if not self.continuation_job[1].done():
+            return
+        kind, future = self.continuation_job
+        self.continuation_job = None
+        try:
+            result = future.result()
+        except ValueError as error:
+            self.finish_memory_job("failed")
+            self.status.setText(str(error) if len(str(error)) < 250 else "Không đọc được phản hồi Gemini.")
+            return
+        except Exception as error:
+            self.finish_memory_job("failed")
+            self.status.setText(f"Tác vụ Gemini chưa hoàn thành ({type(error).__name__}).")
+            return
+        if kind == "preview":
+            self.status.setText("Đã lưu bản dịch thử dạng văn bản.")
+            self.show_preview(result)
+        elif kind == "pair":
+            count = sum(note.get("evidence") == "image_ocr" for note in result)
+            self.status.setText(f"Đối chiếu ảnh: {count}/{len(result)} câu trích khớp OCR. "
+                                "Chỉ các mục đã đối chiếu được đưa vào ngữ cảnh.")
+        else:
+            self.finish_memory_job("done" if result else "failed")
+            self.status.setText("Đã cập nhật bộ nhớ chương." if result else "Chưa có đủ chữ để cập nhật bộ nhớ.")
+
+    def finish_memory_job(self, state):
+        if self.memory_revision:
+            with database() as db:
+                db.execute("UPDATE chapter_memory_jobs SET state=? WHERE revision=?",
+                           (state, self.memory_revision))
+            self.memory_revision = None
+
+    def retry_memory(self):
+        if not self.work_id:
+            return
+        with database() as db:
+            cursor = db.execute("""
+                UPDATE chapter_memory_jobs SET state='pending' WHERE state='failed'
+                  AND chapter IN (SELECT id FROM chapters WHERE work=?)
+            """, (self.work_id,))
+        self.status.setText(f"Đã đưa {cursor.rowcount} tác vụ cập nhật bộ nhớ về hàng đợi.")
+
     def queue(self, *args):
         try:
             enqueue(*args)
@@ -374,6 +511,7 @@ class Library(QWidget):
         dialog.exec()
 
     def poll(self):
+        self.poll_continuation()
         if self.analysis_future and self.analysis_future.done():
             future, self.analysis_future = self.analysis_future, None
             self.extract_button.setEnabled(True)
@@ -391,10 +529,23 @@ class Library(QWidget):
                 self.progress.setValue(int(state.get_translation_progress()))
             else:
                 self.status.setText(state.get_status_message())
+                chapter, language, indices, output = self.active_translation
                 self.active_translation = None
                 self.cancel_button.setEnabled(False)
                 self.progress.hide()
                 self.refresh_versions()
+                if language and indices and self.logic.config_service.get_config().translator.translator in (
+                    "gemini", "gemini_hq"
+                ):
+                    with database() as db:
+                        written = db.execute("SELECT path FROM translations WHERE chapter=? AND language=?",
+                                             (chapter, language)).fetchall()
+                    completed = sum(Path(r[0]).is_relative_to(output) and Path(r[0]).is_file() for r in written)
+                    if completed == len(indices):
+                        with database() as db:
+                            db.execute("""INSERT OR IGNORE INTO chapter_memory_jobs
+                                (revision,chapter,target,paths) VALUES(?,?,?,?)""",
+                                (output.name, chapter, language, json.dumps(list(indices))))
                 if self.reference_scan:
                     chapter, target, paths, config = self.reference_scan
                     self.reference_scan = None
@@ -414,7 +565,7 @@ class Library(QWidget):
             self.status.setText(error or "Đã nhập vào thư viện MangaT.")
             if work:
                 self.refresh_works(work)
-                if job["kind"] == "chapter" and job["role"] == "translate":
+                if job["kind"] in ("chapter", "pair") and job["role"] == "translate":
                     self.open_chapter(job["item"])
                 elif job["kind"] == "catalog" and self.reader_row and self.reader_row["work"] == work:
                     self.refresh_reader_chapters()
@@ -543,6 +694,11 @@ class Library(QWidget):
             return False
         self.chapter_id, self.pages = item, pages
         self.reader_row = dict(row)
+        with database() as db:
+            has_pair = db.execute("SELECT 1 FROM edition_pairs WHERE source=? OR reference=?",
+                                  (item, item)).fetchone()
+        self.paired_button.setVisible(bool(has_pair))
+        self.paired_manual.setVisible(bool(has_pair))
         self.settings.setValue(f"lastRead/{row['work']}", item)
         if self.work_id == row["work"]:
             self.resume_button.setEnabled(True)
@@ -645,6 +801,7 @@ class Library(QWidget):
 
     def show_page(self, index, *, jump=True):
         self.translate_button.setEnabled(bool(self.pages))
+        self.preview_button.setEnabled(bool(self.pages))
         self.previous.setEnabled(bool(self.pages))
         self.next.setEnabled(bool(self.pages))
         if not 0 <= index < len(self.pages):
@@ -726,14 +883,8 @@ class Library(QWidget):
         if not self.pages:
             return
         language, chapter = self.target.currentData(), self.chapter_id
-        with database() as db:
-            row = db.execute("SELECT work,number FROM chapters WHERE id=?", (chapter,)).fetchone()
-            memory = eligible_memory(db, row["work"], row["number"], language)
-        selected = [entry for entry in memory if entry["kind"] != "short"][:18]
-        selected.extend([entry for entry in memory if entry["kind"] == "short"][:3])
-        context = [{key: row[key] for key in ("kind", "subject", "value", "known_from")}
-                   for row in selected]
-        output = ROOT / "translations" / chapter / language / uuid4().hex
+        context = continuation.continuation_context(chapter, language)
+        output = ROOT / "translations" / chapter / language / continuation.snapshot(chapter, language, context)
         mode = self.logic.config_service.get_config().translator.translator
         if mode in {"none", "original"}:
             self.status.setText("Chọn translator trong cài đặt app để dịch chương.")
