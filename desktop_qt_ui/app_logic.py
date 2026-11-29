@@ -1844,7 +1844,7 @@ class MainAppLogic(QObject):
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(None, "扫描失败", f"扫描文件时出错:\n{error_msg}")
 
-    def _start_translation_worker(self, files_to_process, task_config):
+    def _start_translation_worker(self, files_to_process, task_config, *, source_map=None):
         """启动翻译工作线程（内部方法，由扫描完成后调用）"""
         self.saved_files_count = 0
         self.completed_output_sources.clear()
@@ -1860,7 +1860,7 @@ class MainAppLogic(QObject):
             config_dict=task_config,
             output_folder=task_config.get("app", {}).get("last_output_path", ""),
             root_dir=self.config_service.root_dir,
-            file_to_folder_map=self.file_to_folder_map.copy(),
+            file_to_folder_map=self.file_to_folder_map.copy() if source_map is None else source_map,
             finished_callback=lambda results: self.on_task_finished(results, task_id),
             error_callback=lambda error: self.on_task_error(error, task_id),
             progress_callback=lambda current, total, message: self.on_task_progress(
@@ -1880,11 +1880,45 @@ class MainAppLogic(QObject):
             self.state_manager.set_translating(False)
             self.state_manager.set_status_message("任务启动失败")
             self._ui_log(f"Failed to start translation task: {exc}", "ERROR")
-            return
+            return False
 
         self._ui_log(f"Translation task started (task ID: {task_id})")
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在翻译...")
+
+    def start_library_translation(self, paths, output, language, context, *, reference=False):
+        from PyQt6.QtWidgets import QMessageBox
+
+        if self.state_manager.is_translating() or any(
+            future is not None and not future.done()
+            for future in (self._scan_future, self._translate_future, self._cleanup_future)
+        ):
+            QMessageBox.information(self.main_view, "MangaT", "Một tác vụ đang chạy. Hãy thử lại khi hoàn tất.")
+            return False
+        if not paths or not all(os.path.isfile(path) for path in paths):
+            return False
+        self.main_view._flush_all_pending_env_vars(wait=False)
+        config = self.config_service.get_config()
+        if not reference and not self._validate_runtime_api_requirements(config):
+            return False
+        if not self.config_service.flush_pending_writes():
+            QMessageBox.warning(self.main_view, "MangaT", "Không lưu được cài đặt dịch.")
+            return False
+        os.makedirs(output, exist_ok=True)
+        task = config.model_dump()
+        task["app"]["last_output_path"] = output
+        task["translator"].update(target_lang=language, mangat_context=context, extract_glossary=False)
+        if reference:
+            task["translator"]["translator"] = "none"
+        task["cli"].update(
+            template=reference, load_text=False, translate_json_only=False,
+            generate_and_export=False, colorize_only=False, upscale_only=False,
+            inpaint_only=False, save_to_source_dir=False, replace_translation=False,
+            export_from_local_json=False, export_editable_psd=False, psd_script_only=False,
+            save_text=reference, overwrite=False, format="png",
+        )
+        self._stop_requested = False
+        return self._start_translation_worker(paths, task, source_map={}) is not False
 
     def start_backend_task(self):
         """

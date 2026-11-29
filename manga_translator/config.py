@@ -265,6 +265,7 @@ class UpscaleConfig(BaseModel):
     """Tile size for Real-CUGAN upscaling (default: 400, 0 = process full image without tiling)"""
 
 class TranslatorConfig(BaseModel):
+    mangat_context: list[dict[str, str]] = Field(default_factory=list)
     translator: Translator = Translator.openai_hq
     """Language translator to use"""
     target_lang: str = 'ENG' #todo: validate VALID_LANGUAGES #todo: convert to enum

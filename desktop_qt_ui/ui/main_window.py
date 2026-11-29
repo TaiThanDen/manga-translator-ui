@@ -134,6 +134,9 @@ class MainWindow(FluentWindow):
         self.stacked_widget = self.stackedWidget
         self._main_navigation_items = {}
         self._register_main_interfaces()
+        from desktop_qt_ui.ui.mangat_library import Library
+        self.mangat_library = Library(self)
+        self.addSubInterface(self.mangat_library, FIF.LIBRARY, "Thư viện MangaT")
         self._ensure_editor_initialized()
         self.stacked_widget.currentChanged.connect(self._on_fluent_page_changed)
 

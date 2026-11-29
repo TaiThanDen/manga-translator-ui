@@ -270,6 +270,18 @@ def main():
     """
     应用主入口
     """
+    if sys.platform.startswith("linux"):
+        import fcntl
+        from desktop_qt_ui.mangat_store import ROOT
+
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Keep the descriptor alive for the lifetime of the Qt event loop.
+        library_lock = (ROOT / "app.lock").open("a")
+        try:
+            fcntl.flock(library_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
     # --- 日志配置：所有格式化/控制台/文件/recent 写入都在监听线程 ---
     import atexit
     from services.log_service import configure_queue_logging, shutdown_queue_logging
