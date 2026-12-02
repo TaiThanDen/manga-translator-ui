@@ -8,13 +8,13 @@ from pathlib import Path
 from PyQt6.QtCore import QEvent, QSettings, QSize, QTimer, Qt
 from PyQt6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
-    QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QListWidgetItem, QMessageBox,
+    QDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QListWidgetItem, QMessageBox,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, ComboBox, LineEdit, ListWidget, Pivot,
+    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon, LineEdit, ListWidget, Pivot,
     PrimaryPushButton, ProgressBar, PushButton, ScrollArea, Slider, SubtitleLabel, TextEdit,
-    isDarkTheme, qconfig,
+    ToolButton, isDarkTheme, qconfig,
 )
 
 from desktop_qt_ui.mangat_store import (
@@ -22,7 +22,8 @@ from desktop_qt_ui.mangat_store import (
 )
 from desktop_qt_ui.mangat_memory import SUPPORTED, extract as extract_memory, read_pages, sample_pages
 from desktop_qt_ui import mangat_continuation as continuation
-from desktop_qt_ui.ui.mangat_reader_strip import ReaderStrip, fit_size, page_size, read_pixmap
+from desktop_qt_ui.ui import mangat_reader_state as reader_state
+from desktop_qt_ui.ui.mangat_reader_strip import ReaderStrip, fit_size, page_size, read_pixmap, read_spread
 
 
 KINDS = {
@@ -167,12 +168,19 @@ class Library(QWidget):
         page = self.reader_page
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        bar = QHBoxLayout()
+        self.reader_header = QWidget()
+        bar = QHBoxLayout(self.reader_header)
+        bar.setContentsMargins(0, 0, 0, 0)
         button("‹ Thư viện", lambda: self.tabs.setCurrentIndex(0), bar)
         self.reader_heading = label("Chọn một chương từ Thư viện.", SubtitleLabel)
         bar.addWidget(self.reader_heading, 1)
         button("Tùy chọn đọc", self.toggle_reader_tools, bar)
-        layout.addLayout(bar)
+        layout.addWidget(self.reader_header)
+        reopen_row = QHBoxLayout()
+        reopen_row.addStretch(1)
+        self.reader_reopen = button("Mở bảng đọc", self.toggle_reader_tools, reopen_row)
+        self.reader_reopen.setToolTip("Phím M hoặc F")
+        layout.addLayout(reopen_row)
         body = QHBoxLayout()
         self.surface = QStackedWidget()
         self.surface.setObjectName("mangatReaderSurface")
@@ -188,10 +196,15 @@ class Library(QWidget):
         body.addWidget(self.surface, 1)
         for viewport in (self.scroll.viewport(), self.strip.viewport()):
             viewport.installEventFilter(self)
-        self.reader_tools = CardWidget(self)
-        self.reader_tools.setMinimumWidth(246)
-        self.reader_tools.setMaximumWidth(282)
-        tools = QVBoxLayout(self.reader_tools)
+        self.reader_tools = ScrollArea(page)
+        self.reader_tools.setFrameShape(QFrame.Shape.NoFrame)
+        self.reader_tools.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.reader_tools.setWidgetResizable(True)
+        self.reader_tools.setMinimumWidth(260)
+        self.reader_tools.setMaximumWidth(304)
+        sidebar = CardWidget()
+        self.reader_tools.setWidget(sidebar)
+        tools = QVBoxLayout(sidebar)
         tools.setContentsMargins(12, 12, 12, 12)
         body.addWidget(self.reader_tools)
         layout.addLayout(body, 1)
@@ -201,45 +214,61 @@ class Library(QWidget):
         self.reading_progress.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.reading_progress.valueChanged.connect(self.seek_page)
         layout.addWidget(self.reading_progress)
+        self.reading_lightbar = ProgressBar()
+        self.reading_lightbar.setFixedHeight(4)
+        self.reading_lightbar.setRange(0, 1)
+        self.reading_lightbar.setAccessibleName("Tiến độ đọc trong chương")
+        layout.addWidget(self.reading_lightbar)
 
-        tools.addWidget(label("Điều hướng", SubtitleLabel))
+        sidebar_header = QHBoxLayout()
+        sidebar_header.addWidget(label("Điều hướng", SubtitleLabel), 1)
+        close_tools = button("×", self.toggle_reader_tools, sidebar_header)
+        close_tools.setFixedWidth(32)
+        close_tools.setAccessibleName("Đóng bảng đọc")
+        close_tools.setToolTip("Đóng bảng đọc · M hoặc F")
+        tools.addLayout(sidebar_header)
         self.reader_book = label("", CaptionLabel)
         tools.addWidget(self.reader_book)
         chapters = QHBoxLayout()
-        button("‹", lambda: self.move_chapter(-1), chapters).setToolTip("Chương trước · [")
+        chapter_previous = button("‹", lambda: self.move_chapter(-1), chapters)
         self.chapter_picker = ReaderCombo()
+        self.chapter_picker.setAccessibleName("Chọn chương")
         self.chapter_picker.currentIndexChanged.connect(self.pick_chapter)
         chapters.addWidget(self.chapter_picker, 1)
-        button("›", lambda: self.move_chapter(1), chapters).setToolTip("Chương sau · ]")
+        chapter_next = button("›", lambda: self.move_chapter(1), chapters)
         tools.addLayout(chapters)
         controls = QHBoxLayout()
         self.previous = button("‹", lambda: self.move_page(-1), controls)
         self.page_picker = ReaderCombo()
+        self.page_picker.setAccessibleName("Chọn trang")
         self.page_picker.currentIndexChanged.connect(self.pick_page)
         controls.addWidget(self.page_picker, 1)
         self.next = button("›", lambda: self.move_page(1), controls)
+        for control, name, hint in (
+            (chapter_previous, "Chương trước", "["), (chapter_next, "Chương sau", "]"),
+            (self.previous, "Trang trước", "Page Up"), (self.next, "Trang sau", "Page Down"),
+        ):
+            control.setFixedWidth(32)
+            control.setAccessibleName(name)
+            control.setToolTip(f"{name} · {hint}")
         tools.addLayout(controls)
         self.page_count = label("", CaptionLabel)
         tools.addWidget(self.page_count)
 
         tools.addWidget(label("Hiển thị", SubtitleLabel))
-        options = QGridLayout()
-        self.mode = self.reader_option(options, 0, "Kiểu đọc", "mode", [
-            ("Một trang", "single"), ("Cuộn dọc", "vertical"), ("Cuộn ngang", "horizontal"),
-        ])
-        self.fit = self.reader_option(options, 1, "Khung ảnh", "fit", [
-            ("Vừa màn hình", "both"), ("Vừa chiều rộng", "width"),
-            ("Vừa chiều cao", "height"), ("Tỷ lệ gốc", "actual"),
-        ])
-        self.direction = self.reader_option(options, 2, "Chiều đọc", "direction", [
-            ("Trái sang phải", "ltr"), ("Phải sang trái", "rtl"),
-        ])
-        tools.addLayout(options)
+        self.build_reader_settings()
+        self.reader_quick_option(tools, self.mode, "Kiểu đọc")
+        self.spread_quick = self.reader_quick_option(tools, self.spread, "Ghép trang đôi", shortcut="O")
+        self.reader_quick_option(tools, self.fit, "Khung ảnh", shortcut="I", settings_tab=1)
+        self.reader_quick_option(tools, self.direction, "Chiều đọc")
+        self.reader_quick_option(tools, self.header_mode, "Thanh tiêu đề", shortcut="H")
+        self.reader_quick_option(tools, self.progress_mode, "Tiến độ", settings_tab=0)
+        button("Cài đặt đọc…", lambda: self.open_reader_settings(), tools)
+        tools.addWidget(label("Bản dịch", SubtitleLabel))
         self.version = ReaderCombo()
+        self.version.setAccessibleName("Lớp hiển thị")
         self.version.currentIndexChanged.connect(self.render_page)
         tools.addWidget(self.version)
-        tools.addWidget(label("← / → hoặc A / D · Lật trang\n[ / ] · Đổi chương\nHome / End · Đầu / cuối chương\nF · Ẩn / hiện bảng đọc", CaptionLabel))
-        tools.addWidget(label("Bản dịch", SubtitleLabel))
         self.target = ReaderCombo()
         from manga_translator.translators.common import VALID_LANGUAGES
         codes = dict(LANGUAGES)
@@ -271,6 +300,7 @@ class Library(QWidget):
         self.extract_button.setVisible(False)
         tools.addStretch()
         self.tabs.addTab(page, "Đọc")
+        self.apply_chrome()
         page.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         for key, action in (
             ("Left", lambda: self.key_page(-1)), ("A", lambda: self.key_page(-1)),
@@ -279,12 +309,110 @@ class Library(QWidget):
             ("Home", lambda: self.show_page(0)), ("End", lambda: self.show_page(len(self.pages) - 1)),
             ("[", lambda: self.move_chapter(-1)), ("]", lambda: self.move_chapter(1)),
             ("Ctrl+Left", lambda: self.move_chapter(-1)), ("Ctrl+Right", lambda: self.move_chapter(1)),
-            ("F", self.toggle_reader_tools),
+            ("F", self.toggle_reader_tools), ("M", self.toggle_reader_tools),
+            ("H", self.toggle_header), ("I", lambda: self.cycle_reader_option(self.fit)),
+            ("O", self.toggle_spread_offset),
         ):
             shortcut = QShortcut(QKeySequence(key), page)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(action)
         self.show_page(0)
+
+    def build_reader_settings(self):
+        self.reader_settings = QDialog(self.reader_page)
+        self.reader_settings.setWindowTitle("Cài đặt đọc")
+        self.reader_settings.resize(480, 350)
+        layout = QVBoxLayout(self.reader_settings)
+        self.reader_settings_tabs = LibraryTabs()
+        layout.addWidget(self.reader_settings_tabs, 1)
+
+        page_layout = QWidget()
+        options = QFormLayout(page_layout)
+        self.mode = self.reader_option(options, "Kiểu đọc", "mode", [
+            ("Một trang", "single"), ("Hai trang", "double"),
+            ("Cuộn dọc", "vertical"), ("Cuộn ngang", "horizontal"),
+        ])
+        self.direction = self.reader_option(options, "Chiều đọc", "direction", [
+            ("Trái sang phải", "ltr"), ("Phải sang trái", "rtl"),
+        ])
+        self.spread = self.reader_option(options, "Ghép trang đôi", "spread", [
+            ("Ghép từ trang 1", "plain"), ("Bìa đứng riêng", "offset"),
+        ])
+        self.header_mode = self.reader_option(options, "Thanh tiêu đề", "header", [
+            ("Hiện tiêu đề", "show"), ("Ẩn tiêu đề", "hide"),
+        ])
+        self.progress_mode = self.reader_option(options, "Thanh tiến độ", "progress", [
+            ("Thanh kéo tiến độ", "show"), ("Vạch tiến độ", "light"), ("Ẩn tiến độ", "hide"),
+        ])
+        self.reader_settings_tabs.addTab(page_layout, "Bố cục")
+
+        fit_page = QWidget()
+        self.fit = self.reader_option(QFormLayout(fit_page), "Khung ảnh", "fit", [
+            ("Vừa màn hình", "both"), ("Vừa chiều rộng", "width"),
+            ("Vừa chiều cao", "height"), ("Tỷ lệ gốc", "actual"),
+        ])
+        self.reader_settings_tabs.addTab(fit_page, "Ảnh")
+
+        key_page = QWidget()
+        keys = QFormLayout(key_page)
+        for key, action in (
+            ("← / → hoặc A / D", "Lật theo chiều đọc"),
+            ("Page Up / Page Down", "Trang trước / sau"),
+            ("Home / End", "Đầu / cuối chương"),
+            ("[ / ] hoặc Ctrl + ← / →", "Chương trước / sau"),
+            ("M hoặc F", "Ẩn / hiện bảng đọc"),
+            ("H", "Ẩn / hiện thanh tiêu đề"),
+            ("I", "Đổi khung ảnh"),
+            ("O", "Đổi cách ghép ở chế độ hai trang"),
+        ):
+            keys.addRow(label(key, CaptionLabel), label(action))
+        self.reader_settings_tabs.addTab(key_page, "Phím tắt")
+
+        behavior = QWidget()
+        self.chapter_boundary = self.reader_option(QFormLayout(behavior), "Khi lật ở cuối chương", "chapterBoundary", [
+            ("Dừng ở trang cuối", "stay"), ("Sang chương sau", "advance"),
+        ])
+        self.reader_settings_tabs.addTab(behavior, "Hành vi")
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        button("Xong", self.reader_settings.accept, actions, primary=True)
+        layout.addLayout(actions)
+
+    def open_reader_settings(self, tab=0):
+        self.reader_settings_tabs.setCurrentIndex(tab)
+        self.reader_settings.open()
+
+    def reader_quick_option(self, tools, combo, title, *, shortcut=None, settings_tab=None):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        control = button("", lambda: self.cycle_reader_option(combo), layout)
+        layout.setStretch(0, 1)
+        control.setToolTip(f"Đổi {title.lower()}" + (f" · {shortcut}" if shortcut else ""))
+
+        def sync(*_):
+            control.setText(combo.currentText())
+            control.setAccessibleName(f"{title}: {combo.currentText()}")
+
+        combo.currentIndexChanged.connect(sync)
+        sync()
+        if settings_tab is not None:
+            gear = ToolButton(FluentIcon.SETTING, row)
+            gear.setFixedSize(32, control.sizeHint().height())
+            gear.setAccessibleName(f"Cài đặt {title.lower()}")
+            gear.setToolTip(gear.accessibleName())
+            gear.clicked.connect(lambda: self.open_reader_settings(settings_tab))
+            layout.addWidget(gear)
+        tools.addWidget(row)
+        return row
+
+    @staticmethod
+    def cycle_reader_option(combo):
+        combo.setCurrentIndex((combo.currentIndex() + 1) % combo.count())
+
+    def toggle_spread_offset(self):
+        if self.mode.currentData() == "double":
+            self.cycle_reader_option(self.spread)
 
     def build_memory(self):
         page = QWidget()
@@ -333,23 +461,59 @@ class Library(QWidget):
         self.strip.viewport().setStyleSheet(style)
         self.strip.background.setStyleSheet(style)
 
-    def reader_option(self, layout, row, title, key, choices):
+    def reader_option(self, layout, title, key, choices):
         combo = ReaderCombo()
+        field_label = label(title, CaptionLabel)
+        field_label.setBuddy(combo)
+        combo.setAccessibleName(title)
         for name, value in choices:
             combo.addItem(name, value)
         saved = self.settings.value(key, choices[0][1])
         combo.setCurrentIndex(max(0, combo.findData(saved)))
         combo.currentIndexChanged.connect(lambda _: self.set_reader_option(key, combo))
-        layout.addWidget(label(title, CaptionLabel), row, 0)
-        layout.addWidget(combo, row, 1)
+        layout.addRow(field_label, combo)
         return combo
 
     def set_reader_option(self, key, combo):
         self.settings.setValue(key, combo.currentData())
-        self.render_page()
+        self.apply_chrome()
+        if key in {"mode", "fit", "direction", "spread"}:
+            self.render_page()
+
+    def apply_chrome(self):
+        show_header = self.header_mode.currentData() == "show"
+        self.reader_header.setVisible(show_header)
+        self.reader_reopen.setVisible(not show_header and self.reader_tools.isHidden())
+        progress = self.progress_mode.currentData()
+        self.reading_progress.setVisible(bool(self.pages) and progress == "show")
+        self.reading_lightbar.setVisible(bool(self.pages) and progress == "light")
+        spread_applicable = self.mode.currentData() == "double"
+        self.spread_quick.setVisible(spread_applicable)
+        self.spread.setEnabled(spread_applicable)
+
+    def toggle_header(self):
+        self.cycle_reader_option(self.header_mode)
+
+    def wide_pages(self):
+        cached = getattr(self, "wide_cache", (None, set()))
+        if cached[0] != self.chapter_id:
+            wide = set()
+            for number, path in enumerate(self.pages):
+                size = page_size(path)
+                if size.width() > size.height():
+                    wide.add(number)
+            cached = (self.chapter_id, wide)
+            self.wide_cache = cached
+        return cached[1]
+
+    def groups(self):
+        return reader_state.spread_groups(
+            len(self.pages), self.mode.currentData() == "double",
+            self.spread.currentData() == "offset", self.wide_pages())
 
     def toggle_reader_tools(self):
         self.reader_tools.setVisible(self.reader_tools.isHidden())
+        self.apply_chrome()
         self.reader_page.setFocus()
         QTimer.singleShot(0, self.render_page)
 
@@ -775,16 +939,20 @@ class Library(QWidget):
                                 else "Chưa có chương sau cùng ngôn ngữ nguồn.")
 
     def key_page(self, direction):
-        if self.direction.currentData() == "rtl" and self.mode.currentData() != "vertical":
-            direction *= -1
-        self.move_page(direction)
+        self.move_page(reader_state.keyboard_step(direction, self.direction.currentData(), self.mode.currentData()))
 
     def move_page(self, step):
-        index = self.index + step
-        if 0 <= index < len(self.pages):
-            self.show_page(index)
-        elif self.pages:
-            self.move_chapter(step)
+        if self.mode.currentData() == "double":
+            plan = reader_state.spread_step(self.groups(), self.index, step)
+        else:
+            plan = reader_state.page_step(self.index, step, len(self.pages))
+        if plan is None:
+            return
+        kind, target = plan
+        if kind == "page":
+            self.show_page(target)
+        elif target > 0 and self.chapter_boundary.currentData() == "advance":
+            self.move_chapter(target)
 
     def pick_page(self, _):
         index = self.page_picker.currentData()
@@ -804,6 +972,7 @@ class Library(QWidget):
         self.preview_button.setEnabled(bool(self.pages))
         self.previous.setEnabled(bool(self.pages))
         self.next.setEnabled(bool(self.pages))
+        self.apply_chrome()
         if not 0 <= index < len(self.pages):
             return
         self.index = index
@@ -814,11 +983,13 @@ class Library(QWidget):
         self.reading_progress.setRange(0, len(self.pages) - 1)
         self.reading_progress.setValue(index)
         self.reading_progress.blockSignals(False)
+        self.reading_lightbar.setRange(0, len(self.pages))
+        self.reading_lightbar.setValue(index + 1)
         with database() as db:
             db.execute("UPDATE chapters SET resume=? WHERE id=?", (index, self.chapter_id))
         self.render_page()
         if jump:
-            if self.mode.currentData() == "single":
+            if self.mode.currentData() in ("single", "double"):
                 self.scroll.verticalScrollBar().setValue(0)
                 self.scroll.horizontalScrollBar().setValue(0)
             else:
@@ -854,18 +1025,29 @@ class Library(QWidget):
             + (" · Đang hiện bản nguồn" if language and self.index not in versions else "")
         )
         mode, fit = self.mode.currentData(), self.fit.currentData()
-        if mode != "single":
+        if mode not in ("single", "double"):
             self.surface.setCurrentWidget(self.strip)
             paths = [versions.get(index, path) for index, path in enumerate(self.pages)]
             self.strip.configure(paths, mode, fit, self.direction.currentData() == "rtl", self.index)
             return
         self.surface.setCurrentWidget(self.scroll)
-        path = versions.get(self.index, self.pages[self.index])
-        size = fit_size(page_size(path), self.scroll.viewport().size(), fit)
-        cache_key = path, size.width(), size.height()
-        if self.image_path == cache_key:
-            return
-        pixmap = read_pixmap(path, size)
+        if mode == "double":
+            groups = self.groups()
+            group = groups[reader_state.spread_index(groups, self.index)]
+            paths = [versions.get(number, self.pages[number]) for number in group]
+            rtl = self.direction.currentData() == "rtl"
+            viewport = self.scroll.viewport().size()
+            cache_key = tuple(paths), viewport.width(), viewport.height(), fit, rtl
+            if self.image_path == cache_key:
+                return
+            pixmap = read_spread(paths, viewport, fit, rtl)
+        else:
+            path = versions.get(self.index, self.pages[self.index])
+            size = fit_size(page_size(path), self.scroll.viewport().size(), fit)
+            cache_key = path, size.width(), size.height()
+            if self.image_path == cache_key:
+                return
+            pixmap = read_pixmap(path, size)
         self.image.setMinimumSize(pixmap.size() if not pixmap.isNull() else QSize(0, 0))
         if pixmap.isNull():
             self.image.setPixmap(QPixmap())

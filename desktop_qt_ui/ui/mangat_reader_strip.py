@@ -1,7 +1,7 @@
 """Lazy page rendering for MangaT's continuous reader."""
 
 from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QImageReader, QPixmap
+from PyQt6.QtGui import QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import QLabel, QBoxLayout, QFrame, QScrollArea, QWidget
 
 
@@ -25,6 +25,25 @@ def fit_size(source, viewport, fit):
              "actual": 1}[fit]
     scale = min(scale, 1, 3000 / max(source.width(), source.height()))
     return QSize(max(1, round(source.width() * scale)), max(1, round(source.height() * scale)))
+
+
+def read_spread(paths, viewport, fit, rtl):
+    """Join one or two pages into one pixmap. Right-to-left puts the first page on the right."""
+    ordered = list(reversed(paths)) if rtl else list(paths)
+    share = QSize(max(100, viewport.width() // max(1, len(ordered))), viewport.height())
+    pixmaps = [read_pixmap(path, fit_size(page_size(path), share, fit)) for path in ordered]
+    pixmaps = [pixmap for pixmap in pixmaps if not pixmap.isNull()]
+    if not pixmaps:
+        return QPixmap()
+    spread = QPixmap(sum(p.width() for p in pixmaps), max(p.height() for p in pixmaps))
+    spread.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(spread)
+    left = 0
+    for pixmap in pixmaps:
+        painter.drawPixmap(left, 0, pixmap)
+        left += pixmap.width()
+    painter.end()
+    return spread
 
 
 class ReaderStrip(QScrollArea):
