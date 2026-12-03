@@ -1,3 +1,5 @@
+> **MangaT fork** · Bản thử nghiệm gồm app Qt, thư viện đọc và tiện ích Chrome gửi chương MangaDex. Xem [giới thiệu MangaT](https://github.com/TaiThanDen/MangaT/blob/main/README.vi.md) và [hướng dẫn cài MangaT trên Linux](https://github.com/TaiThanDen/MangaT/blob/main/docs/INSTALL.md). Các liên kết tải bên dưới dành cho dự án upstream Manga Translator UI.
+
 <div align="center">
 
 <img src="doc/images/主页.png" width="360" style="max-width: 100%; height: auto;" alt="Manga Translator UI 主界面">

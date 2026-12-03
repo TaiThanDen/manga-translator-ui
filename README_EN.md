@@ -1,3 +1,5 @@
+> **MangaT fork** · This prototype includes the Qt desktop app, manga library and Chrome companion. Start with the [MangaT project README](https://github.com/TaiThanDen/MangaT) and [Linux setup guide](https://github.com/TaiThanDen/MangaT/blob/main/docs/INSTALL.md). The release links below point to the upstream Manga Translator UI project.
+
 <div align="center">
 
 <img src="doc/images/主页.png" width="360" style="max-width: 100%; height: auto;" alt="Manga Translator UI main window">
