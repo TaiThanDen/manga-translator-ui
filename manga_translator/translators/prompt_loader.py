@@ -109,7 +109,7 @@ def load_prompt_by_stem(base_dir: str, stem: str) -> Tuple[Optional[Dict[str, An
     return data, path
 
 
-def load_system_prompt_hq(dict_dir: str) -> str:
+def load_system_prompt_hq(dict_dir: str, *, vietnamese_scene: bool = False) -> str:
     """
     加载 HQ 系统提示词
 
@@ -125,7 +125,8 @@ def load_system_prompt_hq(dict_dir: str) -> str:
     prompt = data.get('system_prompt', '')
     if prompt and path:
         logger.debug(f"Loaded HQ system prompt from: {path}")
-    return prompt
+    workflow = data.get('vietnamese_scene_workflow') if vietnamese_scene else None
+    return prompt.replace('{{{translation_workflow}}}', workflow or data.get('literal_workflow', ''))
 
 
 def load_system_prompt_hq_format(dict_dir: str, target_lang: str, extract_glossary: bool = False) -> str:

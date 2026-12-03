@@ -270,17 +270,12 @@ def main():
     """
     应用主入口
     """
-    if sys.platform.startswith("linux"):
-        import fcntl
-        from desktop_qt_ui.mangat_store import ROOT
+    from desktop_qt_ui.mangat_store import acquire_instance_lock
 
-        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Keep the descriptor alive for the lifetime of the Qt event loop.
-        library_lock = (ROOT / "app.lock").open("a")
-        try:
-            fcntl.flock(library_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0
+    # Keep the handle referenced for the lifetime of the Qt event loop; closing it frees the lock.
+    library_lock = acquire_instance_lock()
+    if library_lock is None:
+        return 0
 
     # --- 日志配置：所有格式化/控制台/文件/recent 写入都在监听线程 ---
     import atexit
@@ -336,9 +331,10 @@ def main():
     if sys.platform == 'win32':
         _set_windows_app_user_model_id()
 
-        # qframelesswindow#185: opening a FramelessDialog must not force its
-        # sibling widgets to become native, or maximize/restore can duplicate
-        # and offset their rendered surfaces.
+    if sys.platform == 'win32' or sys.platform.startswith('linux'):
+        # FramelessDialog requests a native handle. Keep the owner's content,
+        # navigation, and title bar in its backing store: native siblings can
+        # keep painting an offset copy of the window on Wayland after it closes.
         QApplication.setAttribute(
             Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings,
             True,

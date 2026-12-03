@@ -882,6 +882,29 @@ def _layout_horizontal_korean(font_size: int, text: str, max_width: int, letter_
     )
 
 
+def _is_vietnamese_lang(lang: str) -> bool:
+    return (lang or '').lower().replace('_', '-').split('-')[0] in ('vin', 'vi', 'vie')
+
+
+def layout_vietnamese_words(font_size, text, width, letter_spacing=1.0):
+    """Keep each Vietnamese syllable intact, even if it has to overflow the candidate."""
+    lines = []
+    widths = []
+    for paragraph in _BR_RE.sub('\n', text).split('\n'):
+        line = ''
+        for word in paragraph.split():
+            candidate = f'{line} {word}' if line else word
+            if line and get_string_width(font_size, candidate, letter_spacing) > width:
+                lines.append(line)
+                widths.append(get_string_width(font_size, line, letter_spacing))
+                line = word
+            else:
+                line = candidate
+        lines.append(line)
+        widths.append(get_string_width(font_size, line, letter_spacing) if line else 0)
+    return lines, widths
+
+
 def _calc_horizontal_layout(
     font_size: int,
     text: str,
@@ -892,6 +915,8 @@ def _calc_horizontal_layout(
     letter_spacing: float = 1.0,
 ) -> Tuple[List[str], List[int]]:
     width = max(1, int(max_width))
+    if _is_vietnamese_lang(target_lang):
+        return layout_vietnamese_words(font_size, text, width, letter_spacing)
     if _is_thai_lang(target_lang or 'en_US'):
         return _layout_horizontal_thai(font_size, text, width, letter_spacing=letter_spacing)
     if _is_korean_lang(target_lang or 'en_US'):
@@ -1009,6 +1034,9 @@ def _insert_br_by_pixel_budget(
 ) -> str:
     if not text or n_segments <= 1:
         return text
+
+    if horizontal and _is_vietnamese_lang(target_lang):
+        return _insert_br_by_word_pixel_budget(text, n_segments, font_size, letter_spacing) or text
 
     if horizontal and _is_korean_lang(target_lang):
         word_wrapped = _insert_br_by_word_pixel_budget(text, n_segments, font_size, letter_spacing)

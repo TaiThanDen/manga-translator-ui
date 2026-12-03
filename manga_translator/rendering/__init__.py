@@ -13,6 +13,7 @@ from shapely.geometry import Polygon
 from tqdm import tqdm
 
 from ..config import Config, Renderer
+from ..reader_text import ReaderBalloons
 
 # 只使用 Qt 离屏渲染器
 from ..utils import (
@@ -26,6 +27,7 @@ from . import text_render
 from .auto_linebreak import (
     _is_chinese_lang,
     _solve_unified_no_br_layout,
+    layout_vietnamese_words,
     solve_no_br_layout,
     should_force_no_wrap_single_region,
     strip_linebreak_edge_punctuation,
@@ -40,6 +42,7 @@ from .chinese_linebreak import (
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
 from .text_render_eng import apply_manga2eng_line_breaks
+from .vietnamese_rich import prepare_dialogue_styles, wrap_styled_dialogue
 from .rich_text import (
     ensure_rich_text_document,
     has_content as rich_text_has_content,
@@ -1512,6 +1515,15 @@ def _layout_regions_to_font_size(
                 skip_text_replacements=skip_text_replacements,
             )
 
+            reader_dialogue = (
+                config.render.mangat_reader_dialogue_style
+                and str(region.target_lang or '').upper() == 'VIN'
+                and not skip_font_scaling
+            )
+            if reader_dialogue:
+                prepare_dialogue_styles(region, region.font_size, uppercase=not config.render.lowercase)
+                region._reader_unwrapped = (region.translation, region.translation_rich)
+
             # 判断是否需要气泡内居中：开启设置 且 区域确实在检测到的气泡内
             apply_bubble_centering = config.render.center_text_in_bubble
             if apply_bubble_centering and center_check_mask is not None and np.count_nonzero(center_check_mask) > 0:
@@ -1651,10 +1663,28 @@ def _layout_regions_to_font_size(
                 # 与样式边界），但字号自适应必须生效——不再直接使用估算字号。
                 # 解析一次向下传实例，字号二分内不重复解析 dict。
                 rich_render_value = ensure_rich_text_document(_region_render_value(region))
+                rich_width, rich_height = line_box_width, line_box_height
+                if reader_dialogue and render_horizontally and not config.render.disable_auto_wrap:
+                    if lines_fully_enclosed and len(region.lines) == 1:
+                        _, _, rich_width, rich_height = find_largest_inscribed_rect(region_bubble_mask)
+                    wrapped = _solve_unified_no_br_layout(
+                        text=rich_render_value.plain_text(),
+                        render_horizontally=True,
+                        target_font_size=layout_candidate_font_size,
+                        bubble_width=rich_width,
+                        bubble_height=rich_height,
+                        layout_min_font_size=layout_min_font_size,
+                        line_spacing_multiplier=line_spacing_multiplier,
+                        letter_spacing_multiplier=letter_spacing_multiplier,
+                        config=config,
+                        target_lang=region.target_lang,
+                    )
+                    rich_render_value = wrap_styled_dialogue(rich_render_value, wrapped)
+                    region.set_translation_rich(rich_render_value, sync_plain=True)
                 # 1) 未旋转外接框内能容纳的最大字号，与估算字号取 min（只收缩）
                 box_fit_font_size = calc_font_from_box(
-                    width=float(line_box_width),
-                    height=float(line_box_height),
+                    width=float(rich_width),
+                    height=float(rich_height),
                     text=rich_render_value,
                     is_horizontal=render_horizontally,
                     line_spacing=line_spacing_multiplier,
@@ -2451,6 +2481,7 @@ async def dispatch(
     skip_text_replacements: bool = False,
     render_alpha: Optional[np.ndarray] = None,
     bubble_mask: Optional[np.ndarray] = None,
+    reader_cleanup_mask: Optional[np.ndarray] = None,
     ):
 
     if config is None:
@@ -2524,6 +2555,13 @@ async def dispatch(
         if index < len(dst_points_list):
             dst_points_list[index] = quad_arr
 
+    reader_layers = {}
+    if (config.render.mangat_reader_dialogue_style and not skip_font_scaling
+            and original_img is not None and original_img.shape == img.shape):
+        reader_layers = _plan_reader_lettering(
+            img, original_img, text_regions, dst_points_list, config, bubble_mask, reader_cleanup_mask,
+        )
+
     # 与编辑器一致：每个区域先合成完整的特效、描边和正文，再按区域顺序
     # 叠到画布上，后面的区域覆盖前面的区域。不能跨区域分遍绘制，否则
     # 下层正文会浮到上层描边之上，破坏文本框之间的覆盖顺序。
@@ -2533,6 +2571,11 @@ async def dispatch(
         total=len(text_regions),
     ):
         region.dst_points = dst_points
+        if id(region) in reader_layers:
+            layer = reader_layers[id(region)]
+            if layer is not None:
+                img = _paste_premultiplied_rgba(img, *layer, render_alpha)
+            continue
         render_value = _region_render_value(region)
         if not render_value or (
             isinstance(render_value, str) and not render_value.strip()
@@ -2559,6 +2602,188 @@ async def dispatch(
     if return_debug_img and debug_img is not None:
         return img, debug_img
     return img
+
+
+def _plan_reader_lettering(img, source, regions, destinations, config, bubble_mask, cleanup_mask):
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+    cleaned_gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    bubbles = ReaderBalloons(bubble_mask) if bubble_mask is not None else None
+    by_bubble = {}
+    for i, region in enumerate(regions):
+        if bubbles is not None and len(region.lines):
+            label = bubbles.owner(region.lines)
+            if label:
+                by_bubble.setdefault(label, []).append(i)
+
+    layers = {}
+    occupied = np.zeros(img.shape[:2], dtype=bool)
+    fonts = [r.original_font_size for r in regions if hasattr(r, 'original_font_size')]
+    typical = float(np.median(fonts)) if fonts else 24
+    repair = cleanup_mask if cleanup_mask is not None else np.any(img != source, axis=2)
+    for label, indices in by_bubble.items():
+        (x, y), sl, inside = bubbles.crop(label)
+        safe = cv2.erode(
+            inside.astype(np.uint8), np.ones((7, 7), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(bool)
+        for i in indices:
+            region = regions[i]
+            unwrapped = getattr(region, '_reader_unwrapped', None)
+            if unwrapped is None or region.perspective_quad is not None:
+                continue
+            del region._reader_unwrapped
+            region.reader_layout_fallback = None
+            owned = inside.copy()
+            cx, cy = region.center
+            diagonal = inside.copy()
+            has_diagonal_neighbor = False
+            # Separate lobes that the segmentation model marked as one connected
+            # component. Each retains the half containing its own source text.
+            for j in indices:
+                if j == i:
+                    continue
+                dx, dy = np.asarray(regions[j].center) - (cx, cy)
+                if abs(dy) >= abs(dx):
+                    rows = np.arange(owned.shape[0]) + y
+                    keep = rows <= cy + dy / 2 if dy > 0 else rows >= cy + dy / 2
+                    keep = keep[:, None]
+                else:
+                    cols = np.arange(owned.shape[1]) + x
+                    keep = cols <= cx + dx / 2 if dx > 0 else cols >= cx + dx / 2
+                    keep = keep[None, :]
+                owned &= keep
+                if min(abs(dx), abs(dy)) >= .5 * max(abs(dx), abs(dy)) and dx and dy:
+                    rows, cols = np.ogrid[:owned.shape[0], :owned.shape[1]]
+                    diagonal &= (cols + x - cx) * dx + (rows + y - cy) * dy <= (dx * dx + dy * dy) / 2
+                    has_diagonal_neighbor = True
+                else:
+                    diagonal &= keep
+            interior = safe & owned
+            polygons = np.rint(region.lines).astype(np.int32) - (x, y)
+            guide = np.zeros(interior.shape, np.uint8)
+            cv2.fillPoly(guide, polygons, 1)
+            residual = (gray[sl] < 128) & (cleaned_gray[sl] < 130) & (guide > 0) & interior
+            source_ink = np.count_nonzero((gray[sl] < 128) & (guide > 0) & interior)
+            if source_ink and np.count_nonzero(residual) > max(18, source_ink * .10):
+                result = None
+                reason = 'source_text_remains'
+            else:
+                result = _fit_reader_lettering(
+                    img, region, destinations[i], config, unwrapped, interior & ~occupied[sl],
+                    x, y, typical,
+                )
+                if result is None and has_diagonal_neighbor:
+                    # An axis-aligned split can cut straight through a lobe
+                    # when the two original blocks are offset diagonally.
+                    room = safe & diagonal & ~occupied[sl]
+                    extra = room & ~interior
+                    if not np.any(extra & (cleaned_gray[sl] < 130) & (gray[sl] < 128)):
+                        result = _fit_reader_lettering(
+                            img, region, destinations[i], config, unwrapped, room, x, y, typical,
+                        )
+                reason = 'no_readable_fit'
+            layers[id(region)] = result
+            if result is not None:
+                bitmap, px, py = result
+                h, w = bitmap.shape[:2]
+                occupied[py:py + h, px:px + w] |= bitmap[:, :, 3] > 0
+                destinations[i] = region.dst_points
+                continue
+            restore = repair[sl] & owned
+            img[sl][restore] = source[sl][restore]
+            region.reader_layout_fallback = {
+                'reason': reason, 'x': cx / img.shape[1], 'y': cy / img.shape[0],
+                'text': region.translation_pre_layout or plain_text_of(unwrapped[1] or unwrapped[0]),
+            }
+        if all(id(regions[i]) in layers and layers[id(regions[i])] is None for i in indices):
+            restore = repair[sl] & inside
+            img[sl][restore] = source[sl][restore]
+    for region in regions:
+        if hasattr(region, '_reader_unwrapped'):
+            del region._reader_unwrapped
+    return layers
+
+
+def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical):
+    rx, ry, w, h = find_largest_inscribed_rect(safe)
+    if min(w, h) < 6:
+        return None
+    plain, rich = unwrapped
+    original_text, original_rich = region.translation, region.translation_rich
+    original_size = region.font_size
+    fixed = _resolve_configured_fixed_font_size(config)
+    floor = max(12, math.ceil(min(img.shape[:2]) / 80))
+    cap = min(round(max(typical * 1.17, region.original_font_size * 1.34)), int(h * .92))
+    if fixed > 0:
+        floor = cap = fixed
+    center = (x + rx + w / 2, y + ry + h / 2)
+    origin = _native_render_rect_points(center, w, h, 0)
+    letter_spacing = _resolve_letter_spacing_multiplier(region, config)
+    line_spacing = _resolve_line_spacing_multiplier(region, config)
+    text_render.set_font(region.font_family or text_render.DEFAULT_FONT_FAMILY)
+    plain = re.sub(r'(?i)\[BR\]|<br\s*/?>|【BR】', '\n', plain)
+    can_wrap = not config.render.disable_auto_wrap and _resolve_region_render_horizontal(region)
+
+    def try_size(size, wrap_width, spacing):
+        region.font_size = size
+        wrapped = '\n'.join(layout_vietnamese_words(size, plain, wrap_width, letter_spacing)[0]) if can_wrap else plain
+        if rich is not None:
+            document = wrap_styled_dialogue(ensure_rich_text_document(rich), wrapped)
+            region.set_translation_rich(document, sync_plain=True)
+        else:
+            region.translation = wrapped
+        capture = []
+        render(img, region, origin, False, spacing, config.render.disable_font_border, config,
+               capture_layer=lambda *args: capture.append(args))
+        if not capture:
+            return None
+        layer, px, py = capture[0]
+        rows, cols = np.nonzero(layer[:, :, 3] > 0)
+        if not len(rows):
+            return None
+        a, b, c, d = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
+        bitmap = layer[a:b, c:d]
+        left, top = px + c - x, py + a - y
+        placement = _reader_ink_position(safe, bitmap[:, :, 3] > 0, left, top)
+        if placement is None:
+            return None
+        fx, fy = placement
+        region.dst_points = region.dst_points + (fx - left, fy - top)
+        return bitmap, x + fx, y + fy
+
+    widths = tuple(dict.fromkeys((max(1, w - 4), max(1, round(w * .82)), min(safe.shape[1], round(w * 1.16)))))
+    for size in range(cap, floor - 1, -1):
+        result = try_size(size, widths[0], line_spacing)
+        if result is not None:
+            return result
+    if can_wrap:
+        for size in range(cap, floor - 1, -1):
+            for width in widths:
+                result = try_size(size, width, max(.80, line_spacing * .90))
+                if result is not None:
+                    return result
+    region.font_size = original_size
+    region.translation = original_text
+    region.translation_rich = original_rich
+    region.dst_points = points
+    return None
+
+def _reader_ink_position(safe, ink, left, top):
+    """Find the closest position where every rendered ink pixel stays inside."""
+    h, w = ink.shape
+    sh, sw = safe.shape
+    if h > sh or w > sw:
+        return None
+    if 0 <= left <= sw - w and 0 <= top <= sh - h and np.all(safe[top:top + h, left:left + w][ink]):
+        return left, top
+    scores = cv2.matchTemplate(safe.astype(np.float32), ink.astype(np.float32), cv2.TM_CCORR)
+    ys, xs = np.nonzero(scores >= np.count_nonzero(ink) - .25)
+    if not len(ys):
+        return None
+    nearest = np.argmin((xs - left) ** 2 + (ys - top) ** 2)
+    x, y = int(xs[nearest]), int(ys[nearest])
+    return (x, y) if np.all(safe[y:y + h, x:x + w][ink]) else None
+
 
 def _is_perspective_quad(points) -> bool:
     """判断 4 点是否需要四角透视映射。
@@ -2700,6 +2925,7 @@ def render(
     config: Config,
     render_alpha: Optional[np.ndarray] = None,
     paint_part: str | None = None,
+    capture_layer=None,
 ):
     # 区域只保存 family；字体文件在启动/导入阶段注册。
     region_font_family = getattr(region, 'font_family', '') or ''
@@ -2896,6 +3122,9 @@ def render(
     dst_y1 = int(round(float(anchor[1]) - rotated_h / 2.0))
     dst_x2 = dst_x1 + rotated_w
     dst_y2 = dst_y1 + rotated_h
+    if capture_layer is not None:
+        capture_layer(rgba_region, dst_x1, dst_y1)
+        return img
 
     clip_x1 = max(0, dst_x1)
     clip_y1 = max(0, dst_y1)

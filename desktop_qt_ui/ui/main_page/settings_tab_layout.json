@@ -28,6 +28,16 @@
       ]
     },
     {
+      "id": "tab_resources",
+      "title": "Resource Protection",
+      "items": [
+        "cli.resource_protection",
+        "cli.resource_cpu_percent",
+        "cli.resource_ram_percent",
+        "cli.resource_vram_percent"
+      ]
+    },
+    {
       "id": "tab_custom_5",
       "title": "OCR",
       "marked": false,

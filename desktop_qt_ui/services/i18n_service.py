@@ -67,6 +67,7 @@ class I18nManager:
             "ja_JP": LocaleInfo("ja_JP", "日本語", "Japanese"),
             "ko_KR": LocaleInfo("ko_KR", "한국어", "Korean"),
             "es_ES": LocaleInfo("es_ES", "Español", "Spanish"),
+            "vi_VN": LocaleInfo("vi_VN", "Tiếng Việt", "Vietnamese"),
         }
     
     def _detect_system_locale(self) -> str:
@@ -84,6 +85,7 @@ class I18nManager:
                         'ja': 'ja_JP',
                         'ko': 'ko_KR',
                         'es': 'es_ES',
+                        'vi': 'vi_VN',
                         'fr': 'fr_FR',
                         'de': 'de_DE',
                         'it': 'it_IT',
@@ -342,6 +344,8 @@ class I18nManager:
         if key in locale_translations:
             # 键存在，使用当前语言的翻译
             translation = locale_translations[key]
+        elif locale_code == "vi_VN" and key in self.translations.get("en_US", {}):
+            translation = self.translations["en_US"][key]
         elif locale_code != self.fallback_locale:
             # 键不存在且不是回退语言，尝试从回退语言获取
             fallback_translations = self.translations.get(self.fallback_locale, {})

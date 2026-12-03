@@ -1,0 +1,262 @@
+"""Speech-balloon geometry shared by the Reader's OCR, cleanup and lettering."""
+
+from difflib import SequenceMatcher
+
+import cv2
+import numpy as np
+
+from .utils import Quadrilateral
+
+
+class ReaderBalloons:
+    def __init__(self, mask):
+        _, self.labels, self.stats, _ = cv2.connectedComponentsWithStats(
+            (mask > 0).astype(np.uint8)
+        )
+
+    def owner(self, polygons):
+        points = np.rint(polygons).astype(np.int32).reshape(-1, 4, 2)
+        x, y, w, h = cv2.boundingRect(points.reshape(-1, 2))
+        left, top = max(0, x), max(0, y)
+        right = min(self.labels.shape[1], x + w)
+        bottom = min(self.labels.shape[0], y + h)
+        if left >= right or top >= bottom:
+            return 0
+        covered = np.zeros((bottom - top, right - left), np.uint8)
+        cv2.fillPoly(covered, points - (left, top), 1)
+        ids = self.labels[top:bottom, left:right][covered > 0]
+        counts = np.bincount(ids)
+        if counts.size < 2:
+            return 0
+        counts[0] = 0
+        label = int(counts.argmax())
+        return label if counts[label] >= len(ids) * .72 else 0
+
+    def crop(self, label):
+        x, y, w, h, _ = self.stats[label]
+        sl = np.s_[y:y + h, x:x + w]
+        return (x, y), sl, self.labels[sl] == label
+
+
+def group_dialogue_lines(lines, balloons):
+    """Group adjacent aligned rows, leaving distinct lobes and columns separate."""
+    groups = {}
+    for index, line in enumerate(lines):
+        if line.direction != 'h' or not any('A' <= c <= 'Z' for c in line.text.upper()):
+            continue
+        points = np.asarray(line.pts)
+        owner = balloons.owner(points)
+        if owner:
+            x, y = points.mean(axis=0)
+            width, height = np.ptp(points, axis=0)
+            groups.setdefault(owner, []).append((y, x, width, height, index))
+    for rows in groups.values():
+        rows.sort()
+        tracks = []
+        for row in rows:
+            y, x, width, height, _ = row
+            matches = []
+            for track in tracks:
+                prev_y, prev_x, prev_width, prev_height, _ = track[-1]
+                line_height = (height + prev_height) / 2
+                offset = abs(x - prev_x)
+                center_tolerance = max(.60 * line_height, .18 * min(width, prev_width))
+                # A nearly coaxial row may follow one unreadable line. A shift
+                # to a different column or lobe still breaks the track.
+                max_gap = 2.22 if offset <= .25 * line_height else 1.65
+                if (.40 * line_height <= y - prev_y <= max_gap * line_height
+                        and offset <= center_tolerance
+                        and min(height, prev_height) >= .48 * max(height, prev_height)):
+                    matches.append((offset, len(track), track))
+            if matches:
+                min(matches, key=lambda item: (item[0], -item[1]))[2].append(row)
+            else:
+                tracks.append([row])
+        for track in tracks:
+            if len(track) > 1:
+                yield [row[4] for row in track]
+
+
+def proposed_ocr_lines(image, bubbles, recognized):
+    """Look for missed horizontal rows of glyphs on light balloon interiors."""
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    known = []
+    for line in recognized:
+        if line.text and line.text.strip():
+            low, high = line.pts.min(axis=0), line.pts.max(axis=0)
+            known.append((line, low, high))
+    proposals = []
+    for label, (_, _, width, height, _) in enumerate(bubbles.stats[1:], 1):
+        if width < 17 or height < 15 or width > image.shape[1] * .92:
+            continue
+        (x, y), sl, inside = bubbles.crop(label)
+        safe = cv2.erode(
+            inside.astype(np.uint8), np.ones((5, 5), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(bool)
+        values = gray[sl]
+        if not np.any(safe) or (values[safe] > 210).mean() < .62:
+            continue
+        _, glyphs, stats, _ = cv2.connectedComponentsWithStats((values < 147).astype(np.uint8))
+        border_ids = set(np.unique(glyphs[~safe]))
+        rows = []
+        for idx in sorted(range(1, len(stats)), key=lambda i: stats[i, 1] + stats[i, 3]):
+            gx, gy, gw, gh, area = stats[idx]
+            if (idx in border_ids or not (5 <= gh <= min(64, height * .64))
+                    or not (2 <= gw <= gh * 1.6) or area < 9):
+                continue
+            baseline = gy + gh
+            if rows and baseline - rows[-1][0] <= max(2, gh * .25):
+                rows[-1][1].append((gx, gy, gw, gh))
+            else:
+                rows.append((baseline, [(gx, gy, gw, gh)]))
+        for _, row in rows:
+            # A connected two-letter interjection can be the only lettering
+            # in a small balloon. The recognition gate still checks its text.
+            if len(row) < 2 and not (width <= 70 and height <= 100 and row[0][2] >= row[0][3]):
+                continue
+            row.sort()
+            height_ref = np.median([glyph[3] for glyph in row])
+            # Ignore rows of unrelated scattered ink.
+            if any(g2[0] - (g1[0] + g1[2]) > height_ref * 1.30 for g1, g2 in zip(row, row[1:])):
+                continue
+            left = max(x, x + row[0][0] - 3)
+            right = min(x + width - 1, x + max(a + c for a, _, c, _ in row) + 3)
+            top = max(y, y + min(b for _, b, _, _ in row) - 3)
+            bottom = min(y + height - 1, y + max(b + d for _, b, _, d in row) + 3)
+            if right - left < .85 * (bottom - top):
+                continue
+            match = None
+            for line, lo, hi in known:
+                overlap_w = min(right, hi[0]) - max(left, lo[0])
+                overlap_h = min(bottom, hi[1]) - max(top, lo[1])
+                if overlap_w >= (right - left) * .55 and overlap_h >= (bottom - top) * .55:
+                    match = line
+                    break
+            if match is not None and match.prob >= .72:
+                continue
+            quad = Quadrilateral(np.array([[left, top], [right, top], [right, bottom], [left, bottom]]), '', 0.)
+            quad.direction = 'h'
+            proposals.append((quad, match))
+    return proposals[:32]
+
+
+def accept_ocr_retries(lines, retries, proposals, threshold):
+    accepted = list(lines)
+    by_id = {id(line): i for i, line in enumerate(accepted)}
+    original_by_proposal = {id(quad): previous for quad, previous in proposals}
+    for line in retries:
+        if id(line) not in original_by_proposal:
+            continue
+        existing = original_by_proposal[id(line)]
+        word = line.text.strip()
+        latin = sum(c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' for c in word.upper())
+        if latin < 2 or latin < .8 * sum(c.isalpha() for c in word) or line.prob < max(.83, threshold):
+            continue
+        if existing is None:
+            accepted.append(line)
+        elif (line.prob >= existing.prob + .10
+              and SequenceMatcher(None, word.upper(), existing.text.upper()).ratio() >= .65):
+            accepted[by_id[id(existing)]] = line
+    return accepted
+
+
+def padded_ocr_trials(image, lines, threshold):
+    """Re-read weak detector boxes with enough room for cut-off glyph edges."""
+    height, width = image.shape[:2]
+    batches = {}
+    for index, line in enumerate(lines):
+        if line.text and line.prob >= max(.35, threshold):
+            continue
+        points = np.rint(line.pts).astype(int)
+        (x, y), (right, bottom) = points.min(axis=0), points.max(axis=0)
+        line_height = bottom - y
+        if line_height < 8 or right - x < 1.35 * line_height:
+            continue
+        patch = image[max(y, 0):min(bottom, height), max(x, 0):min(right, width)]
+        if not patch.size or np.mean(np.min(patch, axis=2) > 205) < .48:
+            continue
+        trials = []
+        for x_pad, y_pad in ((.17, .17), (.34, .24), (.89, .28)):
+            dx, dy = max(2, round(line_height * x_pad)), max(2, round(line_height * y_pad))
+            l, t, r, b = max(0, x - dx), max(0, y - dy), min(width - 1, right + dx), min(height - 1, bottom + dy)
+            trials.append(Quadrilateral(np.array([[l, t], [r, t], [r, b], [l, b]]), '', 0.))
+        batches[index] = trials
+        if len(batches) >= 16:
+            break
+    return batches
+
+
+def accept_padded_ocr(lines, batches, results, threshold):
+    seen = {id(result) for result in results}
+    updated = list(lines)
+    for index, trials in batches.items():
+        votes = {}
+        for trial in trials:
+            if id(trial) not in seen:
+                continue
+            key = ''.join(c for c in trial.text.upper() if c.isascii() and c.isalnum())
+            if len(key) >= 3:
+                votes.setdefault(key, []).append(trial)
+        majority = max(votes.values(), key=len, default=[])
+        if len(majority) >= 2:
+            best = max(majority, key=lambda trial: trial.prob)
+            if best.prob >= max(.46, threshold, lines[index].prob + .06):
+                updated[index] = best
+    return updated
+
+
+def flat_dialogue_cleanup(image, mask, bubbles, regions):
+    """Remove isolated glyphs on flat paper without sampling the panel border."""
+    gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_RGB2GRAY)
+    base = image.copy()
+    remaining = mask.copy()
+    changed = np.zeros(mask.shape, dtype=bool)
+    assigned = {}
+    for region in regions:
+        owner = bubbles.owner(region.lines)
+        if owner:
+            assigned.setdefault(owner, []).extend(region.lines)
+    for owner, polygons in assigned.items():
+        (x, y), sl, inside = bubbles.crop(owner)
+        padded = cv2.erode(
+            inside.astype(np.uint8), np.ones((7, 7), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(bool)
+        guide = np.zeros(inside.shape, np.uint8)
+        cv2.fillPoly(guide, np.rint(polygons).astype(np.int32) - (x, y), 1)
+        support = padded & (cv2.dilate(guide, np.ones((19, 19), np.uint8)) > 0)
+        values = gray[sl]
+        samples = image[sl][:, :, :3][support & (guide == 0)]
+        if len(samples) < 50:
+            continue
+        paper = np.rint(np.percentile(samples, 65, axis=0)).astype(np.uint8)
+        if paper.min() < 205 or np.mean(np.max(np.abs(samples.astype(int) - paper), axis=1) <= 10) < .68:
+            continue
+
+        # Check connected strokes against the un-eroded image so clipped frame
+        # rules cannot become eligible glyph fragments.
+        ink = (values < int(paper.min()) - 22).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+        seeded = np.unique(labels[(guide > 0) & padded & (ink > 0)])
+        border = set(np.unique(labels[~inside]))
+        line_height = np.median(np.ptp(np.asarray(polygons), axis=1)[:, 1])
+        trusted = (mask[sl] > 0) & padded & (cv2.dilate(guide, np.ones((5, 5), np.uint8)) > 0)
+        trusted_area = np.bincount(labels[trusted], minlength=len(stats))
+        eligible = [
+            i for i in seeded
+            if i not in border
+            and stats[i, cv2.CC_STAT_AREA] <= max(30, int(guide.sum() * .46))
+            and (stats[i, cv2.CC_STAT_HEIGHT] <= line_height * 1.28
+                 or trusted_area[i] >= .94 * stats[i, cv2.CC_STAT_AREA])
+        ]
+        if not eligible:
+            continue
+        strokes = np.isin(labels, eligible).astype(np.uint8)
+        erase = inside & (cv2.dilate(strokes, np.ones((5, 5), np.uint8)) > 0)
+        # Remove only the pixels actually painted. Any protected or rejected
+        # strokes in the refined mask retain the configured inpainting pass.
+        remaining[sl][erase] = 0
+        base[sl][:, :, :3][erase] = paper
+        changed[sl][erase] = True
+    return base, remaining, changed

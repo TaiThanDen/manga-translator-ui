@@ -4,17 +4,89 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 HOST = "com.mangat.library"
+DB_NAME = "library.sqlite3"
 ROOT = Path(os.environ.get("MANGAT_LIBRARY_DIR") or
             Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "mangat")
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FILENAME = re.compile(r"[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp|gif)", re.I)
 URL = re.compile(r"https://mangadex\.org/(title|chapter)/([^/?#]+)(?:[/?#].*)?")
+# Seconds to wait for a lock held by another connection before sqlite3 raises OperationalError.
+DB_TIMEOUT = 10
+
+
+class LibraryUnavailable(OSError):
+    pass
+
+
+class LibraryBusy(OSError):
+    pass
+
+
+def settings_dir():
+    override = os.environ.get("MANGAT_LIBRARY_SETTINGS_DIR")
+    if override:
+        return Path(override).expanduser().absolute()
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "MangaT"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/MangaT"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mangat"
+
+
+def selected_library():
+    try:
+        path = Path((settings_dir() / "library-location").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except UnicodeError as error:
+        raise LibraryUnavailable("Không đọc được vị trí thư viện đã lưu.") from error
+    if not path.is_absolute():
+        raise LibraryUnavailable("Không đọc được vị trí thư viện đã lưu.")
+    return path
+
+
+def require_library(root):
+    if not (root / DB_NAME).is_file():
+        raise LibraryUnavailable("Không tìm thấy thư viện đã chọn. Hãy gắn lại ổ đĩa hoặc mở thư viện có sẵn.")
+    return root
+
+
+def default_library():
+    return ROOT.expanduser().absolute()
+
+
+def library_root(*, require_available=True):
+    selected = selected_library()
+    if selected is None:
+        return default_library()
+    return require_library(selected) if require_available else selected
+
+
+def save_library_location(root):
+    folder = settings_dir()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(str(root))
+            file.flush()
+            os.fsync(file.fileno())
+        except BaseException:
+            file.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(folder / "library-location")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def identifier(value):
@@ -25,8 +97,14 @@ def identifier(value):
 
 @contextmanager
 def database():
-    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db = sqlite3.connect(ROOT / "library.sqlite3")
+    selected = selected_library()
+    if selected is None:
+        root = default_library()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        db = sqlite3.connect(root / DB_NAME, timeout=DB_TIMEOUT)
+    else:
+        root = require_library(selected)
+        db = sqlite3.connect((root / DB_NAME).as_uri() + "?mode=rw", uri=True, timeout=DB_TIMEOUT)
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA foreign_keys=ON")
@@ -46,6 +124,10 @@ def database():
                 reference INTEGER DEFAULT 0, resume INTEGER DEFAULT 0,
                 FOREIGN KEY(work) REFERENCES works(id)
             );
+            CREATE TABLE IF NOT EXISTS reading_history (
+                work TEXT PRIMARY KEY REFERENCES works(id),
+                chapter TEXT NOT NULL REFERENCES chapters(id)
+            );
             CREATE TABLE IF NOT EXISTS memory (
                 id INTEGER PRIMARY KEY, work TEXT NOT NULL, kind TEXT NOT NULL,
                 subject TEXT NOT NULL, value TEXT NOT NULL, known_from TEXT NOT NULL,
@@ -61,6 +143,17 @@ def database():
                 release_id TEXT NOT NULL REFERENCES chapters(id),
                 page INTEGER NOT NULL, quote TEXT NOT NULL,
                 provider TEXT NOT NULL, model TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS context_overrides (
+                work TEXT NOT NULL REFERENCES works(id),
+                source TEXT NOT NULL,
+                source_id INTEGER NOT NULL,
+                memory_id INTEGER NOT NULL UNIQUE REFERENCES memory(id) ON DELETE CASCADE,
+                release_id TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                source_label TEXT NOT NULL,
+                citation TEXT NOT NULL,
+                PRIMARY KEY (work, source, source_id)
             );
             CREATE TABLE IF NOT EXISTS edition_pairs (
                 source TEXT NOT NULL REFERENCES chapters(id),
@@ -97,10 +190,75 @@ def database():
             except sqlite3.OperationalError:
                 if "target_language" not in {row[1] for row in db.execute("PRAGMA table_info(memory)")}:
                     raise
+        if "origin" not in {row[1] for row in db.execute("PRAGMA table_info(memory)")}:
+            # Provenance label: human_reference | ocr_verified | machine_generated.
+            # Safe migration: existing rows keep working; rows with a recorded source are
+            # relabelled once, using the release they came from.
+            try:
+                db.execute("ALTER TABLE memory ADD COLUMN origin TEXT NOT NULL DEFAULT 'human_reference'")
+            except sqlite3.OperationalError:
+                if "origin" not in {row[1] for row in db.execute("PRAGMA table_info(memory)")}:
+                    raise
+            else:
+                db.execute("""
+                    UPDATE memory SET origin=CASE WHEN EXISTS (
+                        SELECT 1 FROM memory_sources s JOIN chapters c ON c.id=s.release_id
+                        WHERE s.memory_id=memory.id AND c.reference=1
+                    ) THEN 'ocr_verified' ELSE 'machine_generated' END
+                    WHERE EXISTS (SELECT 1 FROM memory_sources s WHERE s.memory_id=memory.id)
+                """)
         with db:
             yield db
     finally:
         db.close()
+
+
+def _try_lock(handle, windows):
+    """True when this process now owns the lock, False when another instance holds it."""
+    if windows:
+        import msvcrt
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def acquire_instance_lock():
+    """Keep one desktop instance even while the library is changing or disconnected."""
+    return acquire_lock(settings_dir() / "desktop.lock")
+
+
+def acquire_lock(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        if _try_lock(handle, sys.platform == "win32"):
+            return handle
+    except BaseException:
+        handle.close()
+        raise
+    handle.close()
+    return None
+
+
+@contextmanager
+def companion_gate():
+    """Keep native requests and library changes from crossing the same cutover."""
+    handle = acquire_lock(settings_dir() / "library-operations.lock")
+    if handle is None:
+        raise LibraryBusy("Thư viện đang bận. Hãy thử lại sau khi tải hoặc chuyển dữ liệu xong.")
+    try:
+        yield
+    finally:
+        handle.close()
 
 
 def enqueue(kind, item, role="translate", metadata=None):
@@ -197,7 +355,7 @@ class MangaDex:
                 filename = browser["cover"]
         cover = None
         if isinstance(filename, str) and FILENAME.fullmatch(filename):
-            path = ROOT / "covers" / work_id / filename
+            path = library_root() / "covers" / work_id / filename
             try:
                 self.image(f"https://uploads.mangadex.org/covers/{work_id}/{filename}.256.jpg", path)
                 cover = str(path)
@@ -259,7 +417,7 @@ class MangaDex:
         for index, name in enumerate(names, 1):
             if not FILENAME.fullmatch(name):
                 raise ValueError("Tên ảnh MangaDex không hợp lệ.")
-            path = ROOT / "pages" / item / digest / f"{index:04d}{Path(name).suffix.lower()}"
+            path = library_root() / "pages" / item / digest / f"{index:04d}{Path(name).suffix.lower()}"
             self.image(f"{base}/data/{digest}/{name}", path)
             paths.append(str(path))
         with database() as db:
@@ -267,6 +425,12 @@ class MangaDex:
         return work
 
     def process(self, job):
+        if job["kind"] == "browser":
+            with database() as db:
+                row = db.execute("SELECT work FROM chapters WHERE id=?", (job["item"],)).fetchone()
+            if row is None:
+                raise ValueError("Không tìm thấy ảnh đã nhập từ tab.")
+            return row["work"]
         if job["kind"] == "pair":
             return self.pair(job["item"], json.loads(job["metadata"])["reference"])
         if job["kind"] == "chapter":
@@ -299,6 +463,19 @@ def order(value):
         return number if number.is_finite() else Decimal("-1")
     except (InvalidOperation, TypeError, ValueError):
         return Decimal("-1")
+
+
+def has_vietnamese_reference(db, work):
+    """Check for a locally available Vietnamese edition saved as a reference."""
+    rows = db.execute(
+        "SELECT pages FROM chapters WHERE work=? AND language='vi' AND reference=1 AND pages<>'[]'",
+        (work,),
+    )
+    for (stored_pages,) in rows:
+        pages = json.loads(stored_pages)
+        if pages and all(Path(path).is_file() for path in pages):
+            return True
+    return False
 
 
 def eligible_memory(db, work, chapter, language=""):

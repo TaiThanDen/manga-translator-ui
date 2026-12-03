@@ -25,30 +25,32 @@ from manga_translator.image_formats import (
     IMAGE_FILE_DIALOG_PATTERNS,
 )
 from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
-from PyQt6.QtCore import QByteArray, QMimeData, QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEasingCurve, QMimeData, QPoint, QPropertyAnimation, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QDrag, QIcon, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    HorizontalSeparator,
     PushButton,
     SimpleCardWidget,
     StrongBodyLabel,
     ToolButton,
-    isDarkTheme,
 )
-from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import FluentIcon as FIF, RoundMenu
 from qfluentwidgets import LineEdit as FluentLineEdit
 
 from ui.fluent_icon import themed_fluent_svg_icon
+from services.preset_service import DEFAULT_PRESET_NAME
+from ui.main_page.pages.env_page import ApiActionButton, api_motion_enabled, reveal_api_content
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 
 API_ROTATION_UI_MAX_SLOTS = min(10, MAX_ROTATION_SLOTS)
@@ -325,6 +327,11 @@ class QLineEdit(FluentLineEdit):
         super().addAction(action, position)
         return action
 
+    def hideEvent(self, event):
+        if hasattr(self, "mask_secret"):
+            self.mask_secret()
+        super().hideEvent(event)
+
 
 def _get_env_widget_value(widget) -> str:
     if hasattr(widget, "currentData"):
@@ -338,8 +345,10 @@ def _get_env_widget_value(widget) -> str:
     return ""
 
 
-def _set_env_widget_value(widget, value: str) -> None:
+def _set_env_widget_value(widget, value: str, *, key: str = "") -> None:
     value = "" if value is None else str(value)
+    if key.endswith("_API_ROTATION_STRATEGY"):
+        value = normalize_rotation_strategy(value)
     if hasattr(widget, "findData") and hasattr(widget, "setCurrentIndex"):
         index = widget.findData(value)
         if index < 0 and hasattr(widget, "findText"):
@@ -386,18 +395,25 @@ def _create_env_line_edit(self, key: str, value: str):
     show_icon = _make_secret_visibility_icon(hidden=True)
     hide_icon = _make_secret_visibility_icon(hidden=False)
     toggle_action = widget.addAction(show_icon, QLineEdit.ActionPosition.TrailingPosition)
+    toggle_action.setText(self._t("Show Secret"))
     toggle_action.setToolTip(self._t("Show Secret"))
+
+    def mask_secret():
+        widget.setEchoMode(QLineEdit.EchoMode.Password)
+        toggle_action.setIcon(show_icon)
+        toggle_action.setText(self._t("Show Secret"))
+        toggle_action.setToolTip(self._t("Show Secret"))
 
     def toggle_secret_visibility():
         if widget.echoMode() == QLineEdit.EchoMode.Normal:
-            widget.setEchoMode(QLineEdit.EchoMode.Password)
-            toggle_action.setIcon(show_icon)
-            toggle_action.setToolTip(self._t("Show Secret"))
+            mask_secret()
         else:
             widget.setEchoMode(QLineEdit.EchoMode.Normal)
             toggle_action.setIcon(hide_icon)
+            toggle_action.setText(self._t("Hide Secret"))
             toggle_action.setToolTip(self._t("Hide Secret"))
 
+    widget.mask_secret = mask_secret
     toggle_action.triggered.connect(toggle_secret_visibility)
     return widget, widget
 
@@ -405,12 +421,10 @@ def _create_env_line_edit(self, key: str, value: str):
 def _add_env_action_button(self, layout, row: int, env_key: str, action_key: str) -> None:
     if _is_secret_env_key(action_key):
         test_button = PushButton(self._t("Test"))
-        test_button.setFixedWidth(60)
         test_button.clicked.connect(partial(self._on_test_api_clicked, env_key))
         layout.addWidget(test_button, row, 2)
     elif "MODEL" in action_key:
         get_models_button = PushButton(self._t("Get Models"))
-        get_models_button.setFixedWidth(100)
         get_models_button.clicked.connect(partial(self._on_get_models_clicked, env_key))
         layout.addWidget(get_models_button, row, 2)
 
@@ -427,6 +441,8 @@ def create_env_widgets(self, keys: list, current_values: dict):
         label_text = _display_env_label(self, key)
         label = BodyLabel(f"{label_text}:")
         widget, display_widget = _create_env_line_edit(self, key, value)
+        label.setBuddy(widget)
+        widget.setAccessibleName(label_text)
         widget.textChanged.connect(partial(self._debounced_save_env_var, key))
         widget.editingFinished.connect(partial(self._flush_env_var_immediately, key))
 
@@ -440,6 +456,67 @@ def create_env_widgets(self, keys: list, current_values: dict):
         self.env_widgets[key] = (label, widget)
 
 
+def _api_slot_columns(layout):
+    layout.setContentsMargins(10, 6, 10, 6)
+    layout.setHorizontalSpacing(8)
+    for column, width in enumerate((55, 74, 68, 56, 94, 68)):
+        layout.setColumnMinimumWidth(column, width)
+    layout.setColumnStretch(2, 2)
+    layout.setColumnStretch(3, 1)
+
+
+class _ApiSummaryLabel(BodyLabel):
+    def __init__(self):
+        super().__init__()
+        self.summary = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_summary(self, text):
+        self.summary = text
+        self.setAccessibleName(text)
+        self.setText(self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.summary, Qt.TextElideMode.ElideRight, event.size().width()))
+
+
+def _api_slot_editor_toggle(details, button, first_field):
+    animation = QPropertyAnimation(details, b"maximumHeight", details)
+    animation.setDuration(170)
+    animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+    details.hide()
+    details.setMaximumHeight(0)
+
+    def finish():
+        if button.isChecked():
+            details.setMaximumHeight(16777215)
+        else:
+            details.hide()
+
+    def toggle(expanded):
+        animation.stop()
+        start = details.height() if details.isVisible() else 0
+        if expanded:
+            details.show()
+        else:
+            first_field.mask_secret()
+            focus = QApplication.focusWidget()
+            if focus is not None and details.isAncestorOf(focus):
+                button.setFocus()
+        end = details.sizeHint().height() if expanded else 0
+        if not api_motion_enabled(details) or not button.isVisible():
+            finish()
+            return
+        animation.setStartValue(start)
+        animation.setEndValue(end)
+        animation.start()
+
+    animation.finished.connect(finish)
+    button.toggled.connect(toggle)
+
+
 def create_api_rotation_widgets(
     self,
     *,
@@ -448,149 +525,221 @@ def create_api_rotation_widgets(
     api_base_env: str,
     current_values: dict,
 ):
-    """Create a provider API rotation editor backed by .env keys."""
-    if not hasattr(self, "env_layout"):
-        return
-
+    """Show masked slot summaries with their existing editors on demand."""
     layout = self.env_layout
     slot_keys = (api_key_env, model_env, api_base_env)
-    slot_count = get_rotation_slot_count(
-        current_values,
-        slot_keys,
-        default=1,
-        maximum=API_ROTATION_UI_MAX_SLOTS,
-    )
+    slot_count = get_rotation_slot_count(current_values, slot_keys, default=1, maximum=API_ROTATION_UI_MAX_SLOTS)
     strategy_key = get_strategy_env_key(api_key_env)
-    row = layout.rowCount()
+    panel = QFrame(objectName="apiPanel")
+    panel_layout = QVBoxLayout(panel)
+    panel_layout.setContentsMargins(12, 12, 12, 12)
+    panel_layout.setSpacing(5)
+    layout.addWidget(panel, layout.rowCount(), 0, 1, 3)
 
+    provider = "Gemini" if "GEMINI" in api_key_env else "OpenAI"
+    toolbar = QHBoxLayout()
+    toolbar.setSpacing(8)
+    toolbar.addWidget(StrongBodyLabel(f'{self._t("API connection")} · {provider}'), 1)
     if strategy_key:
-        strategy_label = BodyLabel(self._t("API rotation strategy:"))
+        strategy_name = self._t("API rotation strategy:")
         strategy_combo = QComboBox()
+        strategy_combo.setAccessibleName(strategy_name)
+        strategy_combo.setToolTip(strategy_name)
         for value in ROTATION_STRATEGIES:
             strategy_combo.addItem(self._t(f"api_rotation_strategy_{value}"), value)
-        current_strategy = normalize_rotation_strategy(current_values.get(strategy_key, ""))
-        current_index = strategy_combo.findData(current_strategy)
-        if current_index >= 0:
-            strategy_combo.setCurrentIndex(current_index)
+        strategy_combo.setCurrentIndex(strategy_combo.findData(normalize_rotation_strategy(current_values.get(strategy_key))))
         strategy_combo.currentIndexChanged.connect(
-            lambda _idx, key=strategy_key, combo=strategy_combo: self.env_var_changed.emit(
-                key,
-                _get_env_widget_value(combo),
-            )
+            lambda _index: self.env_var_changed.emit(strategy_key, _get_env_widget_value(strategy_combo))
         )
-        layout.addWidget(strategy_label, row, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(strategy_combo, row, 1)
-        self.env_widgets[strategy_key] = (strategy_label, strategy_combo)
-        row += 1
-
-    def add_slot(index: int):
-        nonlocal row
-
-        slot_card = _ApiRotationSlotCard(api_key_env, index, slot_count)
-
-        slot_card_layout = QVBoxLayout(slot_card)
-        slot_card_layout.setContentsMargins(12, 10, 12, 12)
-        slot_card_layout.setSpacing(10)
-
-        header_layout = QHBoxLayout()
-        header_layout.setSpacing(8)
-
-        drag_handle = _ApiSlotDragHandle(slot_card)
-        drag_handle.setToolTip(self._t("Drag to reorder API slots"))
-        drag_handle.setAccessibleName(self._t("Drag to reorder API slots"))
-        drag_handle.drag_requested.connect(slot_card.start_drag)
-        slot_card.reorder_requested.connect(
-            lambda source_index, target_index, keys=slot_keys: _reorder_api_rotation_slot(
-                self,
-                keys,
-                source_index,
-                target_index,
-            )
-        )
-
-        slot_badge = CaptionLabel(f"{index:02d}")
-        slot_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        slot_badge.setFixedSize(28, 22)
-
-        slot_label = StrongBodyLabel(self._t("API slot {index}", index="").strip())
-        delete_button = ToolButton()
-        delete_button.setIcon(FIF.REMOVE)
-        delete_button.setToolTip(self._t("Delete"))
-        delete_button.setFixedSize(32, 32)
-        delete_button.clicked.connect(
-            lambda _checked=False, slot_index=index: _delete_api_rotation_slot(
-                self,
-                slot_keys,
-                slot_index,
-            )
-        )
-
-        header_layout.addWidget(drag_handle)
-        header_layout.addWidget(slot_badge)
-        header_layout.addWidget(slot_label)
-        header_layout.addWidget(HorizontalSeparator(), 1)
-        header_layout.addWidget(delete_button)
-        slot_card_layout.addLayout(header_layout)
-
-        slot_grid = QGridLayout()
-        slot_grid.setColumnStretch(1, 1)
-        slot_grid.setColumnStretch(2, 0)
-        slot_grid.setHorizontalSpacing(12)
-        slot_grid.setVerticalSpacing(10)
-        slot_grid.setContentsMargins(0, 0, 0, 0)
-        slot_card_layout.addLayout(slot_grid)
-
-        slot_row = 0
-
-        for base_key in (api_key_env, model_env, api_base_env):
-            key = get_indexed_env_key(base_key, index)
-            if not key:
-                continue
-            value = current_values.get(key, "")
-            label = BodyLabel(f"{_display_env_label(self, base_key, index, include_index=False)}:")
-            widget, display_widget = _create_env_line_edit(self, base_key, value)
-            widget.textChanged.connect(partial(self._debounced_save_env_var, key))
-            widget.editingFinished.connect(partial(self._flush_env_var_immediately, key))
-            slot_grid.addWidget(label, slot_row, 0, Qt.AlignmentFlag.AlignLeft)
-            slot_grid.addWidget(display_widget, slot_row, 1)
-            _add_env_action_button(self, slot_grid, slot_row, key, base_key)
-            self.env_widgets[key] = (label, widget)
-            slot_row += 1
-
-        _add_api_slot_status_notice(
-            self,
-            slot_card_layout,
-            _build_slot_status_endpoint(self, api_key_env, index),
-        )
-
-        layout.addWidget(slot_card, row, 0, 1, 3)
-        row += 1
-
-    for slot_index in range(1, slot_count + 1):
-        add_slot(slot_index)
+        self.env_widgets[strategy_key] = (None, strategy_combo)
+        toolbar.addWidget(strategy_combo)
 
     add_button = PushButton(self._t("+ Add API slot"))
+    toolbar.addWidget(add_button)
+    panel_layout.addLayout(toolbar)
+
+    table_header = QFrame(objectName="apiTableHeader")
+    header_grid = QGridLayout(table_header)
+    _api_slot_columns(header_grid)
+    for column, name in enumerate(("Order", "API Key", "Model", "API URL", "Status")):
+        label = CaptionLabel(self._t(name))
+        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header_grid.addWidget(label, 0, column)
+    panel_layout.addWidget(table_header)
+
+    def add_slot(index):
+        slot_card = _ApiRotationSlotCard(api_key_env, index, slot_count)
+        slot_card_layout = QVBoxLayout(slot_card)
+        slot_card_layout.setContentsMargins(0, 0, 0, 0)
+        slot_card_layout.setSpacing(4)
+        summary = QGridLayout()
+        _api_slot_columns(summary)
+        slot_card_layout.addLayout(summary)
+
+        order = QHBoxLayout()
+        order.setSpacing(3)
+        drag_handle = _ApiSlotDragHandle(slot_card)
+        drag_handle.setToolTip(self._t("Drag to reorder API slots"))
+        drag_handle.setEnabled(slot_count > 1)
+        drag_handle.drag_requested.connect(slot_card.start_drag)
+        order.addWidget(drag_handle)
+        order.addWidget(CaptionLabel(str(index)), 1)
+        summary.addLayout(order, 0, 0)
+        slot_card.reorder_requested.connect(partial(_reorder_api_rotation_slot, self, slot_keys))
+
+        key_summary, model_summary, base_summary = (_ApiSummaryLabel() for _ in range(3))
+        for column, label in enumerate((key_summary, model_summary, base_summary), start=1):
+            summary.addWidget(label, 0, column)
+        status = CaptionLabel()
+        status.setObjectName("apiStatus")
+        summary.addWidget(status, 0, 4, Qt.AlignmentFlag.AlignLeft)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(4)
+        edit_button = ToolButton(FIF.EDIT)
+        edit_button.setFixedSize(32, 32)
+        edit_button.setCheckable(True)
+        edit_button.setToolTip(self._t("Edit API slot"))
+        edit_button.setAccessibleName(f'{self._t("Edit API slot")} {index}')
+        actions.addWidget(edit_button)
+        menu_button = ToolButton(FIF.MORE)
+        menu_button.setFixedSize(32, 32)
+        menu_button.setToolTip(self._t("API slot actions"))
+        menu_button.setAccessibleName(self._t("API slot actions"))
+        actions.addWidget(menu_button)
+        summary.addLayout(actions, 0, 5)
+
+        details = QWidget()
+        slot_card_layout.addWidget(details)
+        editor = QGridLayout(details)
+        editor.setContentsMargins(12, 2, 12, 10)
+        editor.setColumnStretch(1, 1)
+        editor.setHorizontalSpacing(10)
+        editor.setVerticalSpacing(8)
+        fields = []
+        for row, base_key in enumerate(slot_keys):
+            key = get_indexed_env_key(base_key, index)
+            label_text = self._t(("API Key", "Model", "API URL")[row])
+            label = BodyLabel(label_text)
+            widget, display_widget = _create_env_line_edit(self, base_key, current_values.get(key, ""))
+            label.setBuddy(widget)
+            widget.setAccessibleName(label_text)
+            widget.textChanged.connect(partial(self._debounced_save_env_var, key))
+            widget.editingFinished.connect(partial(self._flush_env_var_immediately, key))
+            editor.addWidget(label, row, 0)
+            editor.addWidget(display_widget, row, 1)
+            _add_env_action_button(self, editor, row, key, base_key)
+            self.env_widgets[key] = (label, widget)
+            fields.append(widget)
+        key_field, model_field, base_field = fields
+        _api_slot_editor_toggle(details, edit_button, key_field)
+
+        def update_summary():
+            endpoint = _build_slot_status_endpoint(self, api_key_env, index)
+            has_key = bool(key_field.text().strip())
+            scope, _, _ = _split_env_key(api_key_env)
+            uses_shared_key = endpoint is not None and not has_key and bool(scope)
+            key_summary.set_summary(self._t("Shared API key") if uses_shared_key else ("••••••" if has_key else "—"))
+            key_summary.setToolTip(self._t("Shared API key") if uses_shared_key else "")
+            model = (endpoint.model_name if endpoint else model_field.text().strip()) or self._t("API default value")
+            base = self._t("Custom API URL") if base_field.text().strip() else self._t("API default value")
+            model_summary.set_summary(model)
+            base_summary.set_summary(base)
+            model_summary.setToolTip(model)
+            state = ((get_api_status(endpoint) or {}).get("state") or "unchecked") if endpoint else "empty"
+            if state == "cooldown" and not is_endpoint_unavailable(endpoint):
+                state = "unchecked"
+            status_text = self._t({
+                "available": "API status connected",
+                "cooldown": "API slot cooldown marker",
+                "unavailable": "API slot unavailable marker",
+                "empty": "API status no key",
+            }.get(state, "API status unchecked"))
+            status.setText(status_text)
+            status.setToolTip(status_text)
+            if status.property("state") != state:
+                status.setProperty("state", state)
+                status.style().unpolish(status)
+                status.style().polish(status)
+
+        for field in fields:
+            field.textChanged.connect(update_summary)
+        self._api_slot_summaries.append(update_summary)
+        update_summary()
+
+        def show_menu():
+            menu = RoundMenu(parent=menu_button)
+
+            def action(label, callback):
+                item = QAction(self._t(label), menu)
+                item.triggered.connect(callback)
+                menu.addAction(item)
+
+            if index > 1:
+                action("Move API slot up", lambda: _reorder_api_rotation_slot(self, slot_keys, index, index - 1))
+            if index < slot_count:
+                action("Move API slot down", lambda: _reorder_api_rotation_slot(self, slot_keys, index, index + 1))
+            endpoint = _build_slot_status_endpoint(self, api_key_env, index)
+            if endpoint is not None and is_endpoint_unavailable(endpoint):
+                action("Restore API channel", lambda: _restore_api_slot_status(self, endpoint))
+            action("Delete", lambda: _confirm_delete_api_slot(self, slot_keys, index))
+            menu.exec(menu_button.mapToGlobal(QPoint(0, menu_button.height())))
+
+        menu_button.clicked.connect(show_menu)
+        panel_layout.addWidget(slot_card)
+
+        def open_editor():
+            edit_button.setChecked(True)
+            key_field.setFocus(Qt.FocusReason.OtherFocusReason)
+            scroll = self.env_stack.currentWidget()
+            if scroll.isAncestorOf(key_field):
+                timer = QTimer(key_field)
+                timer.setSingleShot(True)
+                timer.timeout.connect(lambda: scroll.ensureWidgetVisible(key_field))
+                timer.timeout.connect(timer.deleteLater)
+                timer.start(180 if api_motion_enabled(key_field) else 0)
+
+        self._api_slot_openers[get_indexed_env_key(api_key_env, index)] = open_editor
+        return key_field
+
+    key_fields = [add_slot(index) for index in range(1, slot_count + 1)]
 
     def add_next_slot():
+        first_empty = next((index for index, field in enumerate(key_fields, 1) if not field.text().strip()), None)
+        if first_empty is not None:
+            self._api_slot_openers[get_indexed_env_key(api_key_env, first_empty)]()
+            return
         next_index = slot_count + 1
         if next_index > API_ROTATION_UI_MAX_SLOTS:
-            add_button.hide()
             return
-
         flush_all_pending_env_vars(self)
-        for base_key in slot_keys:
-            key = get_indexed_env_key(base_key, next_index)
-            if key:
-                self.controller.config_service.save_env_var(key, "")
+        updates = {get_indexed_env_key(base_key, next_index): "" for base_key in slot_keys}
+        if self.controller.config_service.save_env_vars(updates):
+            self._refresh_env_api_groups(force=True)
+            opener = self._api_slot_openers.get(get_indexed_env_key(api_key_env, next_index))
+            if opener:
+                opener()
 
-        self._env_api_groups_signature = None
-        self._refresh_env_api_groups(force=True)
-        self._refresh_api_feature_selectors()
+    add_button.clicked.connect(add_next_slot)
 
-    if slot_count < API_ROTATION_UI_MAX_SLOTS:
-        add_button.clicked.connect(add_next_slot)
-        layout.addWidget(add_button, row, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
-        row += 1
+    def update_add_button():
+        add_button.setEnabled(slot_count < API_ROTATION_UI_MAX_SLOTS or any(not field.text().strip() for field in key_fields))
+
+    for field in key_fields:
+        field.textChanged.connect(update_add_button)
+    self._api_slot_summaries.append(update_add_button)
+    update_add_button()
+
+
+def _confirm_delete_api_slot(self, slot_keys, index):
+    from qfluentwidgets import MessageBox
+
+    title = self._t("Delete API slot")
+    dialog = MessageBox(title, f"{title} {index}?", self._dialog_parent())
+    dialog.yesButton.setText(self._t("Delete"))
+    dialog.cancelButton.setText(self._t("Cancel"))
+    if dialog.exec():
+        _delete_api_rotation_slot(self, slot_keys, index)
 
 
 def _reorder_api_rotation_slot(
@@ -685,100 +834,13 @@ def _build_slot_status_endpoint(self, api_key_env: str, slot_index: int) -> APIE
 
 def _restore_api_slot_status(self, endpoint: APIEndpoint) -> None:
     clear_api_status(endpoint)
-    self._env_api_groups_signature = None
-    self._refresh_env_api_groups(force=True)
+    _refresh_api_groups_after_dialog(self)
 
 
 def _refresh_api_groups_after_dialog(self) -> None:
-    self._env_api_groups_signature = None
-    QTimer.singleShot(0, lambda: self._refresh_env_api_groups(force=True))
-
-
-def refresh_api_slot_status_styles(self) -> None:
-    """主题切换后按各状态条自带的 state 重算样式（_api_slot_status_style 每次取当前主题色）。"""
-    alive = []
-    for widget in getattr(self, "_api_slot_status_widgets", []):
-        try:
-            state = str(widget.property("apiSlotState") or "")
-            widget.setStyleSheet(_api_slot_status_style(state))
-        except RuntimeError:
-            continue
-        alive.append(widget)
-    self._api_slot_status_widgets = alive
-
-
-def _api_slot_status_style(state: str) -> str:
-    dark = isDarkTheme()
-    if state == "cooldown":
-        bg = "rgba(245, 158, 11, 0.18)" if dark else "rgba(245, 158, 11, 0.12)"
-        border = "#f59e0b"
-        text = "#fde68a" if dark else "#92400e"
-        hover = "rgba(245, 158, 11, 0.28)" if dark else "rgba(245, 158, 11, 0.20)"
-    else:
-        bg = "rgba(239, 68, 68, 0.18)" if dark else "rgba(239, 68, 68, 0.10)"
-        border = "#ef4444"
-        text = "#fecaca" if dark else "#991b1b"
-        hover = "rgba(239, 68, 68, 0.28)" if dark else "rgba(239, 68, 68, 0.18)"
-    return f"""
-        #apiSlotStatusNotice {{
-            background-color: {bg};
-            border: 1px solid {border};
-            border-radius: 6px;
-        }}
-        #apiSlotStatusLabel {{
-            color: {text};
-            font-weight: 600;
-        }}
-        #apiSlotRestoreButton {{
-            color: {text};
-            background-color: transparent;
-            border: 1px solid {border};
-            border-radius: 6px;
-        }}
-        #apiSlotRestoreButton:hover {{
-            background-color: {hover};
-        }}
-    """
-
-
-def _add_api_slot_status_notice(self, slot_card_layout, endpoint: APIEndpoint | None) -> None:
-    if endpoint is None or not is_endpoint_unavailable(endpoint):
-        return
-
-    status = get_api_status(endpoint) or {}
-    state = str(status.get("state") or "").lower()
-    marker_key = "API slot cooldown marker" if state == "cooldown" else "API slot unavailable marker"
-
-    status_widget = QWidget()
-    status_widget.setObjectName("apiSlotStatusNotice")
-    status_widget.setProperty("apiSlotState", state)
-    status_widget.setStyleSheet(_api_slot_status_style(state))
-    if not hasattr(self, "_api_slot_status_widgets"):
-        self._api_slot_status_widgets = []
-    self._api_slot_status_widgets.append(status_widget)
-
-    status_layout = QHBoxLayout(status_widget)
-    status_layout.setContentsMargins(10, 6, 8, 6)
-    status_layout.setSpacing(8)
-
-    status_label = CaptionLabel(self._t(marker_key))
-    status_label.setObjectName("apiSlotStatusLabel")
-    status_label.setWordWrap(True)
-    restore_button = ToolButton()
-    restore_button.setObjectName("apiSlotRestoreButton")
-    restore_button.setIcon(FIF.SYNC)
-    restore_button.setToolTip(self._t("Restore API channel"))
-    restore_button.setFixedSize(30, 30)
-    restore_button.clicked.connect(
-        lambda _checked=False, api_endpoint=endpoint: _restore_api_slot_status(
-            self,
-            api_endpoint,
-        )
-    )
-
-    status_layout.addWidget(status_label, 1)
-    status_layout.addWidget(restore_button)
-    slot_card_layout.insertWidget(1, status_widget)
+    for update in self._api_slot_summaries:
+        update()
+    reveal_api_content(self.env_stack.currentWidget().widget())
 
 
 def get_env_default_placeholder(self, key: str) -> str:
@@ -887,7 +949,8 @@ def _resolve_config_value(config, full_key: str):
 
 def _populate_api_feature_selector(self, label, combo, label_key: str, setting_key: str, options_key: str):
     config = self.controller.config_service.get_config()
-    label.setText(f"{self._t(label_key)}:")
+    label.setText(self._t(label_key))
+    combo.setAccessibleName(label.text())
     current_value = _resolve_config_value(config, setting_key)
     options = self.controller.get_options_for_key(options_key) or []
     display_map = self.controller.get_display_mapping(options_key) or {}
@@ -896,7 +959,10 @@ def _populate_api_feature_selector(self, label, combo, label_key: str, setting_k
     try:
         combo.clear()
         for option in options:
-            combo.addItem(display_map.get(option, option), option)
+            text = display_map.get(option, option)
+            if setting_key == "render.renderer" and option == "default":
+                text = self._t("Local Qt renderer")
+            combo.addItem(text, option)
         index = combo.findData(current_value)
         if index >= 0:
             combo.setCurrentIndex(index)
@@ -912,14 +978,16 @@ def create_api_feature_selector_row(self, section_key: str):
     label_attr, combo_attr, label_key, setting_key, options_key = spec
     row = self.env_layout.rowCount()
 
-    label = BodyLabel(f"{self._t(label_key)}:")
+    label = StrongBodyLabel(self._t(label_key))
     combo = QComboBox()
-    combo.setMinimumWidth(260)
+    combo.setMinimumWidth(140)
+    combo.setAccessibleName(label.text())
+    label.setBuddy(combo)
     combo._api_feature_setting_key = setting_key
     combo._api_feature_options_key = options_key
     combo.currentIndexChanged.connect(lambda _idx, widget=combo: self._on_api_feature_combo_changed(widget))
 
-    test_button = PushButton(self._t("Test Current Tab"))
+    test_button = ApiActionButton(self._t("Test Current Tab"))
     test_button.clicked.connect(lambda _checked=False, key=section_key: self._on_test_current_api_section_clicked(key))
 
     setattr(self, label_attr, label)
@@ -1707,7 +1775,7 @@ def refresh_preset_list(self):
     if not hasattr(self, "preset_combo"):
         return
 
-    current_text = self.preset_combo.currentText()
+    current_name = self.preset_combo.currentData()
     current_index = self.preset_combo.currentIndex()
 
     pending_preset_change = None
@@ -1717,23 +1785,26 @@ def refresh_preset_list(self):
 
         presets = self.controller.get_presets_list()
         if not presets:
-            self.controller.save_preset("默认", copy_current=False)
+            self.controller.save_preset(DEFAULT_PRESET_NAME, copy_current=False)
             presets = self.controller.get_presets_list()
 
         if presets:
-            self.preset_combo.addItems(presets)
+            for name in presets:
+                label = self._t("API default value") if name == DEFAULT_PRESET_NAME else name
+                self.preset_combo.addItem(label, name)
 
-            if current_text and current_text in presets:
-                self.preset_combo.setCurrentText(current_text)
+            if current_name in presets:
+                self.preset_combo.setCurrentIndex(self.preset_combo.findData(current_name))
             else:
-                new_index = min(current_index, len(presets) - 1)
+                new_index = max(0, min(current_index, len(presets) - 1))
                 self.preset_combo.setCurrentIndex(new_index)
-                pending_preset_change = self.preset_combo.currentText()
+                if current_name is not None:
+                    pending_preset_change = self.preset_combo.currentData()
     finally:
         self.preset_combo.blockSignals(False)
     if hasattr(self, "delete_preset_button"):
         self.delete_preset_button.setEnabled(
-            self.preset_combo.currentText() not in ("", "默认")
+            self.preset_combo.currentData() not in (None, DEFAULT_PRESET_NAME)
         )
 
 
@@ -1775,7 +1846,7 @@ def on_add_preset_clicked(self):
         success = self.controller.save_preset(preset_name, copy_current=False)
         if success:
             self._refresh_preset_list()
-            self.preset_combo.setCurrentText(preset_name)
+            self.preset_combo.setCurrentIndex(self.preset_combo.findData(preset_name))
         else:
             QMessageBox.critical(self._dialog_parent(), self._t("Error"), self._t("Failed to create preset"))
 
@@ -1784,11 +1855,11 @@ def on_delete_preset_clicked(self):
     """删除选中的预设。"""
     from PyQt6.QtWidgets import QMessageBox
 
-    preset_name = self.preset_combo.currentText()
+    preset_name = self.preset_combo.currentData()
     if not preset_name:
         QMessageBox.warning(self._dialog_parent(), self._t("Warning"), self._t("Please select a preset to delete"))
         return
-    if preset_name == "默认":
+    if preset_name == DEFAULT_PRESET_NAME:
         return
 
 
@@ -1824,22 +1895,32 @@ def on_preset_changed(self, new_preset_name: str):
             self.controller.save_preset(old_preset_name, copy_current=True)
 
     success = self.controller.load_preset(new_preset_name)
-    if success:
-        self._current_preset_name = new_preset_name
-        self.controller.config_service.set_current_preset(new_preset_name)
-
-        current_env_values = self.config_service.load_env_vars()
-        for key, (label, widget) in self.env_widgets.items():
-            new_value = current_env_values.get(key, "")
-            widget.blockSignals(True)
+    if not success:
+        if old_preset_name:
+            self.preset_combo.blockSignals(True)
             try:
-                _set_env_widget_value(widget, str(new_value) if new_value else "")
-                if hasattr(widget, "setPlaceholderText"):
-                    widget.setPlaceholderText(self._get_env_default_placeholder(key))
+                self.preset_combo.setCurrentIndex(self.preset_combo.findData(old_preset_name))
             finally:
-                widget.blockSignals(False)
-        self._refresh_env_api_groups()
-        self._refresh_api_feature_selectors()
+                self.preset_combo.blockSignals(False)
+        return
+    self._current_preset_name = new_preset_name
+    self.controller.config_service.set_current_preset(new_preset_name)
+
+    current_env_values = self.config_service.load_env_vars()
+    for key, (label, widget) in self.env_widgets.items():
+        new_value = current_env_values.get(key, "")
+        widget.blockSignals(True)
+        try:
+            if hasattr(widget, "mask_secret"):
+                widget.mask_secret()
+            _set_env_widget_value(widget, new_value, key=key)
+            if isinstance(widget, FluentLineEdit):
+                widget.setPlaceholderText(self._get_env_default_placeholder(key))
+        finally:
+            widget.blockSignals(False)
+    self._refresh_env_api_groups()
+    self._refresh_api_feature_selectors()
+    reveal_api_content(self.env_stack.currentWidget().widget())
 
 
 def update_output_path_display(self, path: str):

@@ -765,10 +765,13 @@ class MangaLensBubbleDetector(ModelWrapper):
 _default_detector: Optional[MangaLensBubbleDetector] = None
 
 
-def get_mangalens_detector(model_path: Optional[Union[str, Path]] = None) -> MangaLensBubbleDetector:
+def get_mangalens_detector(model_path: Optional[Union[str, Path]] = None, *,
+                           auto_load: bool = True) -> MangaLensBubbleDetector:
     global _default_detector
     if _default_detector is None:
-        _default_detector = MangaLensBubbleDetector(model_path=model_path)
+        _default_detector = MangaLensBubbleDetector(model_path=model_path, auto_load=auto_load)
+    elif auto_load and _default_detector.model is None:
+        _default_detector.load_model()
     return _default_detector
 
 
@@ -867,5 +870,5 @@ def detect_bubbles_with_mangalens(
     model_path: Optional[Union[str, Path]] = None,
     **kwargs,
 ) -> BubbleDetectionResult:
-    detector = get_mangalens_detector(model_path=model_path)
+    detector = get_mangalens_detector(model_path=model_path, auto_load=False)
     return detector.detect(image, **kwargs)

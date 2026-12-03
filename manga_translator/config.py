@@ -153,6 +153,7 @@ class Upscaler(str, Enum):
     mangajanai = "mangajanai"
 
 class RenderConfig(BaseModel):
+    mangat_reader_dialogue_style: bool = False
     renderer: Renderer = Renderer.default
     """Rendering engine selection."""
     force_strict_layout: bool = False
@@ -266,6 +267,9 @@ class UpscaleConfig(BaseModel):
 
 class TranslatorConfig(BaseModel):
     mangat_context: list[dict[str, str]] = Field(default_factory=list)
+    mangat_page_continuity: bool = False
+    mangat_scene_translation: bool = False
+    mangat_rag_work: str = ""
     translator: Translator = Translator.openai_hq
     """Language translator to use"""
     target_lang: str = 'ENG' #todo: validate VALID_LANGUAGES #todo: convert to enum

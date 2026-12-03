@@ -65,6 +65,7 @@ from services import (
 from services.state_manager import AppStateKey
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.font_list import fonts_directory
+from utils.resource_guard import ResourceGuard
 
 
 @dataclass
@@ -121,7 +122,7 @@ class MainAppLogic(QObject):
     file_removed = pyqtSignal(str)
     config_loaded = pyqtSignal(dict)
     output_path_updated = pyqtSignal(str)
-    task_completed = pyqtSignal(list)
+    task_completed = pyqtSignal(list, str)
     file_translated = pyqtSignal(dict)
     error_dialog_requested = pyqtSignal(str)
     warning_dialog_requested = pyqtSignal(str)
@@ -152,6 +153,7 @@ class MainAppLogic(QObject):
         self._shutdown_started = False
         self._stop_requested = False
         self.current_task_id = 0  # 任务ID，用于区分不同的翻译任务
+        self.resource_status_message = ""
         self.saved_files_count = 0
         self.completed_output_sources: Dict[str, str] = {}
         self._last_progress_log_at = 0.0
@@ -1314,6 +1316,10 @@ class MainAppLogic(QObject):
                     "max_requests_per_minute": self._t("label_max_requests_per_minute"),
                     "ignore_errors": self._t("label_ignore_errors"),
                     "use_gpu": self._t("label_use_gpu"),
+                    "resource_protection": self._t("label_resource_protection"),
+                    "resource_cpu_percent": self._t("label_resource_cpu_percent"),
+                    "resource_ram_percent": self._t("label_resource_ram_percent"),
+                    "resource_vram_percent": self._t("label_resource_vram_percent"),
                     "disable_onnx_gpu": self._t("label_disable_onnx_gpu"),
                     "context_size": self._t("label_context_size"),
                     "format": self._t("label_format"),
@@ -1850,6 +1856,7 @@ class MainAppLogic(QObject):
         self.completed_output_sources.clear()
         self._last_progress_log_at = 0.0
         self._reset_task_failures()
+        self.resource_status_message = ""
         
         # 生成新的任务ID
         self.current_task_id += 1
@@ -1869,6 +1876,7 @@ class MainAppLogic(QObject):
             file_completed_callback=lambda info: self.on_file_completed(
                 info, task_id
             ),
+            resource_callback=lambda message: self.on_task_resource_status(message, task_id),
         )
         
         self.current_worker = translation_worker
@@ -1886,7 +1894,8 @@ class MainAppLogic(QObject):
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在翻译...")
 
-    def start_library_translation(self, paths, output, language, context, *, reference=False):
+    def start_library_translation(self, paths, output, language, context, *, reference=False,
+                                  scene_translation=False, rag_work=""):
         from PyQt6.QtWidgets import QMessageBox
 
         if self.state_manager.is_translating() or any(
@@ -1907,7 +1916,16 @@ class MainAppLogic(QObject):
         os.makedirs(output, exist_ok=True)
         task = config.model_dump()
         task["app"]["last_output_path"] = output
-        task["translator"].update(target_lang=language, mangat_context=context, extract_glossary=False)
+        if not reference and language == "VIN":
+            task["render"]["mangat_reader_dialogue_style"] = True
+            if config.render.mangat_reader_font_family:
+                task["render"]["font_family"] = config.render.mangat_reader_font_family
+        page_continuity = (not reference and language == "VIN"
+                           and config.translator.translator in {"gemini", "gemini_hq", "openai", "openai_hq"})
+        task["translator"].update(target_lang=language, mangat_context=context, extract_glossary=False,
+                                  mangat_page_continuity=page_continuity,
+                                  mangat_scene_translation=scene_translation and page_continuity,
+                                  mangat_rag_work=rag_work if scene_translation and page_continuity else "")
         if reference:
             task["translator"]["translator"] = "none"
         task["cli"].update(
@@ -1917,6 +1935,8 @@ class MainAppLogic(QObject):
             export_from_local_json=False, export_editable_psd=False, psd_script_only=False,
             save_text=True, overwrite=False, format="png",
         )
+        if page_continuity:
+            task["cli"]["context_size"] = max(2, task["cli"]["context_size"])
         self._stop_requested = False
         return self._start_translation_worker(paths, task, source_map={}) is not False
 
@@ -2077,10 +2097,8 @@ class MainAppLogic(QObject):
             except Exception:
                 pass
             
-            # 使用列表副本发送信号，避免引用问题
-            self.task_completed.emit(list(saved_files))
-            if failed_count > 0:
-                self.error_dialog_requested.emit(self._build_task_failure_dialog_message())
+            failure_details = self._build_task_failure_dialog_message() if failed_count else ""
+            self.task_completed.emit(list(saved_files), failure_details)
         except Exception as e:
             self._ui_log(f"Fatal error updating task completion state or emitting signals: {e}", "ERROR")
             import traceback
@@ -2166,6 +2184,11 @@ class MainAppLogic(QObject):
                 source_path
             )
         self.file_translated.emit(dict(info))
+
+    def on_task_resource_status(self, message: str, task_id: int):
+        if task_id == self.current_task_id and not self._shutdown_started:
+            self.resource_status_message = message
+            self.state_manager.set_status_message(message)
 
     def stop_task(self) -> bool:
         """停止翻译任务"""
@@ -2345,6 +2368,7 @@ class TranslationWorker(QObject):
     error = pyqtSignal(str)
     progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(dict)
+    resource_status = pyqtSignal(str)
 
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None):
         super().__init__()
@@ -2848,7 +2872,20 @@ class TranslationWorker(QObject):
                 handler.setLevel(log_level)  # 控制台根据 verbose 设置
 
         results = []
+        guard = None
         try:
+            cli = self.config_dict.get('cli', {})
+
+            def notify_resource(action, pressure):
+                message = self._t(f"resource_protection_{action}", **(vars(pressure) if pressure else {}))
+                self._log_info(message)
+                self.resource_status.emit(message)
+
+            if cli.get('resource_protection', True):
+                guard = ResourceGuard(cli)
+                guard.start()
+                await guard.wait_for_capacity(notify_resource)
+
             from manga_translator.config import (
                 ColorizerConfig,
                 Config,
@@ -2863,8 +2900,9 @@ class TranslationWorker(QObject):
             from manga_translator.manga_translator import MangaTranslator
 
             self._log_info("--- Initializing translator...")
-            translator_params = self.config_dict.get('cli', {})
-            translator_params.update(self.config_dict)
+            translator_params = {**cli, **self.config_dict}
+            if guard:
+                guard.configure(translator_params)
             
             # 根据 verbose 设置设置日志级别
             verbose = translator_params.get('verbose', False)
@@ -2875,6 +2913,21 @@ class TranslationWorker(QObject):
             if font_family:
                 translator_params['font_family'] = font_family
             translator = MangaTranslator(params=translator_params)
+            if guard:
+                from desktop_qt_ui.utils.memory_cleanup import release_idle_image_models
+
+                def switch_to_cpu():
+                    release_idle_image_models()
+                    translator.device = 'cpu'
+
+                async def wait_for_resources():
+                    await guard.wait_for_capacity(notify_resource, reclaim=release_idle_image_models,
+                                                  use_cpu=switch_to_cpu)
+
+                translator.set_resource_checkpoint(
+                    wait_for_resources, on_cuda_oom=lambda: guard.fallback_to_cpu(notify_resource, switch_to_cpu),
+                )
+                translator.set_cancel_check_callback(lambda: not self._is_running)
             self._log_info("--- Translator initialization completed")
             
             # 注册进度钩子，接收后端的批次进度
@@ -3163,7 +3216,6 @@ class TranslationWorker(QObject):
 
         except asyncio.CancelledError as e:
             self._log_warning(f"Task cancelled: {e}")
-            self.logger.warning(f"Task cancelled: {e}")
             self.error.emit(str(e))
         except Exception as e:
             import traceback
@@ -3179,6 +3231,8 @@ class TranslationWorker(QObject):
             
             self.error.emit(friendly_error)
         finally:
+            if guard:
+                guard.stop()
             # 翻译结束后进行完整的内存清理（特别是CPU模式）
             try:
                 # 显式清理大对象引用，帮助GC回收
@@ -3202,6 +3256,9 @@ class TranslationWorker(QObject):
                 full_memory_cleanup(log_callback=self._log_info, unload_models=unload_models)
             except Exception as e:
                 self._log_warning(f"--- [CLEANUP] Warning: Error cleaning up memory: {e}")
+            finally:
+                if guard:
+                    guard.restore()
 
     @pyqtSlot()
     def process(self):
@@ -3272,6 +3329,7 @@ class WorkerSignals(QObject):
     progress = pyqtSignal(str)
     translation_progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(object)
+    resource_status = pyqtSignal(str)
 
 
 class FileScannerRunnable(QRunnable):
@@ -3495,7 +3553,7 @@ class TranslationRunnable(QRunnable):
     
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
-                 file_completed_callback=None):
+                 file_completed_callback=None, resource_callback=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
@@ -3527,6 +3585,8 @@ class TranslationRunnable(QRunnable):
             self.signals.translation_progress.connect(progress_callback, type=Qt.ConnectionType.QueuedConnection)
         if file_completed_callback:
             self.signals.file_completed.connect(file_completed_callback, type=Qt.ConnectionType.QueuedConnection)
+        if resource_callback:
+            self.signals.resource_status.connect(resource_callback, type=Qt.ConnectionType.QueuedConnection)
     
     def stop(self):
         """停止任务"""
@@ -3601,6 +3661,7 @@ class TranslationRunnable(QRunnable):
             )
             worker.error.connect(on_worker_error)
             worker.finished.connect(on_worker_finished)
+            worker.resource_status.connect(self.signals.resource_status.emit, type=Qt.ConnectionType.DirectConnection)
             
             self._current_task = loop.create_task(worker._do_processing())
             loop.run_until_complete(self._current_task)

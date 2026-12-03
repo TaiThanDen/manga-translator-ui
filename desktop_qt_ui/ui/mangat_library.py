@@ -3,27 +3,35 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import sqlite3
 
-from PyQt6.QtCore import QEvent, QSettings, QSize, QTimer, Qt
-from PyQt6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSettings, QSignalBlocker, QSize, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
-    QDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QListWidgetItem, QMessageBox,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QListWidgetItem,
+    QMenu, QMessageBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon, LineEdit, ListWidget, Pivot,
-    PrimaryPushButton, ProgressBar, PushButton, ScrollArea, Slider, SubtitleLabel, TextEdit,
+    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon, IconWidget, LineEdit, ListWidget, Pivot,
+    PrimaryPushButton, ProgressBar, PushButton, ScrollArea, SubtitleLabel, SwitchButton, TextEdit,
     ToolButton, isDarkTheme, qconfig,
 )
 
 from desktop_qt_ui.mangat_store import (
-    ROOT, URL, MangaDex, database, enqueue, order,
+    URL, MangaDex, database, enqueue, has_vietnamese_reference, identifier, library_root, order,
 )
+from desktop_qt_ui.mangat_library_location import check_writable
 from desktop_qt_ui.mangat_memory import SUPPORTED, extract as extract_memory, read_pages, sample_pages
+from desktop_qt_ui.mangat_context import configured_source, linked_memory, save_context_note, work_context
 from desktop_qt_ui import mangat_continuation as continuation
 from desktop_qt_ui.ui import mangat_reader_state as reader_state
+from desktop_qt_ui.ui.mangat_context_view import ContextView
+from desktop_qt_ui.ui.mangat_i18n import tr
+from desktop_qt_ui.ui.mangat_page_progress import PageProgress
 from desktop_qt_ui.ui.mangat_reader_strip import ReaderStrip, fit_size, page_size, read_pixmap, read_spread
+from desktop_qt_ui.ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 
 
 KINDS = {
@@ -50,8 +58,32 @@ def label(text, cls=BodyLabel):
 
 
 class ReaderCombo(ComboBox):
-    def addItem(self, text, data=None):
-        super().addItem(text, userData=data)
+    def addItem(self, text, data=None, *, icon=None):
+        super().addItem(text, icon=icon.qicon() if icon else None, userData=data)
+
+
+class ReaderActionButton(PushButton):
+    """A reader control with a stable, leading icon and a visible state label."""
+
+    def __init__(self, action):
+        super().__init__()
+        self.setMinimumHeight(32)
+        self.clicked.connect(action)
+        content = QHBoxLayout(self)
+        content.setContentsMargins(10, 4, 10, 4)
+        content.setSpacing(9)
+        self.state_icon = IconWidget(self)
+        self.state_icon.setFixedSize(16, 16)
+        self.state_label = BodyLabel(self)
+        for widget in (self.state_icon, self.state_label):
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        content.addWidget(self.state_icon)
+        content.addWidget(self.state_label, 1)
+
+    def set_state(self, name, text, icon):
+        self.state_icon.setIcon(icon)
+        self.state_label.setText(text)
+        self.setAccessibleName(f"{name}: {text}" if name else text)
 
 
 class LibraryTabs(QWidget):
@@ -79,6 +111,8 @@ class LibraryTabs(QWidget):
 
 
 class Library(QWidget):
+    availability_changed = pyqtSignal(str)
+
     def __init__(self, window):
         super().__init__(window)
         self.window = window
@@ -89,12 +123,17 @@ class Library(QWidget):
         self.analysis_future = self.reference_scan = None
         self.continuation_job = None
         self.memory_revision = None
+        self.changing_location = False
+        self.location_error = ""
         self.last_preview = None
         self.chapter_id = self.work_id = self.memory_id = None
         self.index = 0
         self.pages = []
         self.image_path = None
         self.reader_row = None
+        self.reader_zoom = 1.0
+        self.reader_click_origin = None
+        self.fullscreen_state = None
         self.chapter_options = []
         self.catalog_jump = None
         self.settings = QSettings("MangaT", "Reader")
@@ -102,6 +141,10 @@ class Library(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 14, 20, 12)
         layout.setSpacing(9)
+        self.library_toolbar = QWidget()
+        toolbar = QVBoxLayout(self.library_toolbar)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(layout.spacing())
         self.status = label("Dán link MangaDex hoặc dùng menu chuột phải trong Chrome.", CaptionLabel)
         bar = QHBoxLayout()
         self.url = LineEdit()
@@ -111,17 +154,18 @@ class Library(QWidget):
         button("Nhập link", self.import_url, bar, primary=True)
         button("Nhập cặp Anh–Việt", self.import_pair, bar)
         button("Hàng đợi", self.show_inbox, bar)
-        layout.addLayout(bar)
-        layout.addWidget(self.status)
+        toolbar.addLayout(bar)
+        toolbar.addWidget(self.status)
         self.progress = ProgressBar()
         self.progress.hide()
-        layout.addWidget(self.progress)
+        toolbar.addWidget(self.progress)
+        layout.addWidget(self.library_toolbar)
         self.tabs = LibraryTabs()
         layout.addWidget(self.tabs, 1)
         self.build_catalog()
         self.build_reader()
         self.build_memory()
-        self.refresh_works()
+        self.reload_location()
         self.apply_reader_theme()
         qconfig.themeChangedFinished.connect(self.apply_reader_theme)
         self.logic.file_translated.connect(self.record_output)
@@ -194,24 +238,31 @@ class Library(QWidget):
         self.surface.addWidget(self.scroll)
         self.surface.addWidget(self.strip)
         body.addWidget(self.surface, 1)
-        for viewport in (self.scroll.viewport(), self.strip.viewport()):
-            viewport.installEventFilter(self)
+        self.reader_input = (self.scroll.viewport(), self.strip.viewport(), self.image, self.strip.background)
+        for widget in self.reader_input:
+            widget.installEventFilter(self)
+        self.window.installEventFilter(self)
+        self.zoom_render_timer = QTimer(self)
+        self.zoom_render_timer.setSingleShot(True)
+        self.zoom_render_timer.setInterval(28)
+        self.zoom_render_timer.timeout.connect(self.render_zoom)
+        self.zoom_anchor = None
         self.reader_tools = ScrollArea(page)
         self.reader_tools.setFrameShape(QFrame.Shape.NoFrame)
         self.reader_tools.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reader_tools.setWidgetResizable(True)
         self.reader_tools.setMinimumWidth(260)
         self.reader_tools.setMaximumWidth(304)
-        sidebar = CardWidget()
+        sidebar = QFrame()
+        sidebar.setObjectName("mangatReaderToolsPanel")
         self.reader_tools.setWidget(sidebar)
         tools = QVBoxLayout(sidebar)
         tools.setContentsMargins(12, 12, 12, 12)
         body.addWidget(self.reader_tools)
         layout.addLayout(body, 1)
-        self.reading_progress = Slider(Qt.Orientation.Horizontal)
+        self.reading_progress = PageProgress(page)
         self.reading_progress.setRange(0, 0)
-        self.reading_progress.setAccessibleName("Tiến độ đọc trong chương")
-        self.reading_progress.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reading_progress.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.reading_progress.valueChanged.connect(self.seek_page)
         layout.addWidget(self.reading_progress)
         self.reading_lightbar = ProgressBar()
@@ -263,7 +314,27 @@ class Library(QWidget):
         self.reader_quick_option(tools, self.direction, "Chiều đọc")
         self.reader_quick_option(tools, self.header_mode, "Thanh tiêu đề", shortcut="H")
         self.reader_quick_option(tools, self.progress_mode, "Tiến độ", settings_tab=0)
-        button("Cài đặt đọc…", lambda: self.open_reader_settings(), tools)
+        zoom_row = QHBoxLayout()
+        for icon, name, action in (
+            (FluentIcon.ZOOM_OUT, "Thu nhỏ ảnh", lambda: self.zoom_by(1 / 1.2)),
+            (FluentIcon.ZOOM_IN, "Phóng to ảnh", lambda: self.zoom_by(1.2)),
+        ):
+            control = ToolButton(icon)
+            control.setAccessibleName(name)
+            control.setToolTip(name)
+            control.clicked.connect(action)
+            zoom_row.addWidget(control)
+        self.zoom_reset = button("100%", lambda: self.set_reader_zoom(1.0), zoom_row)
+        self.zoom_reset.setToolTip("Đặt lại mức zoom · Ctrl+0")
+        self.fullscreen_button = ToolButton(FluentIcon.FULL_SCREEN)
+        self.fullscreen_button.setAccessibleName("Toàn màn hình")
+        self.fullscreen_button.setToolTip("Toàn màn hình · F11 / Esc")
+        self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
+        zoom_row.addWidget(self.fullscreen_button)
+        tools.addLayout(zoom_row)
+        settings_button = ReaderActionButton(lambda: self.open_reader_settings())
+        settings_button.set_state("", "Cài đặt đọc…", FluentIcon.SETTING)
+        tools.addWidget(settings_button)
         tools.addWidget(label("Bản dịch", SubtitleLabel))
         self.version = ReaderCombo()
         self.version.setAccessibleName("Lớp hiển thị")
@@ -277,6 +348,18 @@ class Library(QWidget):
         for code, name in codes.items():
             self.target.addItem(name, code)
         tools.addWidget(self.target)
+        self.scene_translation = SwitchButton()
+        self.scene_translation.setObjectName("mangatSceneTranslation")
+        self.scene_translation.setAccessibleName(tr("reader.scene_translation"))
+        self.scene_translation.indicator.setAccessibleName(tr("reader.scene_translation"))
+        self.scene_translation.setOnText(tr("reader.scene_translation_on"))
+        self.scene_translation.setOffText(tr("reader.scene_translation_off"))
+        self.scene_translation.setToolTip(tr("reader.scene_translation_hint"))
+        self.scene_translation.checkedChanged.connect(self.save_scene_translation)
+        self.target.currentIndexChanged.connect(self.update_scene_translation)
+        self.logic.config_service.config_changed.connect(self.update_scene_translation)
+        self.update_scene_translation()
+        tools.addWidget(self.scene_translation)
         translation = QHBoxLayout()
         self.translate_button = button("Dịch chương", self.translate, translation, primary=True)
         self.cancel_button = button("Dừng", self.cancel_task, translation)
@@ -312,44 +395,61 @@ class Library(QWidget):
             ("F", self.toggle_reader_tools), ("M", self.toggle_reader_tools),
             ("H", self.toggle_header), ("I", lambda: self.cycle_reader_option(self.fit)),
             ("O", self.toggle_spread_offset),
+            ("F11", self.toggle_fullscreen), ("Escape", self.exit_fullscreen),
+            ("Ctrl+=", lambda: self.zoom_by(1.2)), ("Ctrl++", lambda: self.zoom_by(1.2)),
+            ("Ctrl+-", lambda: self.zoom_by(1 / 1.2)), ("Ctrl+0", lambda: self.set_reader_zoom(1.0)),
         ):
             shortcut = QShortcut(QKeySequence(key), page)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(action)
+            if key == "Escape":
+                self.fullscreen_escape = shortcut
+                shortcut.setEnabled(False)
         self.show_page(0)
 
     def build_reader_settings(self):
-        self.reader_settings = QDialog(self.reader_page)
+        self.reader_settings = FluentSecondaryDialog(self.reader_page)
         self.reader_settings.setWindowTitle("Cài đặt đọc")
         self.reader_settings.resize(480, 350)
         layout = QVBoxLayout(self.reader_settings)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.addWidget(label("Cài đặt đọc", SubtitleLabel))
         self.reader_settings_tabs = LibraryTabs()
         layout.addWidget(self.reader_settings_tabs, 1)
 
         page_layout = QWidget()
         options = QFormLayout(page_layout)
         self.mode = self.reader_option(options, "Kiểu đọc", "mode", [
-            ("Một trang", "single"), ("Hai trang", "double"),
-            ("Cuộn dọc", "vertical"), ("Cuộn ngang", "horizontal"),
+            ("Một trang", "single", FluentIcon.DOCUMENT),
+            ("Hai trang", "double", FluentIcon.DICTIONARY),
+            ("Cuộn dọc", "vertical", FluentIcon.SCROLL),
+            ("Cuộn ngang", "horizontal", FluentIcon.MOVE),
         ])
         self.direction = self.reader_option(options, "Chiều đọc", "direction", [
-            ("Trái sang phải", "ltr"), ("Phải sang trái", "rtl"),
+            ("Trái sang phải", "ltr", FluentIcon.PAGE_RIGHT),
+            ("Phải sang trái", "rtl", FluentIcon.PAGE_LEFT),
         ])
         self.spread = self.reader_option(options, "Ghép trang đôi", "spread", [
-            ("Ghép từ trang 1", "plain"), ("Bìa đứng riêng", "offset"),
+            ("Ghép từ trang 1", "plain", FluentIcon.LAYOUT),
+            ("Bìa đứng riêng", "offset", FluentIcon.COPY),
         ])
         self.header_mode = self.reader_option(options, "Thanh tiêu đề", "header", [
-            ("Hiện tiêu đề", "show"), ("Ẩn tiêu đề", "hide"),
+            ("Hiện tiêu đề", "show", FluentIcon.VIEW),
+            ("Ẩn tiêu đề", "hide", FluentIcon.HIDE),
         ])
         self.progress_mode = self.reader_option(options, "Thanh tiến độ", "progress", [
-            ("Thanh kéo tiến độ", "show"), ("Vạch tiến độ", "light"), ("Ẩn tiến độ", "hide"),
+            ("Tiến độ theo trang", "show", FluentIcon.MIX_VOLUMES),
+            ("Vạch tiến độ", "light", FluentIcon.REMOVE),
+            ("Ẩn tiến độ", "hide", FluentIcon.HIDE),
         ])
         self.reader_settings_tabs.addTab(page_layout, "Bố cục")
 
         fit_page = QWidget()
         self.fit = self.reader_option(QFormLayout(fit_page), "Khung ảnh", "fit", [
-            ("Vừa màn hình", "both"), ("Vừa chiều rộng", "width"),
-            ("Vừa chiều cao", "height"), ("Tỷ lệ gốc", "actual"),
+            ("Vừa màn hình", "both", FluentIcon.FULL_SCREEN),
+            ("Vừa chiều rộng", "width", FluentIcon.FIT_PAGE),
+            ("Vừa chiều cao", "height", FluentIcon.UP),
+            ("Tỷ lệ gốc", "actual", FluentIcon.PHOTO),
         ])
         self.reader_settings_tabs.addTab(fit_page, "Ảnh")
 
@@ -364,13 +464,17 @@ class Library(QWidget):
             ("H", "Ẩn / hiện thanh tiêu đề"),
             ("I", "Đổi khung ảnh"),
             ("O", "Đổi cách ghép ở chế độ hai trang"),
+            ("F11 / Esc", "Toàn màn hình / Thoát"),
+            ("Ctrl + cuộn / Chụm hai ngón", "Phóng to / thu nhỏ ảnh"),
+            ("Ctrl + 0", "Đặt lại mức zoom"),
         ):
             keys.addRow(label(key, CaptionLabel), label(action))
         self.reader_settings_tabs.addTab(key_page, "Phím tắt")
 
         behavior = QWidget()
         self.chapter_boundary = self.reader_option(QFormLayout(behavior), "Khi lật ở cuối chương", "chapterBoundary", [
-            ("Dừng ở trang cuối", "stay"), ("Sang chương sau", "advance"),
+            ("Dừng ở trang cuối", "stay", FluentIcon.PAUSE),
+            ("Sang chương sau", "advance", FluentIcon.SKIP_FORWARD),
         ])
         self.reader_settings_tabs.addTab(behavior, "Hành vi")
         actions = QHBoxLayout()
@@ -386,19 +490,19 @@ class Library(QWidget):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
-        control = button("", lambda: self.cycle_reader_option(combo), layout)
+        control = ReaderActionButton(lambda: self.cycle_reader_option(combo))
+        layout.addWidget(control)
         layout.setStretch(0, 1)
         control.setToolTip(f"Đổi {title.lower()}" + (f" · {shortcut}" if shortcut else ""))
 
         def sync(*_):
-            control.setText(combo.currentText())
-            control.setAccessibleName(f"{title}: {combo.currentText()}")
+            control.set_state(title, combo.currentText(), combo.itemIcon(combo.currentIndex()))
 
         combo.currentIndexChanged.connect(sync)
         sync()
         if settings_tab is not None:
             gear = ToolButton(FluentIcon.SETTING, row)
-            gear.setFixedSize(32, control.sizeHint().height())
+            gear.setFixedSize(32, control.minimumHeight())
             gear.setAccessibleName(f"Cài đặt {title.lower()}")
             gear.setToolTip(gear.accessibleName())
             gear.clicked.connect(lambda: self.open_reader_settings(settings_tab))
@@ -415,13 +519,24 @@ class Library(QWidget):
             self.cycle_reader_option(self.spread)
 
     def build_memory(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        self.memory_title = label("Chọn một bộ truyện để quản lý ngữ cảnh.")
-        layout.addWidget(self.memory_title)
-        self.memories = ListWidget()
-        self.memories.currentItemChanged.connect(self.load_memory)
-        layout.addWidget(self.memories, 1)
+        self.context_view = ContextView(self)
+        self.context_view.add_requested.connect(self.new_memory)
+        self.context_view.edit_requested.connect(self.load_memory)
+        self.context_view.edit_linked_requested.connect(self.edit_linked_memory)
+        self.context_view.source_requested.connect(self.open_context_source)
+        self.context_view.retry_requested.connect(self.retry_memory)
+        self.context_view.library_requested.connect(self.context_library_menu)
+        self.tabs.addTab(self.context_view, "Ngữ cảnh")
+        self.tabs.stack.currentChanged.connect(
+            lambda index: self.refresh_memory() if index == 2 else None
+        )
+
+        self.memory_editor = QDialog(self)
+        self.memory_editor.resize(520, 360)
+        layout = QVBoxLayout(self.memory_editor)
+        self.memory_link = None
+        self.memory_hint = label("", CaptionLabel)
+        layout.addWidget(self.memory_hint)
         form = QFormLayout()
         self.memory_kind = ReaderCombo()
         for name, kind in KINDS.items():
@@ -439,57 +554,161 @@ class Library(QWidget):
         self.known_from.setPlaceholderText("Số chương đã biết, ví dụ 64 hoặc 64.5")
         self.evidence = LineEdit()
         self.evidence.setPlaceholderText("Ví dụ bản tiếng Việt, chương 64, trang 8")
-        form.addRow("Loại", self.memory_kind)
-        form.addRow("Ngôn ngữ đích", self.memory_language)
-        form.addRow("Chủ đề", self.subject)
-        form.addRow("Nội dung", self.value)
-        form.addRow("Biết từ chương", self.known_from)
-        form.addRow("Dẫn chứng", self.evidence)
+        form.addRow(label("Loại"), self.memory_kind)
+        form.addRow(label("Ngôn ngữ đích"), self.memory_language)
+        form.addRow(label("Chủ đề"), self.subject)
+        form.addRow(label("Nội dung"), self.value)
+        form.addRow(label("Biết từ chương"), self.known_from)
+        form.addRow(label("Dẫn chứng"), self.evidence)
         layout.addLayout(form)
+        self.memory_error = label("", CaptionLabel)
+        layout.addWidget(self.memory_error)
         actions = QHBoxLayout()
-        button("Mục mới", self.new_memory, actions)
-        button("Lưu ngữ cảnh", self.save_memory, actions)
-        button("Thử lại bộ nhớ chương", self.retry_memory, actions)
+        actions.addStretch()
+        button("Hủy", self.memory_editor.reject, actions)
+        button("Lưu ngữ cảnh", self.save_memory, actions, primary=True)
         layout.addLayout(actions)
-        self.tabs.addTab(page, "Ngữ cảnh")
 
     def apply_reader_theme(self):
-        color = "#1c1c1c" if isDarkTheme() else "#e9edf2"
+        self.apply_reader_canvas()
+        dark = isDarkTheme()
+        panel = "#292929" if dark else "#ffffff"
+        border = "#414141" if dark else "#dce2e9"
+        self.reader_tools.widget().setStyleSheet(
+            f"QFrame#mangatReaderToolsPanel {{ background-color: {panel}; border: 1px solid {border}; }}"
+        )
+        self.reading_progress.update()
+        self.context_view.apply_theme()
+
+    def apply_reader_canvas(self):
+        cinema = self.fullscreen_state is not None
+        color = "#101216" if cinema else ("#1c1c1c" if isDarkTheme() else "#e9edf2")
         style = f"background-color: {color};"
         self.surface.setStyleSheet(f"QStackedWidget#mangatReaderSurface {{ {style} }}")
         self.scroll.viewport().setStyleSheet(style)
         self.strip.viewport().setStyleSheet(style)
         self.strip.background.setStyleSheet(style)
+        self.reading_progress.cinema = cinema
+        self.reading_progress.update()
 
     def reader_option(self, layout, title, key, choices):
         combo = ReaderCombo()
         field_label = label(title, CaptionLabel)
         field_label.setBuddy(combo)
         combo.setAccessibleName(title)
-        for name, value in choices:
-            combo.addItem(name, value)
+        for name, value, icon in choices:
+            combo.addItem(name, value, icon=icon)
         saved = self.settings.value(key, choices[0][1])
         combo.setCurrentIndex(max(0, combo.findData(saved)))
+        combo.setIcon(combo.itemIcon(combo.currentIndex()))
         combo.currentIndexChanged.connect(lambda _: self.set_reader_option(key, combo))
         layout.addRow(field_label, combo)
         return combo
 
     def set_reader_option(self, key, combo):
+        combo.setIcon(combo.itemIcon(combo.currentIndex()))
         self.settings.setValue(key, combo.currentData())
         self.apply_chrome()
+        if key == "fit":
+            self.set_reader_zoom(1.0)
         if key in {"mode", "fit", "direction", "spread"}:
             self.render_page()
 
     def apply_chrome(self):
-        show_header = self.header_mode.currentData() == "show"
+        fullscreen = self.fullscreen_state is not None
+        show_header = not fullscreen and self.header_mode.currentData() == "show"
         self.reader_header.setVisible(show_header)
-        self.reader_reopen.setVisible(not show_header and self.reader_tools.isHidden())
+        self.reader_reopen.setVisible(not fullscreen and not show_header and self.reader_tools.isHidden())
         progress = self.progress_mode.currentData()
         self.reading_progress.setVisible(bool(self.pages) and progress == "show")
         self.reading_lightbar.setVisible(bool(self.pages) and progress == "light")
         spread_applicable = self.mode.currentData() == "double"
         self.spread_quick.setVisible(spread_applicable)
         self.spread.setEnabled(spread_applicable)
+
+    def toggle_fullscreen(self):
+        if self.fullscreen_state is not None:
+            self.exit_fullscreen()
+            return
+        if not self.pages:
+            return
+        widgets = [self.library_toolbar, self.tabs.pivot, self.reader_tools]
+        widgets.extend(widget for widget in (
+            getattr(self.window, "navigationInterface", None),
+            getattr(self.window, "titleBar", None),
+        ) if widget is not None)
+        layouts = [self.layout(), self.reader_page.layout()]
+        if getattr(self.window, "widgetLayout", None) is not None:
+            layouts.append(self.window.widgetLayout)
+        self.fullscreen_state = (
+            self.window.windowState() & ~Qt.WindowState.WindowFullScreen,
+            [(widget, widget.isHidden()) for widget in widgets],
+            [(layout, layout.contentsMargins(), layout.spacing()) for layout in layouts],
+        )
+        for widget in widgets:
+            widget.hide()
+        for layout in layouts:
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+        self.fullscreen_escape.setEnabled(True)
+        self.fullscreen_button.setAccessibleName("Thoát toàn màn hình")
+        self.fullscreen_button.setToolTip("Thoát toàn màn hình · F11 / Esc")
+        self.apply_chrome()
+        self.apply_reader_canvas()
+        self.window.showFullScreen()
+        self.reader_page.setFocus()
+
+    def exit_fullscreen(self):
+        if self.fullscreen_state is None:
+            return
+        state, widgets, layouts = self.fullscreen_state
+        self.fullscreen_state = None
+        for widget, hidden in widgets:
+            widget.setVisible(not hidden)
+        for layout, margins, spacing in layouts:
+            layout.setContentsMargins(margins)
+            layout.setSpacing(spacing)
+        self.fullscreen_escape.setEnabled(False)
+        self.fullscreen_button.setAccessibleName("Toàn màn hình")
+        self.fullscreen_button.setToolTip("Toàn màn hình · F11 / Esc")
+        self.apply_chrome()
+        self.apply_reader_canvas()
+        if self.window.isFullScreen():
+            self.window.setWindowState(state)
+        self.reader_page.setFocus()
+
+    def set_reader_zoom(self, scale, global_point=None):
+        if not self.pages:
+            return
+        scale = min(4.0, max(0.5, scale))
+        if abs(self.reader_zoom - scale) < 0.0001:
+            return
+        self.reader_zoom = scale
+        self.zoom_reset.setText(f"{scale:.0%}")
+        viewport = self.scroll.viewport()
+        bounds = self.reader_image_bounds()
+        if bounds and self.surface.currentWidget() is self.scroll:
+            point = viewport.mapFromGlobal(global_point) if global_point is not None else viewport.rect().center()
+            x = min(1.0, max(0.0, (point.x() - bounds.x()) / bounds.width()))
+            y = min(1.0, max(0.0, (point.y() - bounds.y()) / bounds.height()))
+            self.zoom_anchor = (self.chapter_id, self.index, point, x, y)
+        if not self.zoom_render_timer.isActive():
+            self.zoom_render_timer.start()
+
+    def zoom_by(self, factor, global_point=None):
+        self.set_reader_zoom(self.reader_zoom * factor, global_point)
+
+    def render_zoom(self):
+        anchor, self.zoom_anchor = self.zoom_anchor, None
+        self.render_page()
+        if not anchor or self.surface.currentWidget() is not self.scroll:
+            return
+        chapter, index, point, x, y = anchor
+        bounds = self.reader_image_bounds()
+        if bounds and (chapter, index) == (self.chapter_id, self.index):
+            hbar, vbar = self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()
+            hbar.setValue(hbar.value() + round(bounds.x() + bounds.width() * x - point.x()))
+            vbar.setValue(vbar.value() + round(bounds.y() + bounds.height() * y - point.y()))
 
     def toggle_header(self):
         self.cycle_reader_option(self.header_mode)
@@ -651,6 +870,7 @@ class Library(QWidget):
                   AND chapter IN (SELECT id FROM chapters WHERE work=?)
             """, (self.work_id,))
         self.status.setText(f"Đã đưa {cursor.rowcount} tác vụ cập nhật bộ nhớ về hàng đợi.")
+        self.refresh_memory()
 
     def queue(self, *args):
         try:
@@ -674,8 +894,60 @@ class Library(QWidget):
         dialog.setText("\n".join(rows) or "Hàng đợi trống.")
         dialog.exec()
 
+    def location_busy(self):
+        worker = getattr(self.logic, "_translate_future", None)
+        return (bool(self.future or self.continuation_job or self.analysis_future
+                     or self.reference_scan or self.active_translation)
+                or self.logic.state_manager.is_translating()
+                or (worker is not None and not worker.done()))
+
+    def set_location_error(self, error):
+        message = ("Không truy cập hoặc ghi được thư viện MangaT. "
+                   "Kiểm tra ổ đĩa và quyền ghi trong Cài đặt." if error else "")
+        changed = message != self.location_error
+        self.location_error = message
+        self.setEnabled(not message)
+        if message:
+            self.status.setText(message)
+        elif changed:
+            self.status.setText("Đã kết nối với thư viện MangaT.")
+        if changed:
+            self.availability_changed.emit(message)
+
+    def reload_location(self, *, reopen=True):
+        try:
+            with database():
+                pass
+            check_writable(library_root())
+            self.refresh_works()
+            if self.chapter_id and (not reopen or not self.open_chapter(self.chapter_id)):
+                self.chapter_id = self.reader_row = self.image_path = None
+                self.pages = []
+                self.tabs.setCurrentIndex(0)
+        except (OSError, sqlite3.Error) as error:
+            self.set_location_error(error)
+        else:
+            self.set_location_error(None)
+
     def poll(self):
+        if self.changing_location:
+            return
+        if self.location_error:
+            self.reload_location()
+            if self.location_error:
+                return
+        try:
+            if not os.access(library_root(), os.W_OK):
+                raise PermissionError()
+            self.poll_jobs()
+        except (OSError, sqlite3.Error) as error:
+            self.set_location_error(error)
+
+    def poll_jobs(self):
+        continuation_job = self.continuation_job
         self.poll_continuation()
+        if continuation_job and not self.continuation_job and self.tabs.currentIndex() == 2:
+            self.refresh_memory()
         if self.analysis_future and self.analysis_future.done():
             future, self.analysis_future = self.analysis_future, None
             self.extract_button.setEnabled(True)
@@ -691,6 +963,9 @@ class Library(QWidget):
             state = self.logic.state_manager
             if state.is_translating():
                 self.progress.setValue(int(state.get_translation_progress()))
+                resource_status = getattr(self.logic, "resource_status_message", "")
+                if resource_status and self.cancel_button.isEnabled():
+                    self.status.setText(resource_status)
             else:
                 self.status.setText(state.get_status_message())
                 chapter, language, indices, output = self.active_translation
@@ -729,7 +1004,9 @@ class Library(QWidget):
             self.status.setText(error or "Đã nhập vào thư viện MangaT.")
             if work:
                 self.refresh_works(work)
-                if job["kind"] in ("chapter", "pair") and job["role"] == "translate":
+                if self.reader_row and self.reader_row["work"] == work:
+                    self.update_scene_translation()
+                if job["kind"] in ("chapter", "pair", "browser") and job["role"] == "translate":
                     self.open_chapter(job["item"])
                 elif job["kind"] == "catalog" and self.reader_row and self.reader_row["work"] == work:
                     self.refresh_reader_chapters()
@@ -751,7 +1028,7 @@ class Library(QWidget):
             self.window.showNormal() if self.window.isMinimized() else self.window.show()
             self.window.raise_()
             self.window.activateWindow()
-            self.status.setText("Đang tải từ MangaDex…")
+            self.status.setText("Đang mở ảnh từ tab…" if job["kind"] == "browser" else "Đang tải từ MangaDex…")
 
     @staticmethod
     def import_job(job):
@@ -785,7 +1062,7 @@ class Library(QWidget):
         previous = self.work_id
         self.work_id = item.data(USER_ROLE) if item else None
         self.catalog_button.setEnabled(bool(item))
-        self.resume_button.setEnabled(bool(item and self.settings.value(f"lastRead/{self.work_id}")))
+        self.resume_button.setEnabled(bool(item and self.last_read_chapter()))
         if item:
             with database() as db:
                 work = db.execute("SELECT * FROM works WHERE id=?", (self.work_id,)).fetchone()
@@ -793,7 +1070,6 @@ class Library(QWidget):
                                        (self.work_id,)).fetchall()
             self.heading.setText(work["title"])
             self.description.setText((work["description"] or "")[:320])
-            self.memory_title.setText(work["title"])
             selected = self.language_filter.currentData() if previous == self.work_id else ""
             self.language_filter.blockSignals(True)
             self.language_filter.clear()
@@ -805,6 +1081,7 @@ class Library(QWidget):
             self.language_filter.blockSignals(False)
         self.refresh_chapters()
         if previous != self.work_id:
+            self.memory_editor.reject()
             self.refresh_memory()
 
     def request_catalog(self):
@@ -842,8 +1119,13 @@ class Library(QWidget):
             if role == "reference" or not self.open_chapter(item_id):
                 self.queue("chapter", item_id, role)
 
+    def last_read_chapter(self):
+        with database() as db:
+            row = db.execute("SELECT chapter FROM reading_history WHERE work=?", (self.work_id,)).fetchone()
+        return row[0] if row else self.settings.value(f"lastRead/{self.work_id}")
+
     def resume_work(self):
-        chapter = self.settings.value(f"lastRead/{self.work_id}")
+        chapter = self.last_read_chapter()
         if chapter and not self.open_chapter(chapter):
             self.queue("chapter", chapter, "translate")
 
@@ -858,12 +1140,16 @@ class Library(QWidget):
             return False
         self.chapter_id, self.pages = item, pages
         self.reader_row = dict(row)
+        self.update_scene_translation()
         with database() as db:
             has_pair = db.execute("SELECT 1 FROM edition_pairs WHERE source=? OR reference=?",
                                   (item, item)).fetchone()
+            db.execute("""
+                INSERT INTO reading_history(work, chapter) VALUES(?,?)
+                ON CONFLICT(work) DO UPDATE SET chapter=excluded.chapter
+            """, (row["work"], item))
         self.paired_button.setVisible(bool(has_pair))
         self.paired_manual.setVisible(bool(has_pair))
-        self.settings.setValue(f"lastRead/{row['work']}", item)
         if self.work_id == row["work"]:
             self.resume_button.setEnabled(True)
         self.ocr_button.setVisible(bool(row["reference"]))
@@ -985,9 +1271,13 @@ class Library(QWidget):
         self.reading_progress.blockSignals(False)
         self.reading_lightbar.setRange(0, len(self.pages))
         self.reading_lightbar.setValue(index + 1)
-        with database() as db:
-            db.execute("UPDATE chapters SET resume=? WHERE id=?", (index, self.chapter_id))
-        self.render_page()
+        try:
+            with database() as db:
+                db.execute("UPDATE chapters SET resume=? WHERE id=?", (index, self.chapter_id))
+            self.render_page()
+        except (OSError, sqlite3.Error) as error:
+            self.set_location_error(error)
+            return
         if jump:
             if self.mode.currentData() in ("single", "double"):
                 self.scroll.verticalScrollBar().setValue(0)
@@ -1025,10 +1315,11 @@ class Library(QWidget):
             + (" · Đang hiện bản nguồn" if language and self.index not in versions else "")
         )
         mode, fit = self.mode.currentData(), self.fit.currentData()
+        zoom = self.reader_zoom
         if mode not in ("single", "double"):
             self.surface.setCurrentWidget(self.strip)
             paths = [versions.get(index, path) for index, path in enumerate(self.pages)]
-            self.strip.configure(paths, mode, fit, self.direction.currentData() == "rtl", self.index)
+            self.strip.configure(paths, mode, fit, self.direction.currentData() == "rtl", self.index, zoom)
             return
         self.surface.setCurrentWidget(self.scroll)
         if mode == "double":
@@ -1037,13 +1328,13 @@ class Library(QWidget):
             paths = [versions.get(number, self.pages[number]) for number in group]
             rtl = self.direction.currentData() == "rtl"
             viewport = self.scroll.viewport().size()
-            cache_key = tuple(paths), viewport.width(), viewport.height(), fit, rtl
+            cache_key = tuple(paths), viewport.width(), viewport.height(), fit, rtl, zoom
             if self.image_path == cache_key:
                 return
-            pixmap = read_spread(paths, viewport, fit, rtl)
+            pixmap = read_spread(paths, viewport, fit, rtl, zoom)
         else:
             path = versions.get(self.index, self.pages[self.index])
-            size = fit_size(page_size(path), self.scroll.viewport().size(), fit)
+            size = fit_size(page_size(path), self.scroll.viewport().size(), fit, zoom)
             cache_key = path, size.width(), size.height()
             if self.image_path == cache_key:
                 return
@@ -1056,34 +1347,145 @@ class Library(QWidget):
             self.image.setPixmap(pixmap)
         self.image_path = cache_key
 
+    def reader_image_bounds(self):
+        pixmap = self.image.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return QRect()
+        size = pixmap.deviceIndependentSize().toSize()
+        content = self.image.contentsRect()
+        top_left = content.topLeft() + QPoint(
+            (content.width() - size.width()) // 2, (content.height() - size.height()) // 2,
+        )
+        return QRect(self.image.mapTo(self.scroll.viewport(), top_left), size)
+
+    def reader_click(self, global_point):
+        area = self.surface.currentWidget()
+        viewport = area.viewport()
+        point = viewport.mapFromGlobal(global_point)
+        if not viewport.rect().contains(point):
+            return False
+        if area is self.scroll:
+            bounds = self.reader_image_bounds()
+        else:
+            # Strip labels are passive. Use the full visible page bounds to
+            # distinguish artwork from the left and right margins.
+            local = self.strip.background.mapFromGlobal(global_point)
+            bounds = QRect()
+            for item in self.strip.labels:
+                if item.geometry().contains(local):
+                    bounds = QRect(item.mapTo(viewport, QPoint()), item.size())
+                    break
+            if not bounds and self.strip.labels:
+                item = self.strip.labels[self.index]
+                bounds = QRect(item.mapTo(viewport, QPoint()), item.size())
+        if not bounds:
+            return False
+        if bounds.contains(point):
+            if self.reader_tools.isHidden():
+                self.toggle_reader_tools()
+            return True
+        if bounds.top() <= point.y() <= bounds.bottom():
+            self.key_page(-1 if point.x() < bounds.left() else 1)
+            return True
+        return False
+
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Resize and watched in (self.scroll.viewport(), self.strip.viewport()):
+        kind = event.type()
+        if kind == QEvent.Type.WindowStateChange and watched is self.window:
+            if self.fullscreen_state is not None and event.oldState() & Qt.WindowState.WindowFullScreen:
+                if not self.window.isFullScreen():
+                    QTimer.singleShot(0, self.exit_fullscreen)
+        if kind == QEvent.Type.Resize and watched in (self.scroll.viewport(), self.strip.viewport()):
             QTimer.singleShot(0, self.render_page)
+        if watched in self.reader_input and self.pages:
+            if kind == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                delta = event.angleDelta().y() or event.pixelDelta().y()
+                self.zoom_by(1.2 ** (delta / 120), event.globalPosition().toPoint())
+                return True
+            if kind == QEvent.Type.NativeGesture and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                self.zoom_by(1 + event.value(), event.globalPosition().toPoint())
+                return True
+            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                area = self.surface.currentWidget()
+                self.reader_click_origin = (
+                    event.globalPosition().toPoint(),
+                    area.horizontalScrollBar().value(),
+                    area.verticalScrollBar().value(),
+                )
+            if kind == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+                if self.reader_click_origin is not None and self.reader_zoom > 1.0:
+                    origin, scroll_x, scroll_y = self.reader_click_origin
+                    delta = event.globalPosition().toPoint() - origin
+                    if delta.manhattanLength() >= QApplication.startDragDistance():
+                        area = self.surface.currentWidget()
+                        area.horizontalScrollBar().setValue(scroll_x - delta.x())
+                        area.verticalScrollBar().setValue(scroll_y - delta.y())
+                        return True
+            if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                point = event.globalPosition().toPoint()
+                origin, self.reader_click_origin = self.reader_click_origin, None
+                if origin is not None and (point - origin[0]).manhattanLength() < QApplication.startDragDistance():
+                    if self.reader_click(point):
+                        self.reader_page.setFocus()
+                        return True
         return super().eventFilter(watched, event)
+
+    def update_scene_translation(self, *_):
+        mode = self.logic.config_service.get_config().translator.translator
+        available = self.reader_row is not None and self.target.currentData() == "VIN" and mode in SUPPORTED
+        checked = False
+        if available:
+            work = self.reader_row["work"]
+            key = f"translation/sceneByWork/{work}"
+            if self.settings.contains(key):
+                checked = self.settings.value(key, type=bool)
+            else:
+                with database() as db:
+                    checked = not has_vietnamese_reference(db, work)
+        self.scene_translation.setEnabled(available)
+        with QSignalBlocker(self.scene_translation):
+            self.scene_translation.setChecked(checked)
+
+    def save_scene_translation(self, checked):
+        if self.reader_row and self.scene_translation.isEnabled():
+            self.settings.setValue(f"translation/sceneByWork/{self.reader_row['work']}", checked)
 
     def translate(self):
         if not self.pages:
             return
         language, chapter = self.target.currentData(), self.chapter_id
-        context = continuation.continuation_context(chapter, language)
-        output = ROOT / "translations" / chapter / language / continuation.snapshot(chapter, language, context)
         mode = self.logic.config_service.get_config().translator.translator
         if mode in {"none", "original"}:
             self.status.setText("Chọn translator trong cài đặt app để dịch chương.")
             return
-        ignores_context = context and mode not in {"openai", "openai_hq", "gemini", "gemini_hq"}
-        if self.logic.start_library_translation(self.pages, str(output), language, context):
+        self.update_scene_translation()
+        scene = self.scene_translation.isEnabled() and self.scene_translation.isChecked()
+        context = continuation.continuation_context(chapter, language)
+        rag_work = ""
+        if scene and self.reader_row and all(item["kind"] == "external_style_example" for item in context):
+            work = self.reader_row["work"]
+            with database() as db:
+                if not has_vietnamese_reference(db, work):
+                    rag_work = work
+        run = continuation.snapshot(chapter, language, context, scene_translation=scene, rag_work=rag_work)
+        output = library_root() / "translations" / chapter / language / run
+        if self.logic.start_library_translation(self.pages, str(output), language, context,
+                                                scene_translation=scene, rag_work=rag_work):
             self.active_translation = (chapter, language, dict(zip(self.pages, range(len(self.pages)))), output)
             self.cancel_button.setEnabled(True)
             self.progress.setValue(0)
             self.progress.show()
-            self.status.setText("Đang dịch. Translator này bỏ qua ngữ cảnh MangaT." if ignores_context
-                                else "Đang dịch bằng translator đã chọn trong app…")
+            if scene:
+                self.status.setText(tr("reader.scene_translation_running"))
+            elif context and mode not in SUPPORTED:
+                self.status.setText("Đang dịch. Translator này bỏ qua ngữ cảnh MangaT.")
+            else:
+                self.status.setText("Đang dịch bằng translator đã chọn trong app…")
 
     def ocr_reference(self):
         if not self.pages:
             return False
-        output = ROOT / "reference-ocr" / self.chapter_id
+        output = library_root() / "reference-ocr" / self.chapter_id
         if self.logic.start_library_translation(self.pages, str(output), self.target.currentData(),
                                                 [], reference=True):
             self.active_translation = (self.chapter_id, "", {}, output)
@@ -1139,24 +1541,44 @@ class Library(QWidget):
             self.status.setText("Đang dừng tác vụ…")
 
     def open_reference_text(self):
-        from manga_translator.utils.path_manager import get_original_txt_path
+        from manga_translator.utils.path_manager import find_json_path, get_original_txt_path
 
         if not self.pages:
             return
-        path = Path(get_original_txt_path(self.pages[self.index], create_dir=False))
-        if not path.is_file():
+        image = self.pages[self.index]
+        path = Path(get_original_txt_path(image, create_dir=False))
+        notes = []
+        sidecar = find_json_path(image)
+        if sidecar:
+            try:
+                with Path(sidecar).open(encoding="utf-8") as file:
+                    payload = json.loads(file.read(4_000_001))
+                entry = payload.get(str(Path(image).absolute()), payload)
+                for row in entry.get("regions", ()):
+                    note = row.get("reader_layout_fallback")
+                    if isinstance(note, dict) and note.get("text"):
+                        notes.append(note["text"])
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
+        source_text = ""
+        if path.is_file():
+            with path.open(encoding="utf-8", errors="replace") as file:
+                source_text = file.read(100_000)
+        if not notes and not source_text:
             self.status.setText("Chưa có chữ OCR cho trang này. Hãy chạy OCR bản tham khảo trước.")
             return
         from PyQt6.QtWidgets import QDialog
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"Chữ từ bản tham khảo · Trang {self.index + 1}")
+        dialog.setWindowTitle(f"Chữ trang này · Trang {self.index + 1}")
         dialog.resize(600, 470)
         layout = QVBoxLayout(dialog)
         text = TextEdit()
         text.setReadOnly(True)
-        with path.open(encoding="utf-8", errors="replace") as file:
-            text.setPlainText(file.read(100_000))
+        content = ["Bản dịch của các ô giữ ảnh gốc\n\n" + "\n\n".join(notes)] if notes else []
+        if source_text:
+            content.append(source_text)
+        text.setPlainText("\n\n".join(content))
         layout.addWidget(text)
         button("Đóng", dialog.accept, layout)
         dialog.exec()
@@ -1168,13 +1590,13 @@ class Library(QWidget):
         if not row:
             return
         self.refresh_works(row["work"])
+        self.tabs.setCurrentIndex(2)
         self.new_memory()
         self.known_from.setText(row["number"] or "")
         self.evidence.setText(
             f"MangaDex · chương {row['number'] or '—'} · trang {self.index + 1} · "
             f"{row['language'] or '—'} · {row['groups_text'] or '—'}"[:250]
         )
-        self.tabs.setCurrentIndex(2)
         self.subject.setFocus()
 
     def record_output(self, info):
@@ -1192,64 +1614,168 @@ class Library(QWidget):
             self.refresh_versions()
 
     def refresh_memory(self):
-        with database() as db:
-            items = db.execute("""
-                SELECT memory.*, memory_sources.quote FROM memory
-                LEFT JOIN memory_sources ON memory_sources.memory_id=memory.id
-                WHERE work=? ORDER BY memory.id DESC
-            """, (self.work_id,)).fetchall()
-        self.memories.clear()
-        names = {value: key for key, value in KINDS.items()}
-        for row in items:
-            item = QListWidgetItem(f"{names[row['kind']]} · {row['subject']}")
-            if row["quote"]:
-                item.setToolTip(row["evidence"] + "\n" + row["quote"])
-            item.setData(USER_ROLE, dict(row))
-            self.memories.addItem(item)
-        self.new_memory()
+        title, can_retry = "", False
+        source, linked, error = None, [], ""
+        entries = work_context(self.work_id)
+        if self.work_id:
+            with database() as db:
+                row = db.execute("SELECT title FROM works WHERE id=?", (self.work_id,)).fetchone()
+                title = row["title"] if row else ""
+                can_retry = bool(db.execute("""
+                    SELECT 1 FROM chapter_memory_jobs j JOIN chapters c ON c.id=j.chapter
+                     WHERE c.work=? AND j.state='failed' LIMIT 1
+                """, (self.work_id,)).fetchone())
+            try:
+                source = self.context_source()
+                if source:
+                    linked = linked_memory(source, self.work_id, include_edited=False)
+            except (OSError, ValueError, sqlite3.Error):
+                error = "Kho ngữ cảnh liên kết không đọc được."
+        self.context_view.set_work(self.work_id, title, linked + entries, can_retry=can_retry,
+                                   linked_path=source, link_error=error)
+        if error:
+            self.status.setText(error)
 
-    def load_memory(self, item, *_):
-        if not item:
+    def context_source(self):
+        key = f"contextSource/{self.work_id}"
+        if self.settings.contains(key):
+            value = self.settings.value(key, "", type=str)
+            return Path(value) if value else None
+        return configured_source(self.work_id)
+
+    def context_library_menu(self):
+        if not self.work_id:
             return
-        row = item.data(USER_ROLE)
+        menu = QMenu(self.context_view)
+        menu.addAction("Liên kết kho ngữ cảnh…", self.choose_context_library)
+        if self.context_view.linked_path:
+            menu.addAction("Ngắt liên kết kho", self.unlink_context_library)
+        anchor = self.context_view.library_button
+        menu.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
+
+    def choose_context_library(self):
+        work = self.work_id
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Liên kết kho ngữ cảnh", str(library_root(require_available=False)), "SQLite (*.sqlite3 *.sqlite *.db);;Tất cả (*)"
+        )
+        if not filename or work != self.work_id:
+            return
+        try:
+            source = Path(filename).resolve()
+            if not linked_memory(source, work):
+                self.status.setText("Kho đã chọn chưa có mục bộ nhớ cho bộ truyện này.")
+                return
+        except (OSError, ValueError, sqlite3.Error):
+            self.status.setText("Không đọc được kho bộ nhớ đã chọn.")
+            return
+        self.settings.setValue(f"contextSource/{work}", str(source))
+        self.refresh_memory()
+
+    def unlink_context_library(self):
+        if self.work_id:
+            self.settings.setValue(f"contextSource/{self.work_id}", "")
+            self.refresh_memory()
+
+    def open_context_source(self, release, page):
+        if page < 1:
+            return
+        with database() as db:
+            local = db.execute("SELECT pages FROM chapters WHERE id=? AND work=?",
+                               (release, self.work_id)).fetchone()
+        if local and page <= len(json.loads(local["pages"])) and self.open_chapter(release):
+            self.show_page(page - 1)
+            return
+        try:
+            release = identifier(release)
+        except ValueError:
+            self.status.setText("Trang dẫn chứng chưa có trong thư viện.")
+            return
+        if QDesktopServices.openUrl(QUrl(f"https://mangadex.org/chapter/{release}/{page}")):
+            self.status.setText("Đã mở trang dẫn chứng trên MangaDex.")
+        else:
+            self.status.setText("Không mở được trình duyệt cho trang dẫn chứng.")
+
+    def load_memory(self, memory_id):
+        with database() as db:
+            row = db.execute("SELECT * FROM memory WHERE id=? AND work=?",
+                             (memory_id, self.work_id)).fetchone()
+        if not row:
+            return
         self.memory_id = row["id"]
+        self.memory_link = None
         self.memory_kind.setCurrentIndex(self.memory_kind.findData(row["kind"]))
         self.memory_language.setCurrentIndex(max(0, self.memory_language.findData(row["target_language"])))
         self.subject.setText(row["subject"])
         self.value.setPlainText(row["value"])
         self.known_from.setText(row["known_from"])
         self.evidence.setText(row["evidence"])
+        self.open_memory_editor("Chỉnh sửa ngữ cảnh")
+
+    def edit_linked_memory(self, entry):
+        draft = entry.linked_note
+        if not draft or draft.work != self.work_id:
+            return
+        self.memory_id = None
+        self.memory_link = entry
+        self.memory_kind.setCurrentIndex(self.memory_kind.findData(draft.kind))
+        target_index = self.memory_language.findData(draft.target)
+        if target_index < 0:
+            self.memory_language.addItem(draft.target, draft.target)
+            target_index = self.memory_language.count() - 1
+        self.memory_language.setCurrentIndex(target_index)
+        self.subject.setText(entry.title)
+        self.value.setPlainText(entry.content)
+        self.known_from.setText(draft.known_from)
+        self.evidence.setText(draft.evidence or entry.source)
+        self.open_memory_editor("Tạo bản sửa ngữ cảnh")
 
     def new_memory(self):
+        if not self.work_id:
+            return
         self.memory_id = None
-        self.memories.setCurrentRow(-1)
+        self.memory_link = None
+        self.memory_kind.setCurrentIndex(0)
         self.memory_language.setCurrentIndex(max(0, self.memory_language.findData(self.target.currentData())))
         for field in (self.subject, self.value, self.known_from, self.evidence):
             field.clear()
+        self.open_memory_editor("Thêm mục ngữ cảnh")
+
+    def open_memory_editor(self, title):
+        self.memory_error.clear()
+        self.memory_hint.setVisible(self.memory_link is not None)
+        self.memory_hint.setText("Bản sửa được lưu vào bộ nhớ của truyện, kèm dẫn chứng từ mục gốc.")
+        self.memory_editor.setWindowTitle(title)
+        self.memory_editor.open()
+        self.subject.setFocus()
 
     def save_memory(self):
         if not self.work_id:
-            self.status.setText("Chọn một bộ truyện trước khi lưu ngữ cảnh.")
+            self.memory_error.setText("Chọn một bộ truyện trước khi lưu ngữ cảnh.")
             return
         kind = self.memory_kind.currentData()
         subject, value = self.subject.text().strip(), self.value.toPlainText().strip()
         chapter, evidence = self.known_from.text().strip(), self.evidence.text().strip()
-        if not subject or not value or not evidence:
-            self.status.setText("Điền chủ đề, nội dung và dẫn chứng trước khi lưu.")
+        if not kind or not subject or not value or not evidence:
+            self.memory_error.setText("Chọn loại và điền chủ đề, nội dung, dẫn chứng trước khi lưu.")
             return
         if (chapter and order(chapter) < 0) or (kind in ("short", "long") and not chapter):
-            self.status.setText("Nhập số chương hợp lệ cho ngữ cảnh theo diễn biến.")
+            self.memory_error.setText("Nhập số chương hợp lệ cho ngữ cảnh theo diễn biến.")
             return
         if len(value) > 1800 or any(len(text) > 250 for text in (subject, evidence)):
-            self.status.setText("Nội dung tối đa 1.800 ký tự, chủ đề và dẫn chứng tối đa 250.")
+            self.memory_error.setText("Nội dung tối đa 1.800 ký tự, chủ đề và dẫn chứng tối đa 250.")
             return
         fields = kind, subject, value, chapter, evidence, self.memory_language.currentData()
-        with database() as db:
-            if self.memory_id is None:
-                db.execute("INSERT INTO memory(work,kind,subject,value,known_from,evidence,target_language) VALUES (?,?,?,?,?,?,?)",
-                           (self.work_id, *fields))
-            else:
-                db.execute("UPDATE memory SET kind=?,subject=?,value=?,known_from=?,evidence=?,target_language=? WHERE id=? AND work=?",
-                           (*fields, self.memory_id, self.work_id))
+        try:
+            with database() as db:
+                memory_id = save_context_note(db, self.work_id, fields,
+                                              memory_id=self.memory_id, linked_entry=self.memory_link)
+        except ValueError as error:
+            self.memory_error.setText(str(error))
+            return
+        except sqlite3.Error:
+            self.memory_error.setText("Chưa lưu được thay đổi vào thư viện. Hãy thử lại.")
+            return
+        self.memory_editor.accept()
         self.refresh_memory()
+        self.context_view.reveal_memory(memory_id)
         self.status.setText("Đã lưu ngữ cảnh vào bộ truyện.")

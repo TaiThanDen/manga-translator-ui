@@ -169,7 +169,7 @@ def _load_resume_pages(
                 if not isinstance(region, dict):
                     continue
                 original_text = region.get("text")
-                translated_text = region.get("translation")
+                translated_text = region.get("translation_pre_layout") or region.get("translation")
                 if not original_text or not translated_text:
                     continue
                 lines = region.get("lines")

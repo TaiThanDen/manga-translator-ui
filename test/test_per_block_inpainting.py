@@ -23,6 +23,8 @@ def _translator_for_inpainting():
     translator = object.__new__(translator_module.MangaTranslator)
     translator.device = "cpu"
     translator.verbose = False
+    translator._cpu_inpainting_fallback = set()
+    translator._model_usage_timestamps = {}
     translator._check_cancelled = lambda: None
     translator._get_cuda_memory_snapshot = lambda: None
     translator._log_cuda_memory_snapshot = lambda *args, **kwargs: None

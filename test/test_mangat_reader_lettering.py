@@ -1,0 +1,138 @@
+import asyncio
+
+import cv2
+import numpy as np
+
+from manga_translator import rendering
+from manga_translator.config import Config
+from manga_translator.reader_text import ReaderBalloons, accept_padded_ocr, flat_dialogue_cleanup, proposed_ocr_lines
+from manga_translator.rendering.auto_linebreak import _calc_horizontal_layout, _insert_br_by_pixel_budget
+from manga_translator.textline_merge import dispatch as merge
+from manga_translator.utils import Quadrilateral, TextBlock
+
+
+def quad(x, y, w, h):
+    return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
+
+
+def test_reader_merges_aligned_lines_in_order_and_preserves_distant_lobe():
+    mask = np.zeros((280, 220), np.uint8)
+    mask[10:170, 45:160] = 255
+    mask[140:255, 15:105] = 255
+    rows = [
+        Quadrilateral(quad(71, 82, 68, 20), 'DO THAT', .9),
+        Quadrilateral(quad(64, 42, 80, 20), 'PLEASE', .9),
+        Quadrilateral(quad(59, 62, 90, 20), 'DO NOT', .9),
+        Quadrilateral(quad(22, 204, 76, 20), 'THANKS.', .9),
+    ]
+    regions = asyncio.run(merge(rows, 220, 280, Config(), reader_balloons=ReaderBalloons(mask)))
+    assert {region.text for region in regions} == {'PLEASE DO NOT DO THAT', 'THANKS.'}
+
+
+def test_flat_cleanup_keeps_pixels_it_has_not_painted_in_the_repair_mask():
+    mask = np.zeros((100, 180), np.uint8)
+    mask[6:94, 9:172] = 255
+    source = np.full((100, 180, 3), 250, np.uint8)
+    cv2.line(source, (9, 0), (9, 99), (0, 0, 0), 3)
+    cv2.putText(source, 'HELLO', (46, 56), cv2.FONT_HERSHEY_SIMPLEX, .7, (25, 25, 25), 2)
+    original = quad(44, 35, 73, 24)
+    repair = np.zeros(mask.shape, np.uint8)
+    repair[39:58, 9:124] = 255
+    block = TextBlock([original], ['HELLO'])
+    clean, remaining, applied = flat_dialogue_cleanup(source, repair, ReaderBalloons(mask), [block])
+    assert np.array_equal(clean[:, :13], source[:, :13])
+    assert (clean[39:58, 44:120] == 250).all()
+    assert np.array_equal(remaining > 0, (repair > 0) & ~applied)
+    assert not np.any(applied[:, :13])
+
+
+def test_reader_moves_a_layer_to_available_space_inside_the_balloon():
+    safe = np.zeros((22, 36), dtype=bool)
+    safe[5:17, 20:33] = True
+    ink = np.ones((7, 9), dtype=bool)
+    assert rendering._reader_ink_position(safe, ink, 4, 6) == (20, 6)
+
+
+def test_propose_missed_horizontal_row_even_with_no_prior_ocr_box():
+    mask = np.zeros((115, 180), np.uint8)
+    mask[7:105, 12:167] = 255
+    source = np.full((115, 180, 3), 255, np.uint8)
+    cv2.putText(source, 'FIRST', (52, 44), cv2.FONT_HERSHEY_SIMPLEX, .62, (0, 0, 0), 2)
+    cv2.putText(source, 'SECOND', (47, 78), cv2.FONT_HERSHEY_SIMPLEX, .62, (0, 0, 0), 2)
+    detected = Quadrilateral(quad(46, 26, 77, 20), 'FIRST', .98)
+    proposals = proposed_ocr_lines(source, ReaderBalloons(mask), [detected])
+    assert len(proposals) == 1
+    assert proposals[0][1] is None
+    assert proposals[0][0].pts[:, 1].mean() > 54
+
+
+def test_padded_retries_need_agreement_and_the_strongest_crop_is_used():
+    original = Quadrilateral(quad(20, 27, 90, 14), '', .12)
+    a = Quadrilateral(quad(18, 24, 93, 20), 'SECOND LINE.', .47)
+    b = Quadrilateral(quad(16, 23, 98, 22), 'SECOND LINE', .62)
+    unrelated = Quadrilateral(quad(12, 21, 105, 25), 'MISSING LINE', .91)
+    batches = {0: [a, b, unrelated]}
+    assert accept_padded_ocr([original], batches, [unrelated, a], .2) == [original]
+    assert accept_padded_ocr([original], batches, [unrelated, b, a], .2) == [b]
+
+
+def test_vietnamese_wrap_preserves_words_in_narrow_boxes_without_a_balloon():
+    phrase = 'DÂN THƯỜNG VÀ THƯƠNG NHÂN'
+    lines, _ = _calc_horizontal_layout(26, phrase, 30, 'VIN', hyphenate=True)
+    assert ' '.join(lines) == phrase
+    balanced = _insert_br_by_pixel_budget(phrase, 9, 26, True, target_lang='VIN')
+    assert balanced.replace('[BR]', ' ') == phrase
+    assert _insert_br_by_pixel_budget('THƯỜNG', 4, 26, True, target_lang='VIN') == 'THƯỜNG'
+
+
+def test_failed_fit_restores_removed_pixels_and_saves_translation():
+    config = Config()
+    config.render.mangat_reader_dialogue_style = True
+    config.render.font_size = 60
+    config.render.layout_mode = 'balloon_fill'
+    mask = np.zeros((100, 135), np.uint8)
+    mask[25:66, 35:99] = 255
+    source = np.full((100, 135, 3), 255, np.uint8)
+    cv2.putText(source, 'HI', (54, 51), cv2.FONT_HERSHEY_SIMPLEX, .45, (0, 0, 0), 1)
+    clean = np.full_like(source, 255)
+    region = TextBlock([quad(51, 36, 31, 17)], ['HI'], font_size=14,
+                       translation='Chào bạn!', target_lang='VIN', direction='h')
+    output = asyncio.run(rendering.dispatch(clean, [region], config, original_img=source,
+                                            bubble_mask=mask))
+    assert np.array_equal(output, source)
+    assert region.reader_layout_fallback['reason'] == 'no_readable_fit'
+    assert region.reader_layout_fallback['text'].casefold() == 'chào bạn!'
+
+
+def test_lama_cuda_oom_retries_on_cpu_and_keeps_using_cpu(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import torch
+
+    from manga_translator import manga_translator as engine
+    from manga_translator.config import Inpainter
+
+    worker = object.__new__(engine.MangaTranslator)
+    worker.device = 'cuda'
+    worker.verbose = False
+    worker._cancel_check_callback = None
+    worker._cpu_inpainting_fallback = set()
+    worker.set_resource_checkpoint(None)
+    config = Config()
+    config.inpainter.inpainter = Inpainter.lama_large
+    image = np.zeros((32, 32, 3), np.uint8)
+    mask = np.full((32, 32), 255, np.uint8)
+    dispatch = AsyncMock(side_effect=[torch.OutOfMemoryError('CUDA out of memory'), image, image])
+    unload = AsyncMock()
+    monkeypatch.setattr(engine, 'dispatch_inpainting', dispatch)
+    monkeypatch.setattr(engine, 'unload_inpainting', unload)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+
+    async def cleanup_pages():
+        for _ in range(2):
+            assert await worker._inpaint_with_memory_fallback(config, image, mask) is image
+
+    asyncio.run(cleanup_pages())
+    assert [call.args[5] for call in dispatch.await_args_list] == ['cuda', 'cpu', 'cpu']
+    unload.assert_awaited_once_with(Inpainter.lama_large)
+    assert worker.device == 'cuda'

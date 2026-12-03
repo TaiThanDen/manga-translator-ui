@@ -136,6 +136,7 @@ class MainWindow(FluentWindow):
         self._register_main_interfaces()
         from desktop_qt_ui.ui.mangat_library import Library
         self.mangat_library = Library(self)
+        self.main_view.library_location.attach_library(self.mangat_library)
         self.addSubInterface(self.mangat_library, FIF.LIBRARY, "Thư viện MangaT")
         self._ensure_editor_initialized()
         self.stacked_widget.currentChanged.connect(self._on_fluent_page_changed)
@@ -283,7 +284,7 @@ class MainWindow(FluentWindow):
             self,
         )
         self.editor_view.setObjectName("editor_page")
-        self.addSubInterface(
+        self._main_navigation_items["editor"] = self.addSubInterface(
             self.editor_view,
             FIF.EDIT,
             self._t("Editor View"),
@@ -744,20 +745,16 @@ class MainWindow(FluentWindow):
                 json_path=json_path,
             )
 
-    @pyqtSlot(list)
-    def on_task_completed(self, saved_files: list):
-        """
-        Handles the completion of a translation task.
-        Asks the user if they want to open the results in the editor.
-        """
+    @pyqtSlot(list, str)
+    def on_task_completed(self, saved_files: list, failure_details: str):
+        """Show one outcome dialog for the whole translation task."""
         try:
-            if not saved_files:
-                return
-
-            # 翻译会新建/更新 JSON 元数据；先刷新完整快照，编辑器打开请求会自动等待。
-            self._request_main_file_snapshot()
-
-            if not self._should_prompt_open_results_in_editor():
+            if saved_files:
+                # The editor waits for the refreshed catalog to include the saved outputs.
+                self._request_main_file_snapshot()
+            if not saved_files or not self._should_prompt_open_results_in_editor():
+                if failure_details:
+                    self._show_error_dialog(failure_details)
                 return
 
             # qfluentwidgets 的无边框对话框若以最小化主窗口为父窗口弹出，
@@ -767,17 +764,27 @@ class MainWindow(FluentWindow):
 
             from PyQt6.QtWidgets import QMessageBox
 
+            prompt = self._t(
+                "Translation completed, {count} files saved.\n\nOpen results in editor?",
+                count=len(saved_files),
+            )
+            log_button = {}
+            if failure_details:
+                log_dir = self._resolve_log_folder_from_message(failure_details)
+                log_button = {
+                    "extra_button_text": self._t("Open log folder"),
+                    "extra_button_callback": lambda: self._open_log_folder(log_dir),
+                }
+
             reply = show_error_dialog(
                 self,
-                self._t("Task Completed"),
-                "",
-                self._t(
-                    "Translation completed, {count} files saved.\n\nOpen results in editor?",
-                    count=len(saved_files),
-                ),
+                self._t("Translation Error" if failure_details else "Task Completed"),
+                prompt if failure_details else "",
+                failure_details or prompt,
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
+                **log_button,
             )
 
             if reply == QMessageBox.StandardButton.Yes:
@@ -957,6 +964,7 @@ class MainWindow(FluentWindow):
             "replacements": self._t("Replacement Rules"),
             "rich_text_rules": self._t("Rich Text Rules"),
             "batch_edit": self._t("Batch Management"),
+            "editor": self._t("Editor View"),
         }
         for key, text in nav_labels.items():
             item = getattr(self, "_main_navigation_items", {}).get(key)
@@ -967,6 +975,9 @@ class MainWindow(FluentWindow):
 
     def closeEvent(self, event):
         """处理窗口关闭事件"""
+        if getattr(getattr(self, "mangat_library", None), "changing_location", False):
+            event.ignore()
+            return
         if hasattr(self, "main_view") and hasattr(self.main_view, "update_checker"):
             self.main_view.update_checker.stop()
         unfinished_exports = 0

@@ -4,6 +4,7 @@ import os
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QIntValidator
 from PyQt6.QtWidgets import (
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QSizePolicy,
@@ -13,14 +14,18 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    FluentIcon as FIF,
     HorizontalSeparator,
     SimpleCardWidget,
     StrongBodyLabel,
+    IconWidget,
     themeColor,
 )
 from qfluentwidgets import LineEdit as FluentLineEdit
 from qfluentwidgets import PushButton as QPushButton
 
+from services.preset_service import DEFAULT_PRESET_NAME
+from ui.main_page.pages.env_page import reveal_api_content
 from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
@@ -132,26 +137,28 @@ def _selected_api_group_keys(config) -> dict[str, list[str]]:
     return result
 
 
-def _add_empty_api_hint(self, layout, row: int, translation_key: str) -> int:
-    notice = SimpleCardWidget()
-    notice.setMinimumHeight(120)
-    notice.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-
+def _add_empty_api_hint(self, layout, section_key: str, translation_key: str):
+    notice = QFrame(objectName="apiPanel")
     notice_layout = QHBoxLayout(notice)
-    notice_layout.setContentsMargins(12, 12, 12, 12)
-    notice_layout.setSpacing(0)
-    notice_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
+    notice_layout.setContentsMargins(16, 16, 16, 16)
+    notice_layout.setSpacing(14)
+    icon_frame = QFrame(objectName="apiNoticeIcon")
+    icon_frame.setFixedSize(48, 48)
+    icon_layout = QHBoxLayout(icon_frame)
+    icons = {"translation": FIF.DOCUMENT, "ocr": FIF.VIEW, "color": FIF.PALETTE, "render": FIF.FONT}
+    icon = IconWidget(icons[section_key], icon_frame)
+    icon.setFixedSize(22, 22)
+    icon_layout.addWidget(icon, alignment=Qt.AlignmentFlag.AlignCenter)
+    notice_layout.addWidget(icon_frame, alignment=Qt.AlignmentFlag.AlignTop)
+    copy = QVBoxLayout()
+    copy.setSpacing(4)
+    heading = "Local text recognition" if section_key == "ocr" else "No API key required"
+    copy.addWidget(StrongBodyLabel(self._t(heading)))
     text = BodyLabel(self._t(translation_key))
-    text.setAlignment(Qt.AlignmentFlag.AlignCenter)
     text.setWordWrap(True)
-    text.setMinimumHeight(56)
-    text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-
-    notice_layout.addWidget(text, 1)
-    layout.addWidget(notice, row, 0, 1, 3)
-    layout.setRowStretch(row, 1)
-    return row + 1
+    copy.addWidget(text)
+    notice_layout.addLayout(copy, 1)
+    layout.addWidget(notice)
 
 
 def _add_api_section_panel(
@@ -162,15 +169,6 @@ def _add_api_section_panel(
     current_env_values: dict,
     empty_hint_key: str,
 ):
-    section_card = SimpleCardWidget()
-    section_card.setSizePolicy(
-        QSizePolicy.Policy.Expanding,
-        QSizePolicy.Policy.Expanding if not group_keys else QSizePolicy.Policy.Preferred,
-    )
-    section_card_layout = QVBoxLayout(section_card)
-    section_card_layout.setContentsMargins(16, 14, 16, 16)
-    section_card_layout.setSpacing(12)
-
     self.env_layout = QGridLayout()
     self.env_layout.setColumnStretch(1, 1)
     self.env_layout.setColumnStretch(2, 0)
@@ -179,8 +177,14 @@ def _add_api_section_panel(
     self.env_layout.setContentsMargins(0, 0, 0, 0)
 
     self._create_api_feature_selector_row(section_key)
+    container_layout.addLayout(self.env_layout)
 
     if group_keys:
+        self.env_layout = QGridLayout()
+        self.env_layout.setContentsMargins(0, 0, 0, 0)
+        self.env_layout.setColumnStretch(1, 1)
+        self.env_layout.setHorizontalSpacing(12)
+        self.env_layout.setVerticalSpacing(12)
         for group_key in group_keys:
             if group_key in API_GROUP_SPECS:
                 api_key_env, model_env, api_base_env = API_GROUP_SPECS[group_key]
@@ -195,11 +199,9 @@ def _add_api_section_panel(
                     list(SIMPLE_API_GROUP_SPECS[group_key]),
                     current_env_values,
                 )
+        container_layout.addLayout(self.env_layout)
     else:
-        _add_empty_api_hint(self, self.env_layout, self.env_layout.rowCount(), empty_hint_key)
-
-    section_card_layout.addLayout(self.env_layout, 1 if not group_keys else 0)
-    container_layout.addWidget(section_card, 1 if not group_keys else 0)
+        _add_empty_api_hint(self, container_layout, section_key, empty_hint_key)
 
 
 _CACHED_SETTINGS_WIDGET_ATTRS = (
@@ -298,11 +300,13 @@ def _sync_env_widget_values(self, current_env_values: dict) -> None:
     for key, (_label, widget) in list(self.env_widgets.items()):
         blocker = QSignalBlocker(widget)
         try:
-            _set_env_widget_value(widget, current_env_values.get(key, ""))
-            if hasattr(widget, "setPlaceholderText"):
+            _set_env_widget_value(widget, current_env_values.get(key, ""), key=key)
+            if isinstance(widget, FluentLineEdit):
                 widget.setPlaceholderText(self._get_env_default_placeholder(key))
         finally:
             del blocker
+    for update in self._api_slot_summaries:
+        update()
 
 
 def _refresh_env_api_groups(self, *, force: bool = False):
@@ -340,7 +344,8 @@ def _refresh_env_api_groups(self, *, force: bool = False):
     self._env_api_groups_structure_signature = structure_signature
     self._env_api_groups_signature = value_signature
     self.env_widgets.clear()
-    self._api_slot_status_widgets = []
+    self._api_slot_summaries = []
+    self._api_slot_openers = {}
     for layout in [
         self.env_group_container_layout,
         self.ocr_container_layout,
@@ -388,6 +393,7 @@ def _refresh_env_api_groups(self, *, force: bool = False):
         "No render API required",
     )
     self.render_container_layout.addStretch()
+    reveal_api_content(self.env_stack.currentWidget().widget())
 
 
 def _get_setting_description(view, full_key: str) -> str:
@@ -902,52 +908,47 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
             # 插入到最上面（索引0）
             _insert_settings_row(cli_layout, 0, row)
     
-    if hasattr(self, "env_tab_widget"):
-        # Update tab text matching locale dynamically if needed
-        for route_key, title_key in getattr(self, "env_tab_title_keys", {}).items():
-            self.env_tab_widget.setItemText(route_key, self._t(title_key))
-
     # Clear containers
     for layout in [self.env_preset_layout, self.env_group_container_layout, self.ocr_container_layout, self.color_container_layout, self.render_container_layout]:
         _clear_layout_widgets(layout)
                 
     # --- 全局 API Preset Toolbar ---
-    preset_label = BodyLabel(self._t("Preset:"))
+    preset_label = BodyLabel(self._t("API profile label"))
     self.preset_combo = QComboBox()
-    self.preset_combo.setMinimumWidth(180)
+    self.preset_combo.setMinimumWidth(145)
+    self.preset_combo.setAccessibleName(preset_label.text())
+    preset_label.setBuddy(self.preset_combo)
     self.preset_combo.setEditable(False)
     self._refresh_preset_list()
 
     saved_preset = self.controller.config_service.get_current_preset()
-    index = self.preset_combo.findText(saved_preset)
+    index = self.preset_combo.findData(saved_preset)
     if index >= 0:
         self.preset_combo.setCurrentIndex(index)
 
     self.add_preset_button = QPushButton("+")
     self.add_preset_button.setFixedWidth(36)
+    self.add_preset_button.setAccessibleName(self._t("Add new preset"))
     set_hover_hint(self.add_preset_button, self._t("Add new preset"))
 
     self.delete_preset_button = QPushButton(self._t("Delete"))
     set_hover_hint(self.delete_preset_button, self._t("Delete selected preset"))
-    self.delete_preset_button.setEnabled(self.preset_combo.currentText() not in ("", "默认"))
+    self.delete_preset_button.setEnabled(self.preset_combo.currentData() not in (None, DEFAULT_PRESET_NAME))
 
     self.env_preset_layout.addWidget(preset_label)
     self.env_preset_layout.addWidget(self.preset_combo)
     self.env_preset_layout.addWidget(self.add_preset_button)
     self.env_preset_layout.addWidget(self.delete_preset_button)
-    self.env_preset_layout.addStretch()
 
-    self._current_preset_name = self.preset_combo.currentText() if self.preset_combo.count() > 0 else ""
+    self._current_preset_name = self.preset_combo.currentData() or ""
 
     self.add_preset_button.clicked.connect(self._on_add_preset_clicked)
     self.delete_preset_button.clicked.connect(self._on_delete_preset_clicked)
-    self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
-    delete_preset_button = self.delete_preset_button
-    self.preset_combo.currentTextChanged.connect(
-        lambda preset_name, button=delete_preset_button: button.setEnabled(
-            preset_name not in ("", "默认")
-        )
-    )
+    def switch_preset(_index):
+        self._on_preset_changed(self.preset_combo.currentData() or "")
+        self.delete_preset_button.setEnabled(self.preset_combo.currentData() not in (None, DEFAULT_PRESET_NAME))
+
+    self.preset_combo.currentIndexChanged.connect(switch_preset)
 
     
     _refresh_env_api_groups(self, force=True)
@@ -1328,6 +1329,8 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             if full_key == "inpainter.blur_radius":
                 widget.setValidator(IntRangeValidator(0, 200, widget, default_val=0))
                 widget.setPlaceholderText("0~200")
+            elif full_key in {"cli.resource_cpu_percent", "cli.resource_ram_percent", "cli.resource_vram_percent"}:
+                widget.setValidator(IntRangeValidator(1, 99, widget, default_val=value))
             widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_numeric_input_changed(w.text(), k, float if isinstance(value, float) else int, w))
 
         elif value is None and key in _OPTIONAL_INPUT_KEYS:

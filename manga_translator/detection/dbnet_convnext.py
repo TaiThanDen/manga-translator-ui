@@ -507,18 +507,6 @@ from ..utils import Quadrilateral, det_rearrange_forward
 from .common import OfflineDetector
 from .default_utils import craft_utils, dbnet_utils, imgproc
 
-MODEL = None
-def det_batch_forward_default(batch: np.ndarray, device: str):
-    if isinstance(batch, list):
-        batch = np.array(batch)
-    batch = einops.rearrange(batch.astype(np.float32) / 127.5 - 1.0, 'n h w c -> n c h w')
-    batch = torch.from_numpy(batch).to(device)
-    with torch.no_grad():
-        db, mask = MODEL(batch)
-        db = db.sigmoid().cpu().numpy()
-        mask = mask.cpu().numpy()
-    return db, mask
-
 
 class DBConvNextDetector(OfflineDetector):
     supports_detection_rearrange = True
@@ -545,11 +533,20 @@ class DBConvNextDetector(OfflineDetector):
         self.device = device
         if device == 'cuda' or device == 'mps':
             self.model = self.model.to(self.device)
-        global MODEL
-        MODEL = self.model
 
     async def _unload(self):
         del self.model
+
+    def _forward_batch(self, batch: np.ndarray, device: str):
+        if isinstance(batch, list):
+            batch = np.array(batch)
+        batch = einops.rearrange(batch.astype(np.float32) / 127.5 - 1.0, 'n h w c -> n c h w')
+        batch = torch.from_numpy(batch).to(device)
+        with torch.no_grad():
+            db, mask = self.model(batch)
+            db = db.sigmoid().cpu().numpy()
+            mask = mask.cpu().numpy()
+        return db, mask
 
     async def _infer(self, image: np.ndarray, detect_size: int, text_threshold: float, box_threshold: float,
                      unclip_ratio: float, verbose: bool = False, result_path_fn=None,
@@ -558,7 +555,7 @@ class DBConvNextDetector(OfflineDetector):
         # TODO: Move det_rearrange_forward to common.py and refactor
         db, mask = det_rearrange_forward(
             image,
-            det_batch_forward_default,
+            self._forward_batch,
             detect_size,
             4,
             device=self.device,
@@ -572,7 +569,7 @@ class DBConvNextDetector(OfflineDetector):
             img_resized, target_ratio, _, pad_w, pad_h = imgproc.resize_aspect_ratio(cv2.bilateralFilter(image, 17, 80, 80), detect_size, cv2.INTER_LINEAR, mag_ratio = 1)
             img_resized_h, img_resized_w = img_resized.shape[:2]
             ratio_h = ratio_w = 1 / target_ratio
-            db, mask = det_batch_forward_default([img_resized], self.device)
+            db, mask = self._forward_batch([img_resized], self.device)
         else:
             img_resized_h, img_resized_w = image.shape[:2]
             ratio_w = ratio_h = 1

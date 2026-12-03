@@ -97,7 +97,6 @@ class MainView(QObject):
     _debounced_save_env_var = main_view_env.debounced_save_env_var
     _flush_env_var_immediately = main_view_env.flush_env_var_immediately
     _flush_all_pending_env_vars = main_view_env.flush_all_pending_env_vars
-    _refresh_api_slot_status_styles = main_view_env.refresh_api_slot_status_styles
     shutdown_background_threads = main_view_env.shutdown_background_threads
     _on_api_task_future_finished = main_view_env.on_api_task_future_finished
     _on_open_custom_api_params_file = main_view_env.on_open_custom_api_params_file
@@ -295,7 +294,6 @@ class MainView(QObject):
             self.batch_edit_panel.apply_theme()
         if hasattr(self, "settings_page") and self.settings_page:
             self.settings_page.update()
-        self._refresh_api_slot_status_styles()
         self.file_list.refresh_empty_state_text()
         self.progress_bar.update()
 
@@ -463,14 +461,11 @@ class MainView(QObject):
         self._refresh_dynamic_setting_texts()
 
         if hasattr(self, "env_page_title_label"):
-            self.env_page_title_label.setText(self._t("API Management"))
-        if hasattr(self, "env_page_subtitle_label"):
-            self.env_page_subtitle_label.setText(
-                self._t("Manage API keys and environment variables for each translator")
-            )
+            self.env_page_title_label.setText(self._t("API Connections"))
         if hasattr(self, "env_tab_widget"):
-            for route_key, title_key in getattr(self, "env_tab_title_keys", {}).items():
-                self.env_tab_widget.setItemText(route_key, self._t(title_key))
+            self.env_tab_widget.setAccessibleName(self._t("API Connections"))
+            for index, title_key in enumerate(self.env_tab_title_keys):
+                self.env_tab_widget.setTabText(index, self._t(title_key))
         if hasattr(self, "_refresh_api_feature_selectors"):
             self._refresh_api_feature_selectors()
 

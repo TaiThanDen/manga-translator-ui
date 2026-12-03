@@ -17,7 +17,15 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
-from .config import Colorizer, Config, Inpainter, Renderer, Translator
+from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
+from .reader_text import (
+    ReaderBalloons,
+    accept_ocr_retries,
+    accept_padded_ocr,
+    flat_dialogue_cleanup,
+    padded_ocr_trials,
+    proposed_ocr_lines,
+)
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
@@ -326,6 +334,7 @@ class MangaTranslator:
     _CONTEXT_INTERMEDIATE_FIELDS = (
         'img_rgb',
         'bubble_mask',
+        'reader_cleanup_mask',
         'img_colorized',
         'upscaled',
         'img_inpainted',
@@ -357,6 +366,8 @@ class MangaTranslator:
         
         # 取消检查回调（用于Web服务器等场景）
         self._cancel_check_callback = None
+        self._resource_checkpoint = None
+        self._on_cuda_oom = None
 
         params = params or {}
         
@@ -381,6 +392,7 @@ class MangaTranslator:
         torch.backends.cudnn.allow_tf32 = True
 
         self._model_usage_timestamps = {}
+        self._cpu_inpainting_fallback = set()
         self._detector_cleanup_task = None
         self.context_size = params.get('context_size', 0)
         self.all_page_translations = []
@@ -797,6 +809,8 @@ class MangaTranslator:
             'original_width': original_width,
             'original_height': original_height
         }
+        if config and config.translator.mangat_page_continuity:
+            data_to_save['mangat_page_context'] = self._build_page_context_entries(ctx)
 
         preserved_skip_font_scaling = getattr(ctx, 'skip_font_scaling', None)
         if preserved_skip_font_scaling is None and os.path.exists(text_output_file):
@@ -1929,12 +1943,15 @@ class MangaTranslator:
             use_yolo_obb = config.detector.use_yolo_obb
             if self.load_text:
                 use_yolo_obb = False
+            box_threshold = config.detector.box_threshold
+            if config.render.mangat_reader_dialogue_style and not self.load_text:
+                box_threshold = min(box_threshold, .44)
             result = await dispatch_detection(
                 config.detector.detector,
                 ctx.img_rgb,
                 config.detector.detection_size,
                 config.detector.text_threshold,
-                config.detector.box_threshold,
+                box_threshold,
                 config.detector.unclip_ratio,
                 self.device,
                 self.verbose,
@@ -2085,6 +2102,7 @@ class MangaTranslator:
         return any(
             (
                 getattr(render_cfg, 'layout_mode', None) == 'balloon_fill',
+                bool(getattr(render_cfg, 'mangat_reader_dialogue_style', False)),
                 bool(getattr(render_cfg, 'center_text_in_bubble', False)),
                 bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
@@ -2109,7 +2127,7 @@ class MangaTranslator:
         if not self._should_prime_bubble_cache(config):
             return
         try:
-            result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
+            result = detect_bubbles_with_mangalens(image, device=self.device, return_annotated=False, verbose=False)
             ctx.bubble_mask = build_bubble_mask_from_mangalens_result(result, image.shape[:2])
             detected = len(result.detections) if result is not None else 0
             logger.info(f"Bubble mask prepared in image context: detections={detected}")
@@ -2700,6 +2718,28 @@ class MangaTranslator:
                     self._cleanup_gpu_memory()
             # --- END: HYBRID OCR LOGIC ---
 
+            if (config.render.mangat_reader_dialogue_style and primary_ocr_engine == Ocr.ocr48px
+                    and ctx.bubble_mask is not None):
+                letters = ''.join(line.text for line in textlines if line.text)
+                latin = sum(c.isascii() and c.isalpha() for c in letters)
+                if latin >= .7 * max(1, sum(c.isalpha() for c in letters)):
+                    padded = padded_ocr_trials(ctx.img_rgb, textlines, ocr_prob_threshold)
+                    if padded:
+                        retries = await dispatch_ocr(
+                            primary_ocr_engine, ctx.img_rgb, [quad for trials in padded.values() for quad in trials],
+                            config.ocr, self.device, runtime_config=config, bubble_mask=ctx.bubble_mask,
+                        )
+                        textlines = accept_padded_ocr(textlines, padded, retries, ocr_prob_threshold)
+                    proposals = proposed_ocr_lines(ctx.img_rgb, ReaderBalloons(ctx.bubble_mask), textlines)
+                    if proposals:
+                        before = len(textlines)
+                        retries = await dispatch_ocr(
+                            primary_ocr_engine, ctx.img_rgb, [quad for quad, _ in proposals],
+                            config.ocr, self.device, runtime_config=config, bubble_mask=ctx.bubble_mask,
+                        )
+                        textlines = accept_ocr_retries(textlines, retries, proposals, ocr_prob_threshold)
+                        logger.info(f"Reader OCR retry: {len(proposals)} crops, {len(textlines) - before} added rows")
+
         finally:
             # 恢复环境变量
             if old_ocr_dir is not None:
@@ -2747,6 +2787,9 @@ class MangaTranslator:
                     f"other_aux={len(model_assisted_other_textlines)}"
                 )
 
+        reader_balloons = None
+        if config.render.mangat_reader_dialogue_style and ctx.bubble_mask is not None:
+            reader_balloons = ReaderBalloons(ctx.bubble_mask)
         text_regions = await dispatch_textline_merge(
             merge_input_textlines,
             ctx.img_rgb.shape[1],
@@ -2755,7 +2798,8 @@ class MangaTranslator:
             verbose=self.verbose,
             model_assisted_other_textlines=(
                 model_assisted_other_textlines if enable_model_assisted_merge else None
-            )
+            ),
+            reader_balloons=reader_balloons,
         )
         for region in text_regions:
             if not hasattr(region, "text_raw"):
@@ -2803,7 +2847,7 @@ class MangaTranslator:
                 num_textlines = len(region.lines)
                 
                 # 如果包含多个检测框，说明是真正的文本区域，保留
-                if num_textlines > 1:
+                if num_textlines > 1 or (reader_balloons is not None and reader_balloons.owner(region.lines)):
                     filtered_in_regions.append(region)
                     continue
                 
@@ -3019,7 +3063,8 @@ class MangaTranslator:
 
         for region in ctx.text_regions:
             original_text = getattr(region, 'text', None)
-            translated_text = getattr(region, 'translation', None)
+            translated_text = (getattr(region, 'translation_pre_layout', None)
+                               or getattr(region, 'translation', None))
             if original_text is None or not translated_text:
                 continue
 
@@ -3232,6 +3277,25 @@ class MangaTranslator:
             bubble_mask=ctx.bubble_mask,
         )
 
+    async def _inpaint_with_memory_fallback(self, config: Config, image: np.ndarray, mask: np.ndarray):
+        key = config.inpainter.inpainter
+        size = config.inpainter.inpainting_size
+        if key not in self._cpu_inpainting_fallback:
+            try:
+                return await dispatch_inpainting(key, image, mask, config.inpainter, size, self.device, self.verbose)
+            except torch.OutOfMemoryError:
+                if not str(self.device).startswith('cuda') or key not in (Inpainter.lama_large, Inpainter.lama_mpe):
+                    raise
+                logger.warning("[Inpainting] CUDA ran out of memory on %s; retrying on CPU for this task", key)
+            # Release the failed call's traceback before reclaiming CUDA memory.
+            self._check_cancelled()
+            await unload_inpainting(key)
+            torch.cuda.empty_cache()
+            self._cpu_inpainting_fallback.add(key)
+            await self._wait_for_resources()
+
+        return await dispatch_inpainting(key, image, mask, config.inpainter, size, 'cpu', self.verbose)
+
     async def _run_inpainting(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
@@ -3255,17 +3319,29 @@ class MangaTranslator:
         # per_block_inpainting - 按优化蒙版孤立连通块逐块裁窗修复；补方后不会进入长图切片流程
         img_for_inpaint = ctx.img_rgb
         mask_for_inpaint = ctx.mask
+        text_regions = getattr(ctx, 'text_regions', None) or []
+        reader_cleanup = (
+            bool(getattr(getattr(config, 'render', None), 'mangat_reader_dialogue_style', False))
+            and not self.load_text and getattr(ctx, 'bubble_mask', None) is not None and bool(text_regions)
+        )
+        if reader_cleanup:
+            bubbles = ReaderBalloons(ctx.bubble_mask)
+            img_for_inpaint, mask_for_inpaint, flat_mask = flat_dialogue_cleanup(
+                ctx.img_rgb, ctx.mask, bubbles, text_regions,
+            )
+            ctx.reader_cleanup_mask = flat_mask | (mask_for_inpaint > 0)
+            if not np.any(mask_for_inpaint):
+                return img_for_inpaint
         solid_fill = getattr(config.inpainter, 'solid_fill_pure_bubbles', False)
         per_block = (
             getattr(config.inpainter, 'per_block_inpainting', False)
             and config.inpainter.inpainter != Inpainter.blur
         )
-        text_regions = getattr(ctx, 'text_regions', None) or []
         if (solid_fill and text_regions) or per_block:
             try:
-                filled_img = ctx.img_rgb
-                remaining_mask = ctx.mask
-                if solid_fill and text_regions:
+                filled_img = img_for_inpaint
+                remaining_mask = mask_for_inpaint
+                if solid_fill and text_regions and not reader_cleanup:
                     # 修复蒙版决定实际可填区域；膨胀后的 raw 蒙版仅用于从气泡中扣除文字、采样背景色。
                     mask_tight = getattr(ctx, 'mask_raw', None)
                     if mask_tight is not None:
@@ -3292,14 +3368,11 @@ class MangaTranslator:
                             f"[Inpainting] Filled solid-color bubbles directly: {filled_count}/{len(text_regions)} text regions skipped the inpainting model")
 
                 if per_block:
-                    if remaining_mask is ctx.mask:
-                        remaining_mask = ctx.mask.copy()
+                    remaining_mask = remaining_mask.copy()
 
                     async def _inpaint_block(crop, msk):
                         self._check_cancelled()
-                        return await dispatch_inpainting(
-                            config.inpainter.inpainter, crop, msk, config.inpainter,
-                            config.inpainter.inpainting_size, self.device, self.verbose)
+                        return await self._inpaint_with_memory_fallback(config, crop, msk)
 
                     result, block_count = await inpaint_regions_per_block(
                         filled_img, remaining_mask, _inpaint_block)
@@ -3314,21 +3387,11 @@ class MangaTranslator:
                 raise
             except Exception as e:
                 logger.warning(f"BT-style inpainting failed; falling back to full-page inpainting: {e}")
-                img_for_inpaint, mask_for_inpaint = ctx.img_rgb, ctx.mask
 
         current_time = time.time()
         self._model_usage_timestamps[("inpainting", config.inpainter.inpainter)] = current_time
         try:
-            result = await dispatch_inpainting(
-                config.inpainter.inpainter,
-                img_for_inpaint,
-                mask_for_inpaint,
-                config.inpainter,
-                config.inpainter.inpainting_size,
-                self.device,
-                self.verbose,
-            )
-            return result
+            return await self._inpaint_with_memory_fallback(config, img_for_inpaint, mask_for_inpaint)
         finally:
             self._log_cuda_memory_snapshot("inpainting/after_dispatch")
 
@@ -3389,6 +3452,7 @@ class MangaTranslator:
                 skip_text_replacements=skip_text_replacements or bool(getattr(ctx, 'skip_text_replacements', False)),
                 render_alpha=render_alpha,
                 bubble_mask=ctx.bubble_mask,
+                reader_cleanup_mask=ctx.reader_cleanup_mask,
             )
             
             # Handle debug image if returned
@@ -3428,6 +3492,7 @@ class MangaTranslator:
             del ctx.img_rgb
             ctx.img_rgb = None
         ctx.bubble_mask = None
+        ctx.reader_cleanup_mask = None
         if hasattr(ctx, 'img_inpainted') and ctx.img_inpainted is not None:
             del ctx.img_inpainted
             ctx.img_inpainted = None
@@ -3606,7 +3671,18 @@ class MangaTranslator:
             logger.warning("[Stage] Task cancelled")
             raise asyncio.CancelledError("Task cancelled")
 
+    def set_resource_checkpoint(self, checkpoint, *, on_cuda_oom=None):
+        self._resource_checkpoint = checkpoint
+        self._on_cuda_oom = on_cuda_oom
+
+    async def _wait_for_resources(self):
+        if self._resource_checkpoint is not None:
+            self._check_cancelled()
+            await self._resource_checkpoint()
+
     async def _report_progress(self, state: str, finished: bool = False):
+        if not finished and not state.startswith(('batch:', 'rendering_folder:')):
+            await self._wait_for_resources()
         for ph in self._progress_hooks:
             await ph(state, finished)
 
@@ -3841,6 +3917,7 @@ class MangaTranslator:
                 logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
                 logger.info(f"[Stage] Processing batch {batch_num}/{total_batches}")
 
+                await self._wait_for_resources()
                 current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items)
                 if load_error_contexts:
                     results.extend(load_error_contexts)
@@ -4391,7 +4468,7 @@ class MangaTranslator:
                         from .utils.generic import get_image_md5
                         image_md5 = get_image_md5(image)
                         self._save_current_image_context(image_md5)
-                        ctx = await self._translate_until_translation(image, config)
+                        ctx = await self._preprocess_with_resource_fallback(image, config)
                         if hasattr(image, 'name'):
                             ctx.image_name = image.name
                         preprocessed_contexts.append((ctx, config))
@@ -4534,6 +4611,22 @@ class MangaTranslator:
         logger.info(f"Batch translation completed: processed {len(results)} images")
         return plan.merge_results(results)
 
+    async def _preprocess_with_resource_fallback(self, image: Image.Image, config: Config) -> Context:
+        try:
+            return await self._translate_until_translation(image, config)
+        except Exception as error:
+            stage, error = self._resolve_pipeline_error('preprocessing', error)
+            if (self._on_cuda_oom is None or not str(self.device).startswith('cuda')
+                    or not isinstance(error, torch.OutOfMemoryError)):
+                raise
+            logger.warning('CUDA ran out of memory during %s; retrying this page on CPU: %s', stage, str(error))
+
+        # The failed preprocessing traceback can hold CUDA tensors until the handler exits.
+        self._check_cancelled()
+        self._on_cuda_oom()
+        await self._wait_for_resources()
+        return await self._translate_until_translation(image, config)
+
     async def _translate_until_translation(self, image: Image.Image, config: Config) -> Context:
         """
         执行翻译之前的所有步骤（彩色化、上采样、检测、OCR、文本行合并）
@@ -4561,6 +4654,7 @@ class MangaTranslator:
 
         # preload and download models (not strictly necessary, remove to lazy load)
         if self.models_ttl == 0 and not self._models_loaded:
+            await self._wait_for_resources()
             logger.info('Loading models')
             
             # ✅ 检查停止标志
@@ -4592,7 +4686,10 @@ class MangaTranslator:
             
             await prepare_ocr(config.ocr.ocr, self.device)
             
-            await prepare_inpainting(config.inpainter.inpainter, self.device)
+            # Load CUDA LaMa inside the inpainting call so load-time OOM also reaches its CPU retry.
+            if not (str(self.device).startswith('cuda')
+                    and config.inpainter.inpainter in (Inpainter.lama_large, Inpainter.lama_mpe)):
+                await prepare_inpainting(config.inpainter.inpainter, self.device)
             
             await prepare_translation(config.translator.translator_gen)
             
@@ -5073,16 +5170,6 @@ class MangaTranslator:
                     if ctx.text_regions:
                         ctx.text_regions = await self._apply_post_translation_processing(ctx, config)
                 
-                # ✅ 立即保存当前批次的翻译结果到all_page_translations，供下一个批次使用上下文
-                for ctx, config in batch:
-                    if ctx.text_regions:
-                        page_entries = self._build_page_context_entries(ctx)
-                        self.all_page_translations.append(page_entries)
-                        logger.debug(f"[Batch Context] Saved {len(page_entries)} translations for next batch context")
-                        
-                # Prune history to prevent memory leak
-                self._prune_context_history()
-                        
                 # 批次级别的目标语言检查
                 if batch and batch[0][1].translator.enable_post_translation_check:
                     # 收集批次内所有页面的filtered regions
@@ -5135,6 +5222,7 @@ class MangaTranslator:
                                             if i < len(new_translations) and new_translations[i]:
                                                 old_translation = region.translation
                                                 region.translation = new_translations[i]
+                                                region.translation_pre_layout = region.translation
                                                 logger.debug(f"Region {i+1} translation updated: '{old_translation}' -> '{new_translations[i]}'")
                                         
                                         # 重新收集所有regions并检查目标语言比例
@@ -5202,7 +5290,12 @@ class MangaTranslator:
                             else:
                                 new_text_regions.append(region)
                         ctx.text_regions = new_text_regions
-                        
+
+                # Only final, usable text from this batch becomes history for later pages.
+                for page_ctx, _ in batch:
+                    if page_ctx.text_regions:
+                        self.all_page_translations.append(self._build_page_context_entries(page_ctx))
+                self._prune_context_history()
                 results.extend(batch)
                 
             except Exception as e:
@@ -5307,7 +5400,19 @@ class MangaTranslator:
 
             # 将config附加到ctx，供翻译器使用（例如AI断句功能）
             ctx.config = config
+            if config.translator.mangat_page_continuity and batch_original_texts:
+                ctx.mangat_page_texts = [page['original_texts'] for page in batch_original_texts
+                                         if page['original_texts']]
             
+            rag_work = getattr(config.translator, "mangat_rag_work", "")
+            if rag_work and config.translator.mangat_scene_translation:
+                from .mangat_rag import style_examples
+
+                ctx.mangat_rag_examples = await asyncio.to_thread(
+                    style_examples, rag_work, texts,
+                )
+                self._check_cancelled()
+
             # openai_hq、gemini_hq 等需要传递ctx参数
             if config.translator.translator in [Translator.openai_hq, Translator.gemini_hq]:
                 # 所有需要上下文的翻译器都在这里传递ctx
@@ -5501,6 +5606,8 @@ class MangaTranslator:
                     region.translation,
                     bool(getattr(config.translator, 'remove_trailing_period', False)),
                 )
+            # Preserve the linguistic result before the renderer adds line breaks.
+            region.translation_pre_layout = region.translation or None
         
         return ctx.text_regions
 
@@ -5961,6 +6068,7 @@ class MangaTranslator:
             
             logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
 
+            await self._wait_for_resources()
             current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items)
             if load_error_contexts:
                 results.extend(load_error_contexts)
@@ -5981,7 +6089,7 @@ class MangaTranslator:
                     from .utils.generic import get_image_md5
                     image_md5 = get_image_md5(image)
                     self._save_current_image_context(image_md5)
-                    ctx = await self._translate_until_translation(image, config)
+                    ctx = await self._preprocess_with_resource_fallback(image, config)
                     if hasattr(image, 'name'):
                         ctx.image_name = image.name
                     preprocessed_contexts.append((ctx, config))

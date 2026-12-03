@@ -86,6 +86,8 @@ class RenderSettings(BaseModel):
     uppercase: bool = False
     lowercase: bool = False
     font_family: str = ""
+    mangat_reader_font_family: str = "Patrick Hand"
+    """Default font for Vietnamese MangaT Reader translations."""
     disable_system_fonts: bool = False
     no_hyphenation: bool = False
     bubble_layout_english: bool = False
@@ -144,6 +146,10 @@ class CliSettings(BaseModel):
     ignore_errors: bool = False
     use_gpu: bool = True
     disable_onnx_gpu: bool = False  # 禁用 ONNX Runtime GPU 加速（强制 ONNX 走 CPU）
+    resource_protection: bool = True
+    resource_cpu_percent: int = Field(default=95, ge=1, le=99)
+    resource_ram_percent: int = Field(default=85, ge=1, le=99)
+    resource_vram_percent: int = Field(default=80, ge=1, le=99)
     context_size: int = 3
     format: str = "不指定"
     overwrite: bool = True

@@ -1,15 +1,178 @@
 <!doctype html>
-<html lang="vi">
-<meta charset="utf-8">
-<title>MangaT</title>
-<body style="width:270px;font:14px system-ui;padding:12px">
-<strong>MangaT</strong>
-<p id="status">Bấm chuột phải trên MangaDex rồi chọn Dịch trong MangaT.</p>
-<form id="pair">
-  <label>Link chương bản Anh <input id="source" type="url" required></label>
-  <label>Link cùng chương bản Việt <input id="reference" type="url" required></label>
-  <p><button>Gửi cặp Anh–Việt</button></p>
-</form>
-<script src="status.js"></script>
+<html lang="vi" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MangaT</title>
+  <link rel="stylesheet" href="status.css">
+</head>
+<body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-layers" viewBox="0 0 24 24">
+      <path d="m12 2 10 6-10 6L2 8l10-6Z M2 12l10 6 10-6 M2 16l10 6 10-6"/>
+    </symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24">
+      <path d="m9.8 3-.5 2.2-1.4.8-2.2-.7-2.2 3.8 1.7 1.5v1.8l-1.7 1.5 2.2 3.8 2.2-.7 1.4.8.5 2.2h4.4l.5-2.2 1.4-.8 2.2.7 2.2-3.8-1.7-1.5v-1.8l1.7-1.5-2.2-3.8-2.2.7-1.4-.8-.5-2.2H9.8Z"/>
+      <circle cx="12" cy="11.5" r="3"/>
+    </symbol>
+    <symbol id="icon-translate" viewBox="0 0 24 24">
+      <path d="M2 5h13 M8.5 2v3 M12 5C11 11 7 15 3 17 M5 8c1 3 3 5 6 7 M13 21l4-10 4 10 M14.5 18h5"/>
+    </symbol>
+    <symbol id="icon-bookmark" viewBox="0 0 24 24">
+      <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/>
+    </symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24">
+      <path d="M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-5.7-5.7l-2.2 2.2 M14 11a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 5.7 5.7l2.2-2.2"/>
+    </symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24">
+      <path d="M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z M14 3v6h5"/>
+    </symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24">
+      <path d="M12 3v12 M7 10l5 5 5-5 M4 16v4h16v-4"/>
+    </symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24">
+      <path d="m6 9 6 6 6-6"/>
+    </symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24">
+      <path d="m15 6-6 6 6 6"/>
+    </symbol>
+  </svg>
+
+  <header class="topbar">
+    <h1 class="brand"><svg class="icon" aria-hidden="true"><use href="#icon-layers"/></svg>MangaT</h1>
+    <span id="conn" class="connection" role="status" aria-live="polite">Đang kiểm tra…</span>
+    <button id="settingsButton" class="icon-button" type="button" aria-label="Cài đặt" aria-controls="settingsBox" aria-expanded="false">
+      <svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg>
+    </button>
+  </header>
+
+  <div id="tabs" class="tabs" role="tablist" aria-label="Thao tác MangaT">
+    <button id="currentTab" type="button" role="tab" aria-controls="currentPanel" aria-selected="true">Trang hiện tại</button>
+    <button id="seriesTab" type="button" role="tab" aria-controls="seriesBox" aria-selected="false" tabindex="-1">Tải nhiều chương</button>
+  </div>
+
+  <div class="messages">
+    <p id="status" class="note" role="status" aria-live="polite"></p>
+    <p id="fix" class="note hint" hidden></p>
+  </div>
+
+  <main id="content" class="content">
+    <div id="workspace">
+      <section id="currentPanel" role="tabpanel" aria-labelledby="currentTab">
+        <div id="pageInfo" class="page-info">
+          <p class="hint">Đang nhận diện trang…</p>
+        </div>
+        <div id="actions" class="page-actions"></div>
+
+        <details id="pairBox" class="disclosure" hidden>
+          <summary>
+            <svg class="icon" aria-hidden="true"><use href="#icon-link"/></svg>
+            <span>Ghép cặp Anh–Việt</span>
+            <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+          </summary>
+          <form id="pair" class="pair-form">
+            <label for="source">Link chương bản Anh</label>
+            <input id="source" type="url" required placeholder="https://mangadex.org/chapter/…">
+            <label for="reference">Link cùng chương bản Việt</label>
+            <input id="reference" type="url" required placeholder="https://mangadex.org/chapter/…">
+            <div class="row">
+              <button id="prefillPair" class="text-button" type="button" hidden>Điền link chương này</button>
+              <button class="primary">Gửi cặp</button>
+            </div>
+          </form>
+        </details>
+      </section>
+
+      <section id="seriesBox" role="tabpanel" aria-labelledby="seriesTab" hidden>
+        <p id="seriesUnavailable" class="hint">Đang nhận diện trang…</p>
+        <ul id="readerChapters" class="reader-chapters" hidden></ul>
+        <div id="seriesControls" hidden>
+          <div class="series-heading">
+            <p class="eyebrow">MangaDex</p>
+            <h2 id="seriesTitle"></h2>
+          </div>
+          <div class="two">
+            <div>
+              <label for="sLang">Ngôn ngữ chương</label>
+              <select id="sLang" disabled><option value="">Đang tải…</option></select>
+            </div>
+            <div>
+              <label for="sGroup">Nhóm dịch</label>
+              <select id="sGroup" disabled><option value="">Tất cả nhóm</option></select>
+            </div>
+          </div>
+          <div id="sResult" hidden>
+            <div class="two">
+              <div>
+                <label for="sFrom">Từ chương</label>
+                <input id="sFrom" inputmode="decimal">
+              </div>
+              <div>
+                <label for="sTo">Đến chương</label>
+                <input id="sTo" inputmode="decimal">
+              </div>
+            </div>
+          </div>
+          <div class="row series-tools">
+            <p id="sSummary" class="hint" aria-live="polite" hidden></p>
+            <button id="sLoad" class="text-button" type="button" disabled>Tải danh sách chương</button>
+            <button id="sLangRetry" class="text-button" type="button" hidden>Thử lấy lại ngôn ngữ</button>
+          </div>
+          <p id="sSkipped" class="hint series-skipped" hidden></p>
+          <p id="sSource" class="hint series-skipped" hidden></p>
+          <ol id="sChapters" class="reader-chapters series-chapters" aria-label="Chương trong khoảng đã chọn" hidden></ol>
+        </div>
+      </section>
+
+      <section class="queue" aria-labelledby="queueHeading">
+        <h2 id="queueHeading">Hàng đợi</h2>
+        <ul id="jobs" aria-live="polite"></ul>
+        <p id="jobsEmpty" class="hint">Đang lấy hàng đợi…</p>
+      </section>
+    </div>
+
+    <section id="settingsBox" class="settings" aria-labelledby="settingsHeading" hidden>
+      <div class="settings-heading">
+        <button id="settingsBack" class="icon-button" type="button" aria-label="Quay lại">
+          <svg class="icon" aria-hidden="true"><use href="#icon-back"/></svg>
+        </button>
+        <h2 id="settingsHeading">Cài đặt</h2>
+      </div>
+      <form id="settings">
+        <label for="cTheme">Giao diện</label>
+        <select id="cTheme">
+          <option value="auto">Theo hệ thống</option>
+          <option value="light">Sáng</option>
+          <option value="dark">Tối</option>
+        </select>
+        <label for="cLang">Ngôn ngữ chương mặc định (mã, ví dụ vi, en)</label>
+        <input id="cLang" maxlength="8">
+        <label for="cLimit">Số chương tối đa mỗi lần tải (10–1000)</label>
+        <input id="cLimit" type="number" min="10" max="1000">
+        <label for="cGap">Nghỉ giữa các yêu cầu tới MangaDex, ms (500–5000)</label>
+        <input id="cGap" type="number" min="500" max="5000" step="100">
+        <p class="hint">Cài đặt lưu trên máy này. Khoảng nghỉ chỉ áp dụng khi extension lấy danh sách chương.</p>
+      </form>
+      <details id="permBox" class="disclosure">
+        <summary>
+          <span>Quyền / Permissions</span>
+          <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+        </summary>
+        <div id="perms"></div>
+      </details>
+    </section>
+  </main>
+
+  <footer id="seriesFooter" class="series-footer" hidden>
+    <button id="sStart" class="primary full-button" type="button" disabled>
+      <svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg>
+      <span id="sStartLabel">Bắt đầu</span>
+    </button>
+  </footer>
+
+  <script src="common.js"></script>
+  <script src="mangadex_tab.js"></script>
+  <script src="reader_tab.js"></script>
+  <script src="status.js"></script>
 </body>
 </html>

@@ -52,7 +52,9 @@ def read_pages(paths, *, include_translation=False):
             if not isinstance(row, dict) or not isinstance(row.get("text"), str):
                 continue
             source_text = row["text"].replace("[BR]", " ").strip()
-            translated = row.get("translation")
+            translated = row.get("translation_pre_layout")
+            if not isinstance(translated, str) or not translated.strip():
+                translated = row.get("translation")
             if source_text and include_translation and isinstance(translated, str) and translated.strip():
                 source_text += "\n→ " + translated.replace("[BR]", " ").strip()
             lines.append(source_text)
@@ -121,7 +123,14 @@ def batches(pages):
         yield current
 
 
-def save_notes(chapter, target, notes, provider, model):
+def save_notes(chapter, target, notes, provider, model, origin=None):
+    """Store notes whose quotes were checked against source OCR.
+
+    origin: ocr_verified (extracted from a human reference release and quote-checked),
+    machine_generated (built from machine output), human_reference (entered by the user).
+    """
+    if origin is None:
+        origin = "ocr_verified" if chapter.get("reference") else "machine_generated"
     count = 0
     with database() as db:
         for kind, subject, value, page, quote in notes:
@@ -136,9 +145,9 @@ def save_notes(chapter, target, notes, provider, model):
             if chapter.get("groups_text"):
                 evidence += " · " + chapter["groups_text"]
             cursor = db.execute("""
-                INSERT INTO memory(work,kind,subject,value,known_from,evidence,target_language)
-                VALUES (?,?,?,?,?,?,?)
-            """, (chapter["work"], kind, subject, value, chapter["number"], evidence[:250], target))
+                INSERT INTO memory(work,kind,subject,value,known_from,evidence,target_language,origin)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (chapter["work"], kind, subject, value, chapter["number"], evidence[:250], target, origin))
             db.execute("INSERT INTO memory_sources VALUES (?,?,?,?,?,?)",
                        (cursor.lastrowid, chapter["id"], page, quote, provider, model))
             count += 1

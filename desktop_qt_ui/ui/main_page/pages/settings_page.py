@@ -19,6 +19,7 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
+from desktop_qt_ui.ui.mangat_library_settings import LibraryLocationCard
 from utils.resource_helper import resource_path
 
 
@@ -101,6 +102,8 @@ def create_settings_page(self) -> QWidget:
     header_layout.addWidget(self.export_config_button)
     header_layout.addWidget(self.import_config_button)
     page_layout.addWidget(header)
+    self.library_location = LibraryLocationCard(page)
+    page_layout.addWidget(self.library_location)
 
     self.export_config_button.clicked.connect(self.controller.export_config)
     self.import_config_button.clicked.connect(self.controller.import_config)

@@ -77,6 +77,7 @@ _FONT_SEARCH_PLACEHOLDERS = {
     "ko_KR": "글꼴 검색…",
     "es_ES": "Buscar fuentes…",
     "en_US": "Search fonts…",
+    "vi_VN": "Tìm phông chữ…",
 }
 _SYSTEM_FONTS_ENABLED = True
 _FONT_COMBO_INSTANCES: weakref.WeakSet = weakref.WeakSet()

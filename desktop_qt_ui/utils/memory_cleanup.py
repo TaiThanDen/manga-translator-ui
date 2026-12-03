@@ -9,7 +9,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def cleanup_all_model_caches(unload_models: bool = False) -> int:
+def cleanup_all_model_caches(unload_models: bool = False, *, keep_translators: bool = False) -> int:
     """
     清理所有模块的模型缓存，并可选择显式卸载模型实例
     
@@ -26,7 +26,7 @@ def cleanup_all_model_caches(unload_models: bool = False) -> int:
     # 清理翻译器缓存
     try:
         from manga_translator.translators import translator_cache
-        if translator_cache:
+        if translator_cache and not keep_translators:
             if unload_models:
                 # 先卸载所有模型实例
                 for model_instance in list(translator_cache.values()):
@@ -174,6 +174,21 @@ def cleanup_gpu_memory():
     except Exception:
         pass
     return False
+
+
+def release_idle_image_models():
+    """Drop image model cache references between stages, preserving translation state."""
+    import gc
+
+    import torch
+
+    cleanup_all_model_caches(keep_translators=True)
+    gc.collect()
+    if torch.cuda.is_initialized():
+        try:
+            torch.cuda.empty_cache()
+        except RuntimeError as exc:
+            logger.warning('Could not release unused CUDA memory: %s', exc)
 
 
 def cleanup_physical_memory():

@@ -111,11 +111,11 @@ def populate_theme_combo(self):
 def populate_language_combo(self):
     if not hasattr(self, "language_combo"):
         return
-    current_language = self.config_service.get_config().app.ui_language
     self.language_combo.blockSignals(True)
     try:
         self.language_combo.clear()
         if self.i18n:
+            current_language = self.i18n.get_current_locale()
             available_locales = self.i18n.get_available_locales()
             selected_index = 0
             for idx, (locale_code, locale_info) in enumerate(available_locales.items()):

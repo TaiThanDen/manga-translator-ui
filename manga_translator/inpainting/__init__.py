@@ -123,7 +123,11 @@ async def dispatch(inpainter_key: Inpainter, image: np.ndarray, mask: np.ndarray
     config = config or InpainterConfig()
     if isinstance(inpainter, OfflineInpainter):
         force_torch = getattr(config, 'force_use_torch_inpainting', False)
-        await inpainter.load(device, force_torch=force_torch)
+        if (inpainter_key in (Inpainter.lama_large, Inpainter.lama_mpe)
+                and inpainter.is_loaded() and inpainter.device != device):
+            await inpainter.reload(device, force_torch=force_torch)
+        else:
+            await inpainter.load(device, force_torch=force_torch)
 
     mask_binary = _normalize_binary_mask(mask)
 

@@ -193,6 +193,9 @@ class TextBlock(object):
         # 替换前译文(YAML 规则应用前的原始版本)。空时回填 translation,
         # 保证字段永不为空 — 编辑器和导出可放心读取。
         self.translation_raw = translation_raw if isinstance(translation_raw, str) and translation_raw else _translation_plain_text(self.translation)
+        pre_layout = kwargs.get('translation_pre_layout')
+        self.translation_pre_layout = pre_layout if isinstance(pre_layout, str) else None
+        self.reader_layout_fallback = kwargs.get('reader_layout_fallback')
 
         # Handle color from UI (hex string) or backend (RGB tuple)
         font_color_hex = kwargs.get('font_color')
@@ -466,6 +469,10 @@ class TextBlock(object):
             'prob': self.prob,
             'font_family': getattr(self, 'font_family', ''),
         }
+        if self.translation_pre_layout is not None:
+            result['translation_pre_layout'] = self.translation_pre_layout
+        if self.reader_layout_fallback:
+            result['reader_layout_fallback'] = self.reader_layout_fallback
         if self.translation_rich is not None:
             from ..rendering.rich_text import is_redundant_plain_document
 

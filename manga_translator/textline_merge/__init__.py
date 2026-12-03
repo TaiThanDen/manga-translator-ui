@@ -7,6 +7,7 @@ import numpy as np
 from shapely.geometry import Polygon
 
 from ..utils import Quadrilateral, TextBlock, quadrilateral_can_merge_region
+from ..reader_text import group_dialogue_lines
 
 GROUP_BUBBLE_LABELS = {'balloon', 'qipao', 'other'}
 GROUP_STRIP_LABELS = {'changfangtiao'}
@@ -474,7 +475,8 @@ async def dispatch(
     height: int,
     config,
     verbose: bool = False,
-    model_assisted_other_textlines: Optional[List[Quadrilateral]] = None
+    model_assisted_other_textlines: Optional[List[Quadrilateral]] = None,
+    reader_balloons=None,
 ) -> List[TextBlock]:
     # 启用调试模式 (临时)
     debug = verbose
@@ -488,6 +490,17 @@ async def dispatch(
     # 先做标签预合并（已合并的框不再参与后续原始合并）
     id_to_idx = {id(txtln): i for i, txtln in enumerate(main_textlines)}
     consumed_indices = set()
+
+    if reader_balloons is not None:
+        for indices in group_dialogue_lines(main_textlines, reader_balloons):
+            rows = [main_textlines[i] for i in indices]
+            fg = tuple(np.rint(np.median([line.fg_colors for line in rows], axis=0)).astype(int))
+            bg = tuple(np.rint(np.median([line.bg_colors for line in rows], axis=0)).astype(int))
+            region = _build_text_block_from_txtlns(rows, fg, bg, config)
+            if region is not None:
+                region.font_size = int(round(np.median([line.font_size for line in rows])))
+                text_regions.append(region)
+                consumed_indices.update(indices)
 
     def _run_special_stage(target_labels: Set[str]) -> None:
         candidate_indices = []
