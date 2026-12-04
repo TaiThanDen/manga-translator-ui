@@ -94,6 +94,124 @@ class ReaderUITests(unittest.TestCase):
             motion.setCurrentTime(motion.duration())
         self.app.processEvents()
 
+    def test_lettering_preview_regenerates_and_only_confirmation_publishes(self):
+        import cv2
+        import numpy as np
+        from PIL import Image
+        from manga_translator.utils.path_manager import get_json_path, get_inpainted_path
+
+        reader = self.reader
+        source = reader.pages[0]
+        cleaned = np.full((600, 400, 3), 184, dtype=np.uint8)
+        glyphs = np.zeros(cleaned.shape[:2], dtype=np.uint8)
+        cv2.putText(glyphs, "CAPTION", (72, 175), cv2.FONT_HERSHEY_SIMPLEX, .92, 255, 2)
+        original = cleaned.copy()
+        original[cv2.dilate(glyphs, np.ones((7, 7), np.uint8)) > 0] = 255
+        original[glyphs > 0] = 130
+        Image.fromarray(original).save(source)
+        Image.fromarray(cleaned).save(get_inpainted_path(source))
+        translated = str(Path(source).with_name("translated.png"))
+        baseline = cleaned.copy()
+        baseline[glyphs > 0] = 80
+        Image.fromarray(baseline).save(translated)
+        region = dict(lines=[[[67, 148], [213, 148], [213, 182], [67, 182]]],
+                      center=[140, 164], render_box_rect_local=[-74, -23, 74, 23],
+                      text="CAPTION", texts=["CAPTION"], translation="Chú thích", font_size=20,
+                      fg_colors=[130, 130, 130], bg_colors=[0, 0, 0], stroke_width=.07,
+                      target_lang="VIN", direction="h", angle=0)
+        Path(get_json_path(source)).write_text(json.dumps({
+            source: {"regions": [region], "last_output_path": translated},
+        }), encoding="utf-8")
+        with mangat_store.database() as db:
+            db.execute("INSERT INTO translations VALUES ('1','VIN',0,?)", (translated,))
+        reader.refresh_versions()
+        reader.version.setCurrentIndex(reader.version.findData("VIN"))
+        reader.lettering.timer.setInterval(2)
+
+        def wait_for(phase):
+            for _ in range(200):
+                QTest.qWait(10)
+                if reader.lettering.overlay and reader.lettering.overlay.phase == phase:
+                    return
+            self.fail(f"Lettering never reached {phase}: {reader.lettering.hint.text()}")
+
+        with patch("desktop_qt_ui.ui.mangat_lettering_view.EglWave.available", return_value=False):
+            self.click("Sửa kiểu chữ")
+            wait_for("pick")
+            overlay = reader.lettering.overlay
+            point = overlay.target(overlay.regions[0].bounds).center().toPoint()
+            QTest.mouseClick(overlay.parentWidget(), Qt.MouseButton.LeftButton, pos=point)
+            wait_for("review")
+            self.assertIsNotNone(reader.lettering.draft, reader.lettering.hint.text())
+            self.assertEqual(reader.lettering.appearance, "outlined_gray")
+            self.assertEqual(reader.saved_translation_paths("1", "VIN")[0], translated)
+            self.click("Tạo lại")
+            wait_for("review")
+            self.assertEqual(reader.lettering.style, "soft_outline")
+            reader.lettering.remember.setChecked(True)
+            self.click("Xác nhận")
+
+        published = Path(reader.saved_translation_paths("1", "VIN")[0])
+        self.assertNotEqual(str(published), translated)
+        self.assertTrue(np.array_equal(np.array(Image.open(translated)), baseline))
+        result = np.array(Image.open(published))
+        x0, y0, x1, y1 = overlay.regions[0].bounds
+        target = np.zeros(result.shape[:2], bool)
+        target[y0:y1, x0:x1] = True
+        self.assertTrue(np.array_equal(result[~target], baseline[~target]))
+        self.assertFalse(np.array_equal(result[target], baseline[target]))
+        saved = json.loads(published.with_suffix(".lettering.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["regions"][0]["translation"], region["translation"])
+        with mangat_store.database() as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT work,language,appearance,style FROM reader_lettering_samples"
+            ).fetchone()), ("work", "VIN", "outlined_gray", "soft_outline"))
+
+    def test_open_chapter_prefers_saved_target_translation_and_keeps_resume(self):
+        reader = self.reader
+        reader.target.setCurrentIndex(reader.target.findData("VIN"))
+        source = reader.pages.copy()
+        translated = Path(source[2]).with_name("vietnamese.png")
+        image = QImage(source[2])
+        image.fill(Qt.GlobalColor.green)
+        self.assertTrue(image.save(str(translated)))
+        with mangat_store.database() as db:
+            db.execute("UPDATE chapters SET resume=2 WHERE id='2'")
+            db.executemany("INSERT INTO translations VALUES ('2',?,?,?)", [
+                ("ENG", 2, source[2]), ("VIN", 2, str(translated)),
+            ])
+
+        reader.move_chapter(1)
+
+        self.assertEqual(reader.chapter_id, "2")
+        self.assertEqual(reader.index, 2)
+        self.assertEqual(reader.version.currentData(), "VIN")
+        self.assertEqual(reader.reader_display_paths[2], str(translated))
+        self.assertEqual(reader.reader_display_paths[0], source[0])
+
+        reader.version.setCurrentIndex(reader.version.findData(""))
+        reader.refresh_versions()
+        self.assertEqual(reader.version.currentData(), "")
+        self.assertEqual(reader.reader_display_paths, source)
+        reader.move_chapter(-1)
+        self.assertEqual(reader.version.currentData(), "")
+        reader.move_chapter(1)
+        self.assertEqual(reader.version.currentData(), "VIN")
+
+    def test_open_chapter_uses_another_saved_language_or_source_for_missing_files(self):
+        reader = self.reader
+        reader.target.setCurrentIndex(reader.target.findData("VIN"))
+        missing = str(Path(reader.pages[0]).with_name("missing.png"))
+        with mangat_store.database() as db:
+            db.executemany("INSERT INTO translations VALUES (?, ?, 0, ?)", [
+                ("1", "VIN", missing), ("2", "VIN", missing), ("2", "ENG", reader.pages[0]),
+            ])
+
+        self.assertTrue(reader.open_chapter("2"))
+        self.assertEqual(reader.version.currentData(), "ENG")
+        self.assertTrue(reader.open_chapter("1"))
+        self.assertEqual(reader.version.currentData(), "")
+
     def test_catalog_uses_inline_search_without_ctrl_k(self):
         reader = self.reader
         with mangat_store.database() as db:
@@ -124,6 +242,43 @@ class ReaderUITests(unittest.TestCase):
         self.assertEqual(view.query.tag, "")
         view.tag_motion.setCurrentTime(view.tag_motion.duration())
         self.assertFalse(view.active_tag.isVisible())
+
+    def test_catalog_filters_stay_above_the_series_list_at_wide_width(self):
+        reader = self.reader
+        reader.tabs.setCurrentIndex(0)
+        reader.show_series_list()
+        reader.window.resize(1320, 800)
+        reader.resize(1320, 800)
+        catalog = reader.catalog
+        catalog.toggle.setChecked(True)
+        self.app.processEvents()
+        self.assertLess(catalog.panel.geometry().bottom(), catalog.result.geometry().top())
+        self.assertLess(catalog.result.geometry().bottom(), catalog.scroll.geometry().top())
+        self.assertEqual(catalog.columns, 2)
+
+    def test_api_routing_summary_tracks_preference_independently_of_search(self):
+        from manga_translator.api_connections import CONNECTIONS_ENV, Connection, ConnectionStore
+        from ui.main_page.pages.api_connections_page import ApiConnectionsPage
+
+        primary = Connection("one", "openai", "First gateway", "https://example.com/v1", ("first",), "fixture")
+        backup = Connection("two", "openai", "Backup gateway", "https://example.org/v1", ("second",), "fixture", True)
+        env = {CONNECTIONS_ENV: ConnectionStore([primary, backup], primary.id).serialize()}
+        config = SimpleNamespace(load_env_vars=lambda: env, get_current_preset=lambda: "fixture")
+        view = SimpleNamespace(controller=SimpleNamespace(config_service=config), _t=lambda key: key)
+        page = ApiConnectionsPage(view, self.reader.window)
+        page.refresh()
+        self.assertEqual(page.route_primary[2].text(), primary.name)
+        self.assertEqual(page.route_fallback[2].text(), backup.name)
+        page.search.setText("backup")
+        self.assertEqual(len(page.status_labels), 1)
+        self.assertEqual(page.route_primary[2].text(), primary.name)
+        env[CONNECTIONS_ENV] = ConnectionStore([primary, backup]).serialize()
+        page.refresh()
+        self.assertEqual(page.route_primary[2].text(), "Selected translation engine")
+        self.assertTrue(page.route_fallback[0].isHidden())
+        page.add.click()
+        self.assertIsNotNone(page.editor)
+        page.close_editor()
 
     def test_reader_turn_is_visual_and_direct_seek_cancels_it(self):
         reader = self.reader

@@ -22,6 +22,33 @@ _EMPHASIS = re.compile(
     re.IGNORECASE,
 )
 
+# A period between digit groups is a Vietnamese thousands separator. A
+# single legacy break or extra space beside it must not separate the digits.
+_NUMBER_GAP = r'[^\S\r\n]*(?:(?:\[BR\]|【BR】|<br[ \t]*/?>|\r\n?|\n)[^\S\r\n]*)?'
+_SPACED_THOUSANDS_SEPARATOR = re.compile(
+    rf'(?<=\d)(?P<before>{_NUMBER_GAP})\.(?P<after>{_NUMBER_GAP})(?=\d{{3}}(?!\d))',
+    re.IGNORECASE,
+)
+
+
+def repair_thousands_separator_spacing(region) -> None:
+    document = region.translation_rich
+    text = ensure_rich_text_document(document).plain_text() if document is not None else region.translation
+    gaps = [match.span(group) for match in _SPACED_THOUSANDS_SEPARATOR.finditer(text)
+            for group in ('before', 'after') if match[group]]
+    if not gaps:
+        return
+    repaired = text
+    for start, end in reversed(gaps):
+        repaired = repaired[:start] + repaired[end:]
+    if document is None:
+        region.translation = repaired
+    else:
+        operations = [(start, end - start, '') for start, end in reversed(gaps)]
+        updated = document_after_edit_ops(document, operations, text, repaired, collapse_linebreaks=False)
+        if updated is not None:
+            region.set_translation_rich(updated, sync_plain=True)
+
 
 def _emphasis_parts(text):
     end = 0

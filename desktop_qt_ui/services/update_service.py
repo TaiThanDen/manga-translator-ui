@@ -1,24 +1,17 @@
-"""Background Git release checks and launcher handoff for the desktop UI."""
+"""Background MangaT release checks for the desktop UI."""
 from __future__ import annotations
 
-import re
-import subprocess
-import sys
+import json
 from dataclasses import dataclass
-from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
-from desktop_qt_ui.core.git_update_helpers import (
-    commits_behind,
-    current_commit,
-    fetch_origin,
-    git_executable,
-    remote_commit,
-    remote_file,
-    update_branch,
-)
+from packaging.version import InvalidVersion, Version
 from PyQt6.QtCore import QObject, QThread, pyqtSignal, pyqtSlot
 
-REPOSITORY_URL = "https://github.com/hgmzhn/manga-translator-ui"
+REPOSITORY_URL = "https://github.com/TaiThanDen/manga-translator-ui"
+LATEST_RELEASE_API = "https://api.github.com/repos/TaiThanDen/manga-translator-ui/releases/latest"
 
 
 @dataclass(frozen=True)
@@ -27,145 +20,69 @@ class UpdateInfo:
     latest_version: str
     release_url: str
     release_notes: str
-    published_at: str
-    current_commit: str = ""
-    latest_commit: str = ""
-    commits_behind: int = 0
 
     @property
     def is_update_available(self) -> bool:
-        version_update = (
-            bool(_version_parts(self.latest_version))
-            and bool(_version_parts(self.current_version))
-            and compare_versions(self.latest_version, self.current_version) > 0
-        )
-        commit_update = self.commits_behind > 0
-        return version_update or commit_update
-
-
-def _version_parts(version: str) -> tuple[int, ...]:
-    match = re.search(r"\d+(?:\.\d+)*", str(version or ""))
-    if not match:
-        return ()
-    return tuple(int(part) for part in match.group(0).split("."))
+        return compare_versions(self.latest_version, self.current_version) > 0
 
 
 def compare_versions(left: str, right: str) -> int:
-    """Compare release versions, returning -1, 0, or 1."""
-    left_parts = _version_parts(left)
-    right_parts = _version_parts(right)
-    if not left_parts or not right_parts:
-        return 0
-    width = max(len(left_parts), len(right_parts))
-    left_parts += (0,) * (width - len(left_parts))
-    right_parts += (0,) * (width - len(right_parts))
-    return (left_parts > right_parts) - (left_parts < right_parts)
-
-
-def fetch_latest_release(
-    current_version: str,
-    timeout: float = 30.0,
-    branch: str | None = None,
-) -> UpdateInfo:
-    """Check origin with the same Git comparison used by the maintenance tool."""
-    root = Path(__file__).resolve().parents[2]
-    executable = git_executable(root)
-    branch = branch or update_branch(root, executable=executable)
-    local_commit = current_commit(root, executable=executable)
-    if local_commit == "unknown":
-        raise RuntimeError("Unable to read the current Git commit")
-    if not fetch_origin(root, branch, timeout=timeout, executable=executable):
-        raise RuntimeError(f"Unable to fetch origin/{branch}")
-
-    latest_commit = remote_commit(root, branch, executable=executable)
-    if latest_commit == "unknown":
-        raise RuntimeError(f"Unable to read origin/{branch}")
-    latest_version = (
-        remote_file(
-            root,
-            branch,
-            "packaging/VERSION",
-            executable=executable,
-        )
-        or "unknown"
-    ).lstrip("vV")
-    behind = commits_behind(root, branch, executable=executable)
-    if behind is None:
-        raise RuntimeError(f"Unable to compare HEAD with origin/{branch}")
-    changelog_path = f"doc/CHANGELOG_v{latest_version}.md"
-    release_notes = (
-        remote_file(
-            root,
-            branch,
-            changelog_path,
-            executable=executable,
-        )
-        or ""
-    )
-    return UpdateInfo(
-        current_version=str(current_version or "unknown"),
-        latest_version=latest_version,
-        release_url=f"{REPOSITORY_URL}/releases/tag/v{latest_version}",
-        release_notes=release_notes,
-        published_at="",
-        current_commit=local_commit,
-        latest_commit=latest_commit,
-        commits_behind=behind,
-    )
-
-def launch_update_maintenance(branch: str | None = None) -> bool:
-    """Start the maintenance tool's confirmed, non-interactive update mode."""
-    root = Path(__file__).resolve().parents[2]
-    update_args = ["--auto-update"]
-    if branch:
-        update_args.extend(["--branch", branch])
+    """Compare release versions, returning zero for an unknown version."""
     try:
-        if sys.platform == "win32":
-            batch_file = root / "Win-Install-or-Update.bat"
-            if batch_file.exists():
-                subprocess.Popen(
-                    ["cmd.exe", "/d", "/c", str(batch_file), *update_args],
-                    cwd=root,
-                )
-                return True
-        launcher = root / "packaging" / "launch.py"
-        if launcher.exists():
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    str(launcher),
-                    "--maintenance",
-                    *update_args,
-                ],
-                cwd=root,
-            )
-            return True
-    except OSError:
-        return False
-    return False
+        left_version = Version(left)
+        right_version = Version(right)
+    except InvalidVersion:
+        return 0
+    return (left_version > right_version) - (left_version < right_version)
+
+
+def fetch_latest_release(current_version: str, timeout: float = 10.0) -> UpdateInfo:
+    """Read the latest published stable release from the MangaT runtime fork."""
+    request = Request(
+        LATEST_RELEASE_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "MangaT"},
+    )
+    no_release = UpdateInfo(current_version, "", "", "")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            release = json.load(response)
+    except HTTPError as error:
+        if error.code == 404:
+            return no_release
+        raise
+
+    if release.get("draft") or release.get("prerelease"):
+        return no_release
+    tag = release["tag_name"]
+    latest_version = str(Version(tag))
+    return UpdateInfo(
+        current_version=current_version,
+        latest_version=latest_version,
+        release_url=f"{REPOSITORY_URL}/releases/tag/{quote(tag, safe='')}",
+        release_notes=release.get("body") or "",
+    )
 
 
 class _UpdateWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, current_version: str, branch: str | None = None):
+    def __init__(self, current_version: str):
         super().__init__()
         self.current_version = current_version
-        self.branch = branch
 
     @pyqtSlot()
     def run(self):
         try:
             self.finished.emit(
-                fetch_latest_release(self.current_version, branch=self.branch)
+                fetch_latest_release(self.current_version)
             )
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
 class UpdateChecker(QObject):
-    """Run one Git update check without blocking the Qt event loop."""
+    """Run one release check without blocking the Qt event loop."""
 
     check_finished = pyqtSignal(object)
     check_failed = pyqtSignal(str)
@@ -176,10 +93,10 @@ class UpdateChecker(QObject):
         self._thread: QThread | None = None
         self._worker: _UpdateWorker | None = None
 
-    def check(self, current_version: str, branch: str | None = None):
+    def check(self, current_version: str):
         if self._thread is not None and self._thread.isRunning():
             return False
-        self._worker = _UpdateWorker(current_version, branch)
+        self._worker = _UpdateWorker(current_version)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)

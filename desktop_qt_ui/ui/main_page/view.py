@@ -8,14 +8,12 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar, StrongBodyLabel
 
 from services import get_config_service, get_i18n_manager
-from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
+from services.update_service import UpdateChecker, UpdateInfo
 from ui.main_page import dynamic_settings as main_view_dynamic
 from ui.main_page import env_management as main_view_env
 from ui.main_page import layout as layout_parts
 from ui.main_page import runtime as main_view_runtime
 from ui.main_page.pages.about_page import (
-    _on_about_branch_changed,
-    _on_about_mirror_changed,
     _on_about_system_proxy_changed,
     _open_about_directory,
     _open_about_url,
@@ -70,8 +68,6 @@ class MainView(QObject):
     _show_update_dialog = show_update_dialog
     _open_about_directory = _open_about_directory
     _open_about_url = _open_about_url
-    _on_about_mirror_changed = _on_about_mirror_changed
-    _on_about_branch_changed = _on_about_branch_changed
     _on_about_system_proxy_changed = _on_about_system_proxy_changed
     _create_env_page = create_env_page
     _create_prompt_page = create_prompt_page
@@ -138,7 +134,6 @@ class MainView(QObject):
         self._active_api_tasks = {}
         self._update_check_in_progress = False
         self._latest_update_info: UpdateInfo | None = None
-        self._update_branch = "main"
         self.update_checker = UpdateChecker(self)
         self.update_checker.check_finished.connect(self._on_update_check_finished)
         self.update_checker.check_failed.connect(self._on_update_check_failed)
@@ -222,16 +217,15 @@ class MainView(QObject):
 
     def _maybe_auto_check_updates(self):
         if bool(self.config_service.get_config().app.auto_check_updates):
-            self.check_for_updates(auto=True)
+            self.check_for_updates()
 
-    def check_for_updates(self, auto: bool = False):
+    def check_for_updates(self):
         if self._update_check_in_progress:
             return
         self._update_check_in_progress = True
-        self._update_check_auto = bool(auto)
         self._set_about_update_status("Checking for Updates Status")
         self._refresh_about_page_texts()
-        self.update_checker.check(self.app_version, branch=self._update_branch)
+        self.update_checker.check(self.app_version)
 
     def _on_update_checking_changed(self, checking: bool):
         self._update_check_in_progress = bool(checking)
@@ -241,22 +235,15 @@ class MainView(QObject):
 
     def _on_update_check_finished(self, info: UpdateInfo):
         self._latest_update_info = info
+        if hasattr(self, "about_open_release_button"):
+            self.about_open_release_button.setVisible(info.is_update_available)
         if info.is_update_available:
-            if info.commits_behind > 0:
-                self._set_about_update_status(
-                    "Commit Update Available Status", count=info.commits_behind
-                )
-            else:
-                self._set_about_update_status(
-                    "Update Available Status", version=info.latest_version
-                )
-            if hasattr(self, "about_open_release_button"):
-                self.about_open_release_button.setVisible(True)
+            self._set_about_update_status("Update Available Status", version=info.latest_version)
             self._show_update_dialog(info)
+        elif info.latest_version:
+            self._set_about_update_status("Already Latest Version", version=info.current_version)
         else:
-            self._set_about_update_status(
-                "Already Latest Version", version=info.current_version
-            )
+            self._set_about_update_status("No Published Release")
 
     def _on_update_check_failed(self, message: str):
         self._set_about_update_status("Update Check Failed", error=message)
@@ -264,18 +251,6 @@ class MainView(QObject):
     def open_latest_release(self):
         if self._latest_update_info:
             QDesktopServices.openUrl(QUrl(self._latest_update_info.release_url))
-
-    def start_update_maintenance(self) -> bool:
-        """Launch the existing packaging/launch.py maintenance workflow."""
-        started = launch_update_maintenance(self._update_branch)
-        if started:
-            self._set_about_update_status("Update Process Started")
-            parent = self._dialog_parent()
-            if parent is not None:
-                QTimer.singleShot(300, parent.close)
-        else:
-            self._set_about_update_status("Update Process Failed")
-        return started
 
     def _dialog_parent(self) -> QWidget | None:
         """返回可用作对话框/控件父级的 QWidget。

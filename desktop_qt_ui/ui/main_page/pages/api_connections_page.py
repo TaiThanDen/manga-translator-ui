@@ -3,11 +3,11 @@
 from uuid import uuid4
 
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QKeySequence, QPainter, QPen, QShortcut
 from PyQt6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, FluentIcon, LineEdit, MessageBox, PasswordLineEdit,
-    PushButton, SearchLineEdit, StrongBodyLabel, ToolButton,
+    PushButton, SearchLineEdit, StrongBodyLabel, ToolButton, themeColor,
 )
 
 from manga_translator.api_connections import (
@@ -19,6 +19,27 @@ from ui.widgets.motion_widgets import SwitchButton
 from ui.main_page.pages.env_page import ApiActionButton, reveal_api_content
 from ui.widgets.wheel_filter import NoWheelComboBox
 from ui.widgets.widget_cleanup import clear_layout
+
+
+class RouteArrow(QWidget):
+    def __init__(self, *, fallback=False):
+        super().__init__()
+        self.fallback = fallback
+        self.setFixedWidth(25)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(themeColor(), 1.5)
+        center = self.height() // 2
+        if self.fallback:
+            pen.setStyle(Qt.PenStyle.DotLine)
+        painter.setPen(pen)
+        painter.drawLine(1, center, 21, center)
+        pen.setStyle(Qt.PenStyle.SolidLine)
+        painter.setPen(pen)
+        painter.drawLine(17, center - 4, 21, center)
+        painter.drawLine(17, center + 4, 21, center)
 
 
 class ApiConnectionsPage(QWidget):
@@ -47,9 +68,25 @@ class ApiConnectionsPage(QWidget):
         toolbar.addWidget(self.add)
         layout.addLayout(toolbar)
 
+        route_panel = QFrame(objectName="apiPanel")
+        route_layout = QVBoxLayout(route_panel)
+        route_layout.setContentsMargins(12, 12, 12, 12)
+        self.route_title = StrongBodyLabel()
+        route_layout.addWidget(self.route_title)
+        route = QHBoxLayout()
+        route.setSpacing(4)
+        self.route_source = self.add_route_node(route)
+        route.addWidget(RouteArrow())
+        self.route_primary = self.add_route_node(route, primary=True)
+        self.fallback_arrow = RouteArrow(fallback=True)
+        route.addWidget(self.fallback_arrow)
+        self.route_fallback = self.add_route_node(route)
+        route_layout.addLayout(route)
         self.hint = BodyLabel()
         self.hint.setWordWrap(True)
-        layout.addWidget(self.hint)
+        self.hint.setObjectName("apiRouteDetail")
+        route_layout.addWidget(self.hint)
+        layout.addWidget(route_panel)
         self.editor_host = QVBoxLayout()
         layout.addLayout(self.editor_host)
         self.rows_host = QFrame(objectName="apiPanel")
@@ -67,11 +104,52 @@ class ApiConnectionsPage(QWidget):
     def _t(self, key):
         return self.view._t(key)
 
+    @staticmethod
+    def add_route_node(route, *, primary=False):
+        node = QFrame(objectName="apiRouteNode")
+        node.setProperty("primaryRoute", primary)
+        layout = QVBoxLayout(node)
+        layout.setContentsMargins(9, 7, 9, 7)
+        layout.setSpacing(2)
+        caption = CaptionLabel()
+        caption.setObjectName("apiRouteDetail")
+        title = StrongBodyLabel()
+        for label in (caption, title):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+        route.addWidget(node, 1)
+        return node, caption, title
+
+    def update_route(self):
+        preferred = next((entry for entry in self.source_entries if entry.id == self.store.preferred), None)
+        active = bool(preferred and preferred.candidates())
+        self.route_title.setText(self._t("Translation routing"))
+        self.route_source[1].setText(self._t("Translation pipeline"))
+        self.route_source[2].setText("MangaT")
+        label, title = self.route_primary[1:]
+        label.setText(self._t("Preferred API key" if active else "Provider"))
+        title.setText(preferred.name if active else self._t("Selected translation engine"))
+        title.setToolTip(title.text())
+        fallbacks = [entry.name for entry in self.source_entries
+                     if entry.fallback and entry.id != self.store.preferred and entry.candidates()] if active else []
+        fallback, label, title = self.route_fallback
+        fallback.setVisible(bool(fallbacks))
+        self.fallback_arrow.setVisible(bool(fallbacks))
+        label.setText(self._t("API fallback"))
+        fallback_name = fallbacks[0] if fallbacks else ""
+        if len(fallbacks) > 1:
+            fallback_name += f" · +{len(fallbacks) - 1}"
+        title.setText(fallback_name)
+        title.setToolTip("\n".join(fallbacks))
+        self.hint.setText(self._t("Preferred API routing hint" if active else "API routing hint"))
+
     def refresh_texts(self):
         self.search.setPlaceholderText(self._t("Search API keys"))
         self.search.setAccessibleName(self._t("Search API keys"))
         self.use_engine.setText(self._t("Use selected engine"))
         self.add.setText(self._t("+ Add API connection"))
+        self.update_route()
         self.render_rows()
 
     def showEvent(self, event):
@@ -97,15 +175,17 @@ class ApiConnectionsPage(QWidget):
         self.snapshot = signature
         self.store = store
         self.source_entries = entries
+        self.update_route()
         self.render_rows()
 
     def render_rows(self):
         clear_layout(self.rows)
         self.status_labels.clear()
         self.use_engine.setVisible(bool(self.store.preferred))
-        self.hint.setText(self._t("Preferred API routing hint" if self.store.preferred else "API routing hint"))
         for column, label in enumerate(("Provider", "API Key", "Model", "Status")):
-            self.rows.addWidget(StrongBodyLabel(self._t(label)), 0, column)
+            caption = CaptionLabel(self._t(label))
+            caption.setObjectName("apiTableCaption")
+            self.rows.addWidget(caption, 0, column)
         query = self.search.text().casefold().strip()
         visible = [entry for entry in self.source_entries if query in " ".join(
             (entry.name, entry.provider_name, *entry.models, self.scope_name(entry))
@@ -114,7 +194,10 @@ class ApiConnectionsPage(QWidget):
             self.rows.addWidget(BodyLabel(self._t("No matching API keys" if query else "No API keys saved")), 1, 0, 1, 5)
             return
         for row, entry in enumerate(visible, 1):
-            self.add_row(row, entry)
+            rule = QFrame(objectName="apiTableRule")
+            rule.setFixedHeight(1)
+            self.rows.addWidget(rule, row * 2 - 1, 0, 1, 5)
+            self.add_row(row * 2, entry)
         self.update_statuses()
 
     def scope_name(self, entry):
@@ -255,8 +338,13 @@ class ApiConnectionsPage(QWidget):
         key = PasswordLineEdit()
         models = LineEdit()
         models.setPlaceholderText(self._t("Model IDs separated by commas"))
-        fallback = SwitchButton(self._t("Allow as translation fallback"))
-        images = SwitchButton(self._t("Send images in high-quality translation"))
+        fallback = SwitchButton()
+        images = SwitchButton()
+        for switch, key_text in ((fallback, "Allow as translation fallback"),
+                                 (images, "Send images in high-quality translation")):
+            text = self._t(key_text)
+            switch.setOnText(text)
+            switch.setOffText(text)
         error = BodyLabel()
         error.setWordWrap(True)
         error.hide()

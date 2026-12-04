@@ -203,6 +203,8 @@ def document_after_edit_ops(
     ops: Sequence[Any],
     pre_text: str,
     post_text: str,
+    *,
+    collapse_linebreaks: bool = True,
 ) -> Optional[RichTextDocument]:
     """直接编辑"译文"模式:操作位置与文档正文同坐标,原地回放。"""
     try:
@@ -211,7 +213,9 @@ def document_after_edit_ops(
         logger.warning("Failed to parse rich text document: %s", exc)
         return None
 
-    entries = _collapse_linebreak_entries(_rule_entries_from_document(document))
+    entries = _rule_entries_from_document(document)
+    if collapse_linebreaks:
+        entries = _collapse_linebreak_entries(entries)
     if _text_of(entries) != pre_text:
         return None
     try:

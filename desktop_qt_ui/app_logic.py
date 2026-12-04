@@ -1915,7 +1915,7 @@ class MainAppLogic(QObject):
 
     def start_library_translation(self, paths, output, language, context, *, reference=False,
                                   scene_translation=False, rag_work="", reuse_checkpoints=True, priority_page=None,
-                                  notify_success=True):
+                                  notify_success=True, lettering_samples=None):
         from PyQt6.QtWidgets import QMessageBox
 
         if self.state_manager.is_translating() or any(
@@ -1938,6 +1938,7 @@ class MainAppLogic(QObject):
         task["app"]["last_output_path"] = output
         if not reference and language == "VIN":
             task["render"]["mangat_reader_dialogue_style"] = True
+            task["render"]["mangat_reader_lettering_samples"] = lettering_samples or {}
             if config.render.mangat_reader_font_family:
                 task["render"]["font_family"] = config.render.mangat_reader_font_family
         page_continuity = (not reference and language == "VIN"

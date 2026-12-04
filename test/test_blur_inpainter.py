@@ -130,6 +130,7 @@ def test_run_inpainting_skips_per_block_for_blur(monkeypatch):
     translator._get_cuda_memory_snapshot = lambda: None
     translator._log_cuda_memory_snapshot = lambda *_a, **_kw: None
     translator._model_usage_timestamps = {}
+    translator._cpu_inpainting_fallback = set()
     translator.device = "cpu"
     translator.verbose = False
 

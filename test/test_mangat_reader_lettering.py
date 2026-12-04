@@ -8,6 +8,7 @@ from manga_translator import rendering
 from manga_translator.config import Config
 from manga_translator.reader_text import ReaderBalloons, accept_padded_ocr, flat_dialogue_cleanup, proposed_ocr_lines
 from manga_translator.rendering.auto_linebreak import _calc_horizontal_layout, _insert_br_by_pixel_budget
+from manga_translator.rendering.rich_text import Paragraph, RichTextDocument, TextRun, TextStyle, ensure_rich_text_document
 from manga_translator.textline_merge import dispatch as merge
 from manga_translator.utils import Quadrilateral, TextBlock
 
@@ -86,6 +87,78 @@ def test_vietnamese_wrap_preserves_words_in_narrow_boxes_without_a_balloon():
     assert _insert_br_by_pixel_budget('THƯỜNG', 4, 26, True, target_lang='VIN') == 'THƯỜNG'
 
 
+@pytest.mark.parametrize('number', ['10.000', '3,14', '1 000', '10\u202f000'])
+def test_vietnamese_wrap_keeps_each_number_on_one_line(number):
+    phrase = f'HƠN {number} QUÂN'
+    lines, _ = _calc_horizontal_layout(26, phrase, 30, 'VIN', hyphenate=True)
+    assert lines == ['HƠN', number, 'QUÂN']
+    balanced = _insert_br_by_pixel_budget(phrase, 9, 26, True, target_lang='VIN')
+    assert balanced.split('[BR]') == lines
+
+
+@pytest.mark.parametrize(
+    ('translation', 'number', 'reader_style', 'bubble', 'english_layout'),
+    [
+        ('Hơn 10. 000 quân', '10.000', True, True, False),
+        ('Hơn 10.[BR]000 quân', '10.000', False, False, False),
+        ('Hơn 1. 234. 567 quân', '1.234.567', True, True, False),
+        ('Hơn 10.000 quân', '10.000', False, False, True),
+        ('Hơn 3, 147 quân', '3, 147', False, False, False),
+    ],
+)
+def test_automatic_vietnamese_lettering_preserves_number(
+    translation, number, reader_style, bubble, english_layout,
+):
+    config = Config()
+    config.render.layout_mode = 'balloon_fill' if bubble else 'strict'
+    config.render.mangat_reader_dialogue_style = reader_style
+    config.render.bubble_layout_english = english_layout
+    config.render.remove_linebreak_punctuation = True
+    clean = np.full((170, 155, 3), 255, np.uint8)
+    mask = np.zeros(clean.shape[:2], np.uint8) if bubble else None
+    if mask is not None:
+        mask[14:153, 38:117] = 255
+    region = TextBlock([quad(47, 44, 59, 61)], ['MANY TROOPS'], font_size=26,
+                       translation=translation, translation_pre_layout=translation,
+                       target_lang='VIN', direction='h')
+
+    output = asyncio.run(rendering.dispatch(clean.copy(), [region], config, original_img=clean,
+                                            bubble_mask=mask))
+
+    assert np.any(output != clean)
+    assert region.reader_layout_fallback is None
+    rendered_lines = region.translation.replace('[BR]', '\n').splitlines()
+    if number == '3, 147':
+        assert number in ' '.join(rendered_lines)
+    else:
+        assert any(number in line for line in rendered_lines)
+    assert region.translation_pre_layout == translation
+
+
+def test_vietnamese_number_repair_preserves_rich_styles_across_an_old_break():
+    clean = np.full((160, 180, 3), 255, np.uint8)
+    rich = RichTextDocument(blocks=[
+        Paragraph(inlines=[TextRun('Hơn '), TextRun('10.', TextStyle(bold=True))]),
+        Paragraph(inlines=[TextRun('000', TextStyle(italic=True)), TextRun(' quân')]),
+        Paragraph(),
+        Paragraph(inlines=[TextRun('Đến rồi.')]),
+    ])
+    region = TextBlock([quad(30, 25, 120, 110)], ['MANY TROOPS'], font_size=26,
+                       translation_rich=rich, translation=rich.plain_text(),
+                       target_lang='VIN', direction='h')
+    config = Config()
+    config.render.mangat_reader_dialogue_style = True
+
+    asyncio.run(rendering.dispatch(clean.copy(), [region], config, original_img=clean))
+
+    document = ensure_rich_text_document(region.translation_rich)
+    assert document.plain_text() == 'HƠN 10.000 QUÂN\n\nĐẾN RỒI.'
+    styled_runs = [run for block in document.blocks for run in block.inlines if run.style.bold or run.style.italic]
+    assert [(run.text, run.style.bold, bool(run.style.italic)) for run in styled_runs] == [
+        ('10.', True, False), ('000', False, True),
+    ]
+
+
 @pytest.mark.parametrize(
     ('style', 'expected_width'),
     [('plain', 0.0), ('source_outline', 0.07), ('manual_outline', 0.07), ('mixed_background', 0.07)],
@@ -112,10 +185,12 @@ def test_reader_only_drops_automatic_dark_outline_for_plain_gray_ink_on_light_pa
     assert bool(np.any(rendered < 125)) == (expected_width > 0)
 
 
-@pytest.mark.parametrize('manual', [False, True])
-def test_reader_keeps_source_white_outline_over_art(manual):
+@pytest.mark.parametrize(('manual', 'remembered'), [(False, False), (False, True), (True, True)])
+def test_reader_keeps_source_white_outline_over_art(manual, remembered):
     config = Config()
     config.render.mangat_reader_dialogue_style = True
+    if remembered:
+        config.render.mangat_reader_lettering_samples = {"outlined_gray": "soft_outline"}
     clean = np.full((120, 260, 3), 183, np.uint8)
     clean[:, 120:] = 212
     source = clean.copy()
@@ -133,6 +208,9 @@ def test_reader_keeps_source_white_outline_over_art(manual):
     if manual:
         assert region.get_font_colors() == ((128, 128, 128), (0, 0, 0))
         assert region.default_stroke_width == .07
+    elif remembered:
+        assert region.get_font_colors() == ((82, 82, 82), (255, 255, 255))
+        assert region.default_stroke_width == .10
     else:
         assert region.get_font_colors() == ((67, 67, 67), (255, 255, 255))
         assert region.default_stroke_width == .15

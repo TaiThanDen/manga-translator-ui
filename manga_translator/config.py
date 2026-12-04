@@ -154,6 +154,7 @@ class Upscaler(str, Enum):
 
 class RenderConfig(BaseModel):
     mangat_reader_dialogue_style: bool = False
+    mangat_reader_lettering_samples: dict[str, str] = Field(default_factory=dict)
     renderer: Renderer = Renderer.default
     """Rendering engine selection."""
     force_strict_layout: bool = False

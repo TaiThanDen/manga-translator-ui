@@ -154,6 +154,12 @@ def database():
                 chapter TEXT, language TEXT, page INTEGER, path TEXT,
                 PRIMARY KEY(chapter, language, page)
             );
+            CREATE TABLE IF NOT EXISTS reader_lettering_samples (
+                work TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                language TEXT NOT NULL, appearance TEXT NOT NULL, style TEXT NOT NULL,
+                chapter TEXT NOT NULL, page INTEGER NOT NULL, region INTEGER NOT NULL,
+                PRIMARY KEY(work, language, appearance)
+            );
             CREATE TABLE IF NOT EXISTS memory_sources (
                 memory_id INTEGER PRIMARY KEY REFERENCES memory(id),
                 release_id TEXT NOT NULL REFERENCES chapters(id),

@@ -3,23 +3,61 @@
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit, QSizePolicy,
-    QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout,
 )
-from qfluentwidgets import FluentIcon, PushButton, SearchLineEdit, isDarkTheme
+from qfluentwidgets import FluentIcon, PushButton, SearchLineEdit, isDarkTheme, qconfig, themeColor
 
 from ui.widgets.motion_widgets import SegmentedWidget
 from desktop_qt_ui.mangat_context import KIND_NAMES, MEMORY_KINDS, SECTIONS
-from desktop_qt_ui.ui.mangat_folder_tile import FolderTile
+from desktop_qt_ui.ui.mangat_reader_controls import DARK_CARD_BACKGROUND, DARK_READER_BACKGROUND
 
 
 ROOT_SCOPE = ("", "")
 TAG_SCOPE = "@tag"
+SECTION_ICON_COLORS = {
+    "": "#9b9da5",
+    "memory": "#9780d6",
+    "references": "#e5ad4c",
+    "runs": "#6fa7e8",
+}
+NOTE_ICON_COLORS = {
+    MEMORY_KINDS["address"]: "#e19ab8",
+    MEMORY_KINDS["term"]: "#74bca7",
+    MEMORY_KINDS["style"]: "#ea9472",
+}
 PAGE_QUERY = re.compile(r"\b(?:chuong|trang)\s+\d+(?:\.\d+)?\b")
+
+
+@lru_cache(maxsize=32)
+def tree_folder_icon(color):
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(2, 2)
+    shape = QPainterPath()
+    shape.moveTo(2.5, 3)
+    shape.lineTo(6.4, 3)
+    shape.lineTo(8, 4.7)
+    shape.lineTo(13.5, 4.7)
+    shape.quadTo(15, 4.7, 15, 6.2)
+    shape.lineTo(15, 12)
+    shape.quadTo(15, 13.5, 13.5, 13.5)
+    shape.lineTo(2.5, 13.5)
+    shape.quadTo(1, 13.5, 1, 12)
+    shape.lineTo(1, 4.5)
+    shape.quadTo(1, 3, 2.5, 3)
+    shape.closeSubpath()
+    painter.fillPath(shape, QColor(color))
+    painter.end()
+    return QIcon(pixmap)
 
 
 def search_text(text):
@@ -120,6 +158,7 @@ class ContextView(QFrame):
         self.modes.setCurrentItem(self.mode)
         side.addWidget(self.modes)
         self.tree = QTreeWidget(objectName="contextTree")
+        self.tree.setIconSize(QSize(16, 16))
         self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
         self.tree.header().setStretchLastSection(False)
@@ -138,8 +177,8 @@ class ContextView(QFrame):
         main = QFrame(objectName="contextMain")
         main.setMinimumWidth(340)
         layout = QVBoxLayout(main)
-        layout.setContentsMargins(20, 14, 20, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 10, 16, 12)
+        layout.setSpacing(8)
         self.back_button = PushButton()
         self.back_button.setObjectName("contextBack")
         self.back_button.setIconSize(QSize(16, 16))
@@ -157,24 +196,8 @@ class ContextView(QFrame):
         self.home.clicked.connect(lambda: self.select_scope(ROOT_SCOPE))
         route.addWidget(self.back_button)
         route.addWidget(self.home)
-        route.addWidget(self.breadcrumb)
-        route.addStretch()
+        route.addWidget(self.breadcrumb, 1)
         layout.addLayout(route)
-        self.folder_heading = plain_label("Thư mục", "contextHeading")
-        layout.addWidget(self.folder_heading)
-        self.folder_scroll = QScrollArea(objectName="contextFolderScroll")
-        self.folder_scroll.setWidgetResizable(True)
-        self.folder_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.folder_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.folder_scroll.setFixedHeight(186)
-        folder_strip = QWidget(objectName="contextFolderStrip")
-        self.folder_layout = QHBoxLayout(folder_strip)
-        self.folder_layout.setContentsMargins(0, 0, 0, 0)
-        self.folder_layout.setSpacing(12)
-        self.folder_scroll.setWidget(folder_strip)
-        layout.addWidget(self.folder_scroll)
-        self.folders = {}
-        self.folder_motion = fade_animation(self.folder_scroll)
         listing = QHBoxLayout()
         self.list_heading = plain_label("Nội dung ngữ cảnh", "contextHeading")
         listing.addWidget(self.list_heading, 1)
@@ -190,7 +213,7 @@ class ContextView(QFrame):
         self.table = QTableWidget(0, 4, objectName="contextTable")
         self.table.setHorizontalHeaderLabels(("Chủ đề", "Loại", "Chương / trang", "Kho"))
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(35)
+        self.table.verticalHeader().setDefaultSectionSize(32)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -246,6 +269,7 @@ class ContextView(QFrame):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([252, 900])
         self.apply_theme()
+        qconfig.themeColorChanged.connect(self.apply_theme)
 
     def set_work(self, work, title, entries, *, can_retry=False, linked_path=None, link_error="",
                  back_to_reader=False, series_back="Về danh sách truyện"):
@@ -299,7 +323,6 @@ class ContextView(QFrame):
         self.scope = self.scope if self.scope in self.nodes else ROOT_SCOPE
         self.select_scope(self.scope)
         self.tree.blockSignals(False)
-        self.render_folders()
         self.render_entries()
 
     def add_folder_nodes(self, root):
@@ -324,7 +347,14 @@ class ContextView(QFrame):
 
     @staticmethod
     def node_icon(key):
-        return (FluentIcon.TAG if key[0] == TAG_SCOPE else FluentIcon.FOLDER).icon()
+        section, group = key
+        if section == TAG_SCOPE:
+            return FluentIcon.TAG.icon()
+        if section == "memory" and group:
+            color = QColor(NOTE_ICON_COLORS.get(group, "#baa9e4"))
+        else:
+            color = QColor(SECTION_ICON_COLORS[section])
+        return tree_folder_icon((color if isDarkTheme() else color.darker(132)).name())
 
     def select_scope(self, scope):
         node = self.nodes[scope]
@@ -336,49 +366,12 @@ class ContextView(QFrame):
     def change_scope(self, node, _previous):
         if node:
             self.scope = node.data(0, Qt.ItemDataRole.UserRole)
-            self.render_folders()
             self.render_entries()
             self.animate_scope()
 
     def animate_scope(self):
-        if self.folder_scroll.isVisible():
-            fade_in(self.folder_motion, 0.30)
         if self.table.isVisible():
             fade_in(self.table_motion, 0.48)
-
-    def render_folders(self):
-        while self.folder_layout.count():
-            item = self.folder_layout.takeAt(0)
-            if item.widget():
-                item.widget().hide()
-                item.widget().deleteLater()
-        self.folders = {}
-        node = self.nodes[self.scope]
-        self.folder_heading.setText("Nhãn" if self.mode == "tags" else "Thư mục")
-        show_tiles = bool(node.childCount() and self.work)
-        self.folder_heading.setVisible(show_tiles)
-        self.folder_scroll.setVisible(show_tiles)
-        if not show_tiles:
-            return
-        self.folder_scroll.horizontalScrollBar().setValue(0)
-        for index in range(node.childCount()):
-            child = node.child(index)
-            scope = child.data(0, Qt.ItemDataRole.UserRole)
-            unit = SECTIONS[scope[0]][1] if self.scope == ROOT_SCOPE and scope[0] in SECTIONS else "mục"
-            title, count = child.text(0), f"{child.text(1)} {unit}"
-            if self.mode == "tags":
-                tile = QToolButton(text=f"{title}\n{count}", objectName="contextFolder")
-                tile.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-                tile.setIconSize(QSize(38, 38))
-                tile.setIcon(FluentIcon.TAG.icon())
-                tile.setFixedSize(174, 147)
-                tile.setCursor(Qt.CursorShape.PointingHandCursor)
-            else:
-                tile = FolderTile(title, count, preview_papers=scope == ("memory", ""))
-            tile.clicked.connect(lambda _, target=scope: self.select_scope(target))
-            self.folder_layout.addWidget(tile, alignment=Qt.AlignmentFlag.AlignVCenter)
-            self.folders[scope] = tile
-        self.folder_layout.addStretch()
 
     def render_entries(self):
         previous = self.current_entry()
@@ -481,14 +474,14 @@ class ContextView(QFrame):
     def apply_theme(self):
         self.back_button.setIcon(FluentIcon.LEFT_ARROW.icon())
         dark = isDarkTheme()
-        surface, canvas = ("#24272b", "#202226") if dark else ("#ffffff", "#f7f8f9")
+        surface, canvas = (DARK_CARD_BACKGROUND, DARK_READER_BACKGROUND) if dark else ("#ffffff", "#f3f6fa")
         ink, muted = ("#f0f2f4", "#bcc1c7") if dark else ("#22262c", "#616871")
         border, hover = ("#3b3e44", "#31353b") if dark else ("#e0e3e8", "#eceff3")
-        selected, accent = ("#2f4258", "#8cbcff") if dark else ("#e6edf7", "#295d99")
-        for tile in self.folders.values():
-            if self.mode == "tags":
-                tile.setIcon(FluentIcon.TAG.icon())
-            tile.update()
+        color = themeColor()
+        accent = (color if dark else color.darker(145)).name()
+        selected = QColor.fromRgbF(*(base * .84 + tone * .16 for base, tone in zip(
+            QColor(surface).getRgbF()[:3], color.getRgbF()[:3],
+        ))).name()
         for key, node in self.nodes.items():
             node.setIcon(0, self.node_icon(key))
         self.setStyleSheet(f"""
@@ -497,7 +490,7 @@ class ContextView(QFrame):
             #contextMain {{ background: {canvas}; }}
             QSplitter::handle {{ background: {border}; width: 1px; }}
             QLabel {{ color: {ink}; }}
-            #contextHeading {{ font-size: 18px; font-weight: 600; }}
+            #contextHeading {{ font-size: 19px; font-weight: 650; }}
             #contextSidebarTitle {{ font-size: 14px; font-weight: 600; }}
             #contextMuted, #contextBreadcrumb, #contextEmpty {{ color: {muted}; }}
             #contextBreadcrumb {{ padding: 8px 0; border-bottom: 1px solid {border}; font-size: 13px; }}
@@ -509,18 +502,28 @@ class ContextView(QFrame):
             #contextAdd {{ color: {ink}; border: 0; border-radius: 4px; min-width: 27px; min-height: 27px; font-size: 18px; }}
             #contextAdd:hover {{ background: {hover}; }}
             #contextTree {{ color: {ink}; background: {surface}; border: 0; outline: 0; font-size: 13px; }}
-            #contextTree::item {{ min-height: 27px; border-radius: 4px; }}
+            #contextTree::item {{ min-height: 30px; border-radius: 5px; }}
             #contextTree::item:hover {{ background: {hover}; }}
             #contextTree::item:selected {{ color: {ink}; background: {selected}; }}
-            #contextFolderScroll, #contextFolderStrip {{ background: {canvas}; border: none; }}
-            #contextFolder {{ color: {ink}; background: {surface}; border: 1px solid {border};
-                             border-radius: 9px; padding: 7px; font-size: 13px; }}
-            #contextFolder:hover {{ background: {hover}; border-color: {accent}; }}
-            #contextFolder:focus {{ border-color: {accent}; }}
             #contextTable, #contextText {{ color: {ink}; background: {surface}; alternate-background-color: {canvas};
                                         border: 1px solid {border}; border-radius: 5px; outline: 0; font-size: 13px; }}
             #contextTable {{ selection-background-color: {selected}; selection-color: {ink}; }}
             #contextTable::item {{ padding: 3px 7px; }}
+            #contextTable QScrollBar:vertical, #contextTree QScrollBar:vertical {{
+                background: {surface}; border: 0; width: 9px;
+            }}
+            #contextTable QScrollBar::handle:vertical, #contextTree QScrollBar::handle:vertical {{
+                background: {border}; border-radius: 3px; min-height: 25px; margin: 0 1px;
+            }}
+            #contextTable QScrollBar::handle:vertical:hover, #contextTree QScrollBar::handle:vertical:hover {{
+                background: {muted};
+            }}
+            #contextTable QScrollBar::add-line:vertical, #contextTable QScrollBar::sub-line:vertical,
+            #contextTree QScrollBar::add-line:vertical, #contextTree QScrollBar::sub-line:vertical {{ height: 0; }}
+            #contextTable QScrollBar::add-page:vertical, #contextTable QScrollBar::sub-page:vertical,
+            #contextTree QScrollBar::add-page:vertical, #contextTree QScrollBar::sub-page:vertical {{
+                background: transparent;
+            }}
             QHeaderView::section {{ color: {muted}; background: {canvas}; padding: 7px;
                                      border: none; border-bottom: 1px solid {border}; }}
         """)

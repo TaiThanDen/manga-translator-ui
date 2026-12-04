@@ -220,7 +220,9 @@ class ApiPage(QWidget):
         dark = isDarkTheme()
         fg, muted = (DARK_READER_INK, DARK_READER_MUTED) if dark else ("#152337", "#4b5d75")
         accent = themeColor().name() if dark else ThemeColor.DARK_2.name()
-        pale = DARK_READER_BORDER if dark else "#e7f1fd"
+        shade = themeColor()
+        shade.setAlpha(40 if dark else 26)
+        pale = shade.name(QColor.NameFormat.HexArgb)
         canvas = DARK_READER_BACKGROUND if dark else "#f6f9fd"
         surface, border = (DARK_CARD_BACKGROUND, DARK_READER_BORDER) if dark else ("#ffffff", "#d8e5f4")
         self.setStyleSheet(f"""
@@ -232,6 +234,10 @@ class ApiPage(QWidget):
             QTabBar#apiTabs::tab:hover {{ background: {pale}; }}
             QTabBar#apiTabs::tab:focus {{ border-color: {accent}; }}
             QWidget#apiPanel {{ background: {surface}; border: 1px solid {border}; border-radius: 9px; }}
+            QFrame#apiRouteNode {{ background: {canvas}; border: 1px solid {border}; border-radius: 7px; }}
+            QFrame#apiRouteNode[primaryRoute="true"] {{ background: {pale}; border-color: {accent}; }}
+            QLabel#apiRouteDetail, QLabel#apiTableCaption {{ color: {muted}; }}
+            QFrame#apiTableRule {{ background: {border}; border: 0; }}
             QWidget#apiTableHeader {{ background: {pale}; border-radius: 5px; }}
             QWidget#apiNoticeIcon {{ background: {pale}; border-radius: 10px; }}
             QLabel#apiStatus {{ background: {pale}; color: {muted}; border-radius: 6px; padding: 3px 7px; }}

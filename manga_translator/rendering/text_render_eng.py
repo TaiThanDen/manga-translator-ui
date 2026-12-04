@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from ..utils import TextBlock, get_logger
+from .auto_linebreak import _is_vietnamese_lang, split_layout_words
 from .ballon_extractor import extract_ballon_region
 from .text_render import (
     calc_horizontal_block_height,
@@ -208,7 +209,8 @@ def apply_manga2eng_line_breaks(
     if not text.strip():
         return text != original_translation
 
-    words = seg_eng(text, uppercase=False)
+    vietnamese = _is_vietnamese_lang(region.target_lang)
+    words = split_layout_words(text) if vietnamese else seg_eng(text, uppercase=False)
     font_size = max(int(seed_font_size or getattr(region, 'font_size', 0) or 1), 1)
     render_cfg = getattr(config, 'render', None) if config is not None else None
     line_spacing = getattr(region, 'line_spacing', None)
@@ -294,7 +296,7 @@ def apply_manga2eng_line_breaks(
         max_width=max(int(round(float(region.xywh[2]))), 1),
         target_lang=getattr(region, 'target_lang', ''),
         letter_spacing=letter_spacing,
-        enabled=_english_hyphenate_enabled(config),
+        enabled=not vietnamese and _english_hyphenate_enabled(config),
     )
 
     lines = [line for line in final_lines if str(line).strip()]

@@ -38,6 +38,7 @@ from desktop_qt_ui.ui import mangat_reader_state as reader_state
 from desktop_qt_ui.ui.mangat_catalog_view import CatalogView
 from desktop_qt_ui.ui.mangat_context_view import ContextView
 from desktop_qt_ui.ui.mangat_i18n import language_name, tr
+from desktop_qt_ui.ui.mangat_lettering_view import ReaderLettering
 from desktop_qt_ui.ui.mangat_page_progress import PageProgress
 from desktop_qt_ui.ui.mangat_motion_panels import InboxDialog
 from desktop_qt_ui.ui.mangat_surface_motion import SpringLink, SurfaceTransition
@@ -534,6 +535,7 @@ class Library(QWidget):
         self.cancel_button.setEnabled(False)
         translation_tools.addSpacing(6)
         translation_tools.addLayout(translation)
+        self.lettering = ReaderLettering(self, translation_tools)
         self.continuous_status = label("", CaptionLabel)
         self.continuous_status.hide()
         translation_tools.addWidget(self.continuous_status)
@@ -577,7 +579,7 @@ class Library(QWidget):
         return (
             ("PgUp", lambda: self.move_page(-1)), ("PgDown", lambda: self.move_page(1)),
             ("Home", lambda: self.show_page(0)), ("End", lambda: self.show_page(len(self.pages) - 1)),
-            ("Escape", self.exit_fullscreen),
+            ("Escape", self.escape_reader),
             ("Ctrl+=", lambda: self.zoom_by(1.2)), ("Ctrl++", lambda: self.zoom_by(1.2)),
             ("Ctrl+-", lambda: self.zoom_by(1 / 1.2)), ("Ctrl+0", lambda: self.set_reader_zoom(1.0)),
         )
@@ -857,7 +859,10 @@ class Library(QWidget):
 
     def apply_library_background(self):
         style = ""
-        if isDarkTheme() and self.tabs.currentWidgetIs(self.catalog_pages):
+        context_view = getattr(self, "context_view", None)
+        if isDarkTheme() and any(
+            page is not None and self.tabs.currentWidgetIs(page) for page in (self.catalog_pages, context_view)
+        ):
             style = f"QWidget#mangat_library {{ background-color: {DARK_READER_BACKGROUND}; }}"
         if self.styleSheet() != style:
             self.setStyleSheet(style)
@@ -911,6 +916,8 @@ class Library(QWidget):
             self.render_page()
 
     def on_tab_changed(self, index):
+        if not self.tabs.currentWidgetIs(self.reader_page):
+            self.cancel_lettering()
         context = self.tabs.currentWidgetIs(self.context_view)
         self.context_from_reader = context and self.tabs.stack.widget(self.active_tab) is self.reader_page
         self.active_tab = index
@@ -920,6 +927,8 @@ class Library(QWidget):
             self.context_view.back_button.setFocus()
 
     def on_workspace_changed(self, *_):
+        if self.window.stackedWidget.currentWidget() is not self:
+            self.cancel_lettering()
         if self.fullscreen_state is not None and self.window.stackedWidget.currentWidget() is not self:
             self.exit_fullscreen()
         else:
@@ -1017,7 +1026,7 @@ class Library(QWidget):
             layout.setContentsMargins(margins)
             layout.setSpacing(spacing)
         self.reader_panel.set_open(panel_open)
-        self.fullscreen_escape.setEnabled(False)
+        self.fullscreen_escape.setEnabled(self.lettering.key is not None)
         self.fullscreen_button.setAccessibleName("Toàn màn hình")
         self.fullscreen_button.setToolTip("Toàn màn hình")
         self.apply_chrome()
@@ -1704,7 +1713,7 @@ class Library(QWidget):
             self.index = reader_state.clamp_index(row["resume"] if page is None else page, len(pages))
         self.image_path = None
         self.refresh_reader_chapters()
-        self.refresh_versions()
+        self.refresh_versions(opening_chapter=True)
         self.tabs.setCurrentIndex(1)
         self.show_page(self.index)
         self.reader_page.setFocus()
@@ -1882,16 +1891,23 @@ class Library(QWidget):
             else:
                 self.strip.jump(index)
 
-    def refresh_versions(self):
+    def refresh_versions(self, *, opening_chapter=False):
         target = self.pending_version_selection.pop(self.chapter_id, self.version.currentData())
         with database() as db:
-            versions = db.execute("SELECT DISTINCT language FROM translations WHERE chapter=?",
-                                  (self.chapter_id,)).fetchall()
+            languages = [row[0] for row in db.execute(
+                "SELECT DISTINCT language FROM translations WHERE chapter=? ORDER BY language",
+                (self.chapter_id,),
+            )]
+        if opening_chapter:
+            preferred = self.target.currentData()
+            candidates = sorted(languages, key=lambda language: language != preferred)
+            target = next((language for language in candidates
+                           if self.saved_translation_paths(self.chapter_id, language)), "")
         self.version.blockSignals(True)
         self.version.clear()
         self.version.addItem("Bản nguồn", "")
-        for row in versions:
-            self.version.addItem(self.target.itemText(self.target.findData(row[0])) or row[0], row[0])
+        for language in languages:
+            self.version.addItem(self.target.itemText(self.target.findData(language)) or language, language)
         self.version.setCurrentIndex(max(0, self.version.findData(target)))
         self.version.blockSignals(False)
         self.render_page()
@@ -1918,11 +1934,16 @@ class Library(QWidget):
 
     def render_page(self, *_):
         if not self.pages or self.index >= len(self.pages):
+            self.cancel_lettering()
+            if hasattr(self, "lettering"):
+                self.lettering.update_page(None)
             self.reader_display_paths = []
             self.sync_translation_effects()
             return
         language = self.version.currentData()
         versions = self.saved_translation_paths(self.chapter_id, language)
+        if hasattr(self, "lettering"):
+            self.lettering.update_page(versions.get(self.index))
         self.page_count.setText(
             f"{self.index + 1} / {len(self.pages)}"
             + (" · Đang hiện bản nguồn" if language and self.index not in versions else "")
@@ -2027,6 +2048,29 @@ class Library(QWidget):
         if wave:
             self.translation_wave_page = None
         overlay.sync(artwork, pending, ready, wave_key=launch if wave else None, progress=progress)
+        if hasattr(self, "lettering"):
+            self.lettering.sync()
+
+    def lettering_artwork(self):
+        if self.surface.currentWidget() is self.strip:
+            viewport = self.strip.viewport()
+            if 0 <= self.index < len(self.strip.labels):
+                item = self.strip.labels[self.index]
+                return viewport, QRect(item.mapTo(viewport, QPoint()), item.size())
+            return viewport, QRect()
+        viewport = self.scroll.viewport()
+        artwork = self.image.artwork.get(self.index)
+        return viewport, artwork[1].translated(self.reader_image_bounds().topLeft()) if artwork else QRect()
+
+    def cancel_lettering(self):
+        if hasattr(self, "lettering") and self.lettering.key is not None:
+            self.lettering.cancel()
+
+    def escape_reader(self):
+        if hasattr(self, "lettering") and self.lettering.key is not None:
+            self.cancel_lettering()
+        else:
+            self.exit_fullscreen()
 
     def reader_image_bounds(self):
         if not self.image.artwork:
@@ -2036,6 +2080,8 @@ class Library(QWidget):
         return rect
 
     def reader_click(self, global_point):
+        if hasattr(self, "lettering") and self.lettering.click(global_point):
+            return True
         area = self.surface.currentWidget()
         viewport = area.viewport()
         point = viewport.mapFromGlobal(global_point)
@@ -2092,6 +2138,8 @@ class Library(QWidget):
                     and self.double_click.currentData() == "fullscreen"):
                 self.reader_click_timer.stop()
                 self.pending_reader_click = self.reader_click_origin = None
+                if hasattr(self, "lettering") and self.lettering.key is not None:
+                    return True
                 self.toggle_fullscreen()
                 return True
             if kind == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -2121,6 +2169,8 @@ class Library(QWidget):
                 point = event.globalPosition().toPoint()
                 origin, self.reader_click_origin = self.reader_click_origin, None
                 if origin is not None and (point - origin[0]).manhattanLength() < QApplication.startDragDistance():
+                    if hasattr(self, "lettering") and self.lettering.click(point):
+                        return True
                     if self.double_click.currentData() == "fullscreen":
                         self.pending_reader_click = (self.chapter_id, self.index, point)
                         self.reader_click_timer.start(QApplication.doubleClickInterval())
@@ -2266,14 +2316,21 @@ class Library(QWidget):
         run = continuation.snapshot(chapter, language, context, resume=False,
                                     scene_translation=scene, rag_work=rag_work)
         output = library_root() / "translations" / chapter / language / run
+        with database() as db:
+            lettering_samples = dict(db.execute(
+                "SELECT appearance,style FROM reader_lettering_samples WHERE work=? AND language=?",
+                (work, language),
+            ))
         if not self.logic.start_library_translation(
             [path for _, path in pending], str(output), language, context,
             scene_translation=scene, rag_work=rag_work, reuse_checkpoints=not redo,
             priority_page=priority_page, notify_success=self.continuous_run is None,
+            lettering_samples=lettering_samples,
         ):
             return False
         indices = {os.path.normcase(os.path.abspath(path)): index for index, path in pending}
         self.active_translation = (chapter, language, indices, output)
+        self.cancel_lettering()
         self.active_memory_provider = mode
         self.translation_wave_page = None
         self.translation_pages_ready.clear()

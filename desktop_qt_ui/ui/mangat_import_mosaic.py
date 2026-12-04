@@ -13,6 +13,19 @@ REVEAL_MS = 420
 TILE = 12
 
 
+def mosaic_tiles(width, height, seconds, reveal):
+    """Yield the cell positions and tones shared by the catalog and Reader reveal."""
+    for y in range(1, height, TILE):
+        for x in range(1, width, TILE):
+            col, row = x // TILE, y // TILE
+            seed = ((col * 73) ^ (row * 193) ^ (col * row * 13)) % 101 / 101
+            if reveal and reveal >= 0.72 * seed + 0.28 * x / max(1, width):
+                continue
+            wave = 0.5 + 0.27 * sin(col * 0.42 + row * 0.29 - seconds * 3.4)
+            flicker = 0.15 * sin(seed * 7 + seconds * 2.6)
+            yield QRect(x, y, TILE, TILE), round(11 * (wave + flicker))
+
+
 class ImportMosaic(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
@@ -106,19 +119,7 @@ class ImportMosaic(QWidget):
             (18, 0.72, 18), (48, 0.42, 12), (70, 0.56, 12),
             (99, 0.9, 10), (116, 0.77, 10), (133, 0.55, 10),
         )]
-        for y in range(1, self.height(), TILE):
-            for x in range(1, self.width(), TILE):
-                col, row = x // TILE, y // TILE
-                seed = ((col * 73) ^ (row * 193) ^ (col * row * 13)) % 101 / 101
-                edge = 0.72 * seed + 0.28 * x / max(1, self.width())
-                if reveal and reveal >= edge:
-                    continue
-                cell = QRect(x, y, TILE, TILE)
-                point = cell.center()
-                color = self.surface
-                if cover.contains(point) or any(line.contains(point) for line in lines):
-                    wave = 0.5 + 0.27 * sin(col * 0.42 + row * 0.29 - seconds * 3.4)
-                    flicker = 0.15 * sin(seed * 7 + seconds * 2.6)
-                    level = round(11 * (wave + flicker))
-                    color = self.levels[level]
-                painter.fillRect(cell, color)
+        for cell, level in mosaic_tiles(self.width(), self.height(), seconds, reveal):
+            point = cell.center()
+            visible = cover.contains(point) or any(line.contains(point) for line in lines)
+            painter.fillRect(cell, self.levels[level] if visible else self.surface)

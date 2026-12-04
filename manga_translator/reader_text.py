@@ -42,6 +42,15 @@ READER_ART_LETTERING_COLOR = (67, 67, 67)
 READER_ART_OUTLINE_COLOR = (255, 255, 255)
 READER_ART_OUTLINE_WIDTH = .15
 
+READER_LETTERING_STYLES = {
+    "white_outline": (READER_ART_LETTERING_COLOR, READER_ART_OUTLINE_COLOR, READER_ART_OUTLINE_WIDTH),
+    "soft_outline": ((82, 82, 82), (255, 255, 255), .10),
+    "strong_outline": ((37, 37, 37), (255, 255, 255), .19),
+    "gray_plain": ((105, 105, 105), (255, 255, 255), 0.),
+    "black_plain": ((20, 20, 20), (255, 255, 255), 0.),
+    "white_ink": ((252, 252, 252), (19, 19, 19), .13),
+}
+
 
 def gray_lettering_has_white_outline(source, cleaned, lines, foreground):
     """Find bright source pixels removed next to gray ink during cleanup."""
@@ -105,6 +114,20 @@ def gray_lettering_needs_no_outline(source, cleaned, lines, foreground):
         and np.percentile(line_pixels, 5) <= lightest + 20
         and np.count_nonzero(ink < darkest - 12) < .025 * len(ink)
     )
+
+
+def reader_lettering_sample(source, cleaned, lines, foreground):
+    """Classify visible source lettering with enough evidence to reuse a correction."""
+    if gray_lettering_needs_no_outline(source, cleaned, lines, foreground):
+        return "plain_gray"
+    if gray_lettering_has_white_outline(source, cleaned, lines, foreground):
+        return "outlined_gray"
+    return None
+
+
+def set_reader_lettering_style(region, style):
+    region.fg_colors, region.bg_colors, region.default_stroke_width = READER_LETTERING_STYLES[style]
+    region.adjust_bg_color = False
 
 
 def group_dialogue_lines(lines, balloons):

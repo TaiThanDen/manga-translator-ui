@@ -18,8 +18,9 @@ from ..reader_text import (
     READER_ART_OUTLINE_COLOR,
     READER_ART_OUTLINE_WIDTH,
     ReaderBalloons,
-    gray_lettering_has_white_outline,
-    gray_lettering_needs_no_outline,
+    READER_LETTERING_STYLES,
+    reader_lettering_sample,
+    set_reader_lettering_style,
 )
 
 # 只使用 Qt 离屏渲染器
@@ -33,6 +34,7 @@ from ..utils import (
 from . import text_render
 from .auto_linebreak import (
     _is_chinese_lang,
+    _is_vietnamese_lang,
     _solve_unified_no_br_layout,
     layout_vietnamese_words,
     solve_no_br_layout,
@@ -49,7 +51,7 @@ from .chinese_linebreak import (
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
 from .text_render_eng import apply_manga2eng_line_breaks
-from .vietnamese_rich import prepare_dialogue_styles, wrap_styled_dialogue
+from .vietnamese_rich import prepare_dialogue_styles, repair_thousands_separator_spacing, wrap_styled_dialogue
 from .rich_text import (
     ensure_rich_text_document,
     has_content as rich_text_has_content,
@@ -1514,6 +1516,14 @@ def _layout_regions_to_font_size(
                 dst_points_list.append(region.min_rect)
                 continue
 
+            repair_vietnamese_numbers = (
+                not skip_font_scaling and not config.render.disable_auto_wrap
+                and _is_vietnamese_lang(region.target_lang)
+                and (_resolve_region_render_horizontal(region) or config.render.bubble_layout_english)
+            )
+            if repair_vietnamese_numbers:
+                repair_thousands_separator_spacing(region)
+
             _apply_default_english_case_preferences(region, config)
             prepare_text_replacements_for_layout(
                 [region],
@@ -1529,6 +1539,8 @@ def _layout_regions_to_font_size(
             )
             if reader_dialogue:
                 prepare_dialogue_styles(region, region.font_size, uppercase=not config.render.lowercase)
+                if repair_vietnamese_numbers and region.translation_rich is not None:
+                    repair_thousands_separator_spacing(region)
                 region._reader_unwrapped = (region.translation, region.translation_rich)
 
             # 判断是否需要气泡内居中：开启设置 且 区域确实在检测到的气泡内
@@ -2478,12 +2490,16 @@ def _layout_regions_to_font_size(
     return dst_points_list, anchor_modes, debug_img
 
 
-def apply_reader_outline_style(region, source, cleaned):
+def apply_reader_outline_style(region, source, cleaned, samples=None):
     if region.target_lang != 'VIN' or not region.adjust_bg_color or region.default_stroke_width <= 0:
         return
-    if gray_lettering_needs_no_outline(source, cleaned, region.lines, region.fg_colors):
+    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors)
+    style = (samples or {}).get(appearance)
+    if style in READER_LETTERING_STYLES:
+        set_reader_lettering_style(region, style)
+    elif appearance == "plain_gray":
         region.default_stroke_width = 0.0
-    elif gray_lettering_has_white_outline(source, cleaned, region.lines, region.fg_colors):
+    elif appearance == "outlined_gray":
         region.fg_colors = READER_ART_LETTERING_COLOR
         region.bg_colors = READER_ART_OUTLINE_COLOR
         region.default_stroke_width = max(region.default_stroke_width, READER_ART_OUTLINE_WIDTH)
@@ -2539,7 +2555,7 @@ async def dispatch(
         config.render.disable_font_border or config.render.font_color_fg or config.render.font_color_bg
     ):
         for region in text_regions:
-            apply_reader_outline_style(region, original_img, img)
+            apply_reader_outline_style(region, original_img, img, config.render.mangat_reader_lettering_samples)
 
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
         img,

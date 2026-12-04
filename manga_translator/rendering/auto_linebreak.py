@@ -886,13 +886,21 @@ def _is_vietnamese_lang(lang: str) -> bool:
     return (lang or '').lower().replace('_', '-').split('-')[0] in ('vin', 'vi', 'vie')
 
 
+_LAYOUT_WORD_RE = re.compile(r'\S+(?:(?<=\d)[ \u00a0\u2009\u202f]\d{3}(?!\d)\S*)*')
+
+
+def split_layout_words(text: str) -> List[str]:
+    """Treat spaces between digit groups as part of the word being measured."""
+    return _LAYOUT_WORD_RE.findall(text)
+
+
 def layout_vietnamese_words(font_size, text, width, letter_spacing=1.0):
-    """Keep each Vietnamese syllable intact, even if it has to overflow the candidate."""
+    """Keep Vietnamese syllables and numbers intact during fitting."""
     lines = []
     widths = []
     for paragraph in _BR_RE.sub('\n', text).split('\n'):
         line = ''
-        for word in paragraph.split():
+        for word in split_layout_words(paragraph):
             candidate = f'{line} {word}' if line else word
             if line and get_string_width(font_size, candidate, letter_spacing) > width:
                 lines.append(line)
@@ -964,12 +972,11 @@ def _calc_vertical_layout(
 # ---------------------------------------------------------------------------
 
 def _insert_br_by_word_pixel_budget(
-    text: str,
+    words: List[str],
     n_segments: int,
     font_size: int,
     letter_spacing: float = 1.0,
 ) -> Optional[str]:
-    words = re.findall(r'\S+', text or '')
     if len(words) <= 1:
         return None
 
@@ -1036,10 +1043,10 @@ def _insert_br_by_pixel_budget(
         return text
 
     if horizontal and _is_vietnamese_lang(target_lang):
-        return _insert_br_by_word_pixel_budget(text, n_segments, font_size, letter_spacing) or text
+        return _insert_br_by_word_pixel_budget(split_layout_words(text), n_segments, font_size, letter_spacing) or text
 
     if horizontal and _is_korean_lang(target_lang):
-        word_wrapped = _insert_br_by_word_pixel_budget(text, n_segments, font_size, letter_spacing)
+        word_wrapped = _insert_br_by_word_pixel_budget(text.split(), n_segments, font_size, letter_spacing)
         if word_wrapped:
             return word_wrapped
 
