@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import logging
 
-from PyQt6.QtGui import QFont, QFontDatabase
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtGui import QColor, QFont, QFontDatabase
+from PyQt6.QtWidgets import QApplication, QPushButton, QToolButton, QWidget
+from qfluentwidgets import PushButton, ToolButton, themeColor
+from qfluentwidgets.common.style_sheet import CustomStyleSheet, StyleSheetBase, addStyleSheet
 
 from theme_registry import AVAILABLE_THEMES, DEFAULT_THEME
 
@@ -30,6 +33,103 @@ _THEME_ACCENT_COLORS = {
     "rose": "#D86E8C",
 }
 _CURRENT_THEME = DEFAULT_THEME
+ACTION_BUTTON_HEIGHT = 40
+_ICON_BUTTON_SIZE = 36
+
+
+class _ActionButtonStyle(StyleSheetBase):
+    def __init__(self, *, rule_editor: bool = False):
+        self.rule_editor = rule_editor
+
+    def content(self, theme=None):
+        dark = is_dark_theme()
+        base = QColor("#292a2d" if dark else "#ffffff")
+        accent = rule_editor_accent() if self.rule_editor else QColor(resolve_theme_color())
+        surface = QColor("#6f6b72" if dark else "#57545b") if self.rule_editor else accent
+
+        def tint(amount):
+            return QColor.fromRgbF(*(
+                neutral + (active - neutral) * amount
+                for neutral, active in zip(base.getRgbF()[:3], surface.getRgbF()[:3])
+            )).name()
+
+        ink = "#f5f5f6" if dark else "#172236"
+        normal, hover, pressed, border = (tint(a) for a in ((.13, .20, .24, .29) if dark else (.075, .13, .19, .27)))
+        style = f"""
+            QPushButton, QToolButton {{ border-radius: 8px; }}
+            QPushButton[mangatStandardButton="true"]:enabled, QToolButton[mangatStandardButton="true"]:enabled {{
+                background: {normal}; color: {ink}; border: 1px solid {border};
+            }}
+            QPushButton[mangatStandardButton="true"]:hover:enabled, QToolButton[mangatStandardButton="true"]:hover:enabled {{
+                background: {hover};
+            }}
+            QPushButton[mangatStandardButton="true"]:pressed:enabled, QToolButton[mangatStandardButton="true"]:pressed:enabled {{
+                background: {pressed};
+            }}
+            QPushButton[mangatStandardButton="true"]:focus, QToolButton[mangatStandardButton="true"]:focus {{
+                border-color: {accent.name()};
+            }}
+        """
+        if self.rule_editor:
+            hue, saturation, _, _ = accent.getHslF()
+            fill = QColor.fromHslF(hue, min(saturation, .53), .33)
+            style += f"""
+                PrimaryPushButton:enabled {{
+                    background-color: {fill.name()}; color: white;
+                    border: 1px solid {fill.lighter(122).name()};
+                }}
+                PrimaryPushButton:hover:enabled {{ background-color: {fill.lighter(112).name()}; }}
+                PrimaryPushButton:pressed:enabled {{ background-color: {fill.darker(112).name()}; }}
+                PrimaryPushButton:focus:enabled {{ border-color: {accent.name()}; }}
+            """
+        return style
+
+
+_ACTION_BUTTON_STYLE = _ActionButtonStyle()
+_RULE_ACTION_BUTTON_STYLE = _ActionButtonStyle(rule_editor=True)
+
+
+class _ButtonMetrics(QObject):
+    """Apply standard action sizes to widgets created after the main window."""
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Type.Polish:
+            fluent = isinstance(widget, (PushButton, ToolButton))
+            if fluent or type(widget) in (QPushButton, QToolButton):
+                self._apply(widget, fluent)
+        return False
+
+    def _apply(self, button, fluent):
+        if button.property("mangatButtonMetrics"):
+            return
+        button.setProperty("mangatButtonMetrics", True)
+        # Indicators and inline toolbar controls declare their own dimensions.
+        labeled = bool(button.text()) and (
+            not isinstance(button, QToolButton) or button.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        height = ACTION_BUTTON_HEIGHT if labeled else _ICON_BUTTON_SIZE
+        if labeled:
+            font = button.font()
+            font.setWeight(max(font.weight(), QFont.Weight.DemiBold))
+            button.setFont(font)
+        if button.maximumHeight() < height and not labeled:
+            return
+        if button.minimumHeight() < height <= button.maximumHeight():
+            button.setMinimumHeight(height)
+        if not labeled and button.minimumWidth() < _ICON_BUTTON_SIZE <= button.maximumWidth():
+            button.setMinimumWidth(_ICON_BUTTON_SIZE)
+        custom = CustomStyleSheet(button)
+        has_custom_appearance = custom.lightStyleSheet() or custom.darkStyleSheet()
+        standard = type(button) in (PushButton, ToolButton, QPushButton, QToolButton) and not has_custom_appearance
+        if not fluent:
+            standard = standard and not (button.objectName() or button.styleSheet())
+        if standard:
+            button.setProperty("mangatStandardButton", True)
+        if fluent or standard:
+            scope = button.parentWidget()
+            while scope is not None and not scope.property("mangatRuleEditor"):
+                scope = scope.parentWidget()
+            addStyleSheet(button, _RULE_ACTION_BUTTON_STYLE if scope is not None else _ACTION_BUTTON_STYLE)
 
 
 def normalize_theme(theme: str | None) -> str:
@@ -57,6 +157,14 @@ def resolve_qfluent_theme(theme: str | None = None):
 
 def resolve_theme_color(theme: str | None = None) -> str:
     return _THEME_ACCENT_COLORS.get(normalize_theme(theme or _CURRENT_THEME), _THEME_ACCENT_COLORS[DEFAULT_THEME])
+
+
+def rule_editor_accent() -> QColor:
+    accent = themeColor()
+    hue, saturation, lightness, _ = accent.getHslF()
+    if .54 <= hue <= .66:
+        return QColor.fromHslF(min(hue + .018, .66), min(saturation, .67), min(lightness, .64))
+    return accent
 
 
 def set_current_theme(theme: str) -> None:
@@ -131,8 +239,31 @@ def apply_application_theme(theme: str, app: QApplication | None = None) -> None
 
     set_current_theme(resolved_theme)
 
+    if not hasattr(app, "_mangat_button_metrics"):
+        app._mangat_button_metrics = _ButtonMetrics(app)
+        app.installEventFilter(app._mangat_button_metrics)
+
     from qfluentwidgets import setTheme, setThemeColor
 
     setTheme(qfluent_theme)
     accent = resolve_theme_color(resolved_theme)
     setThemeColor(accent)
+
+
+def apply_charcoal_workspace(page: QWidget) -> None:
+    """Use the catalog's charcoal beneath Fluent's translucent surfaces."""
+    from qfluentwidgets import CardWidget, isDarkTheme
+
+    from ui.mangat_reader_controls import DARK_READER_BACKGROUND
+
+    dark = isDarkTheme()
+    page.setProperty("mangatCharcoalWorkspace", True)
+    page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+    page.setStyleSheet(f"""
+        QWidget[mangatCharcoalWorkspace="true"], QWidget#qt_scrollarea_viewport {{
+            background-color: {DARK_READER_BACKGROUND};
+        }}
+        CardWidget {{ background-color: {DARK_READER_BACKGROUND}; border-radius: 5px; }}
+    """ if dark else "")
+    for card in page.findChildren(CardWidget):
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, dark)

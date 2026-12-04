@@ -40,6 +40,8 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF, StrongBodyLabel, TreeView, isDarkTheme, themeColor
 
+from services import translate_ui
+from ui.widgets.motion_feedback import FileDropCue
 from services.file_list_data_service import (
     KIND_ARCHIVE,
     KIND_FOLDER,
@@ -289,7 +291,9 @@ class FileCatalogModel(QAbstractItemModel):
         item: _CatalogItem = index.internalPointer()
         if role == int(Qt.ItemDataRole.DisplayRole):
             name = os.path.basename(item.path) or item.path
-            return f"{name} ({item.file_count}个文件)" if item.kind == KIND_FOLDER else name
+            if item.kind == KIND_FOLDER:
+                return translate_ui("{name} ({count} files)", name=name, count=item.file_count)
+            return name
         if role == int(Qt.ItemDataRole.ToolTipRole):
             return item.path
         if role == PATH_ROLE:
@@ -671,6 +675,7 @@ class FileListView(TreeView):
         self.setVerticalScrollMode(TreeView.ScrollMode.ScrollPerPixel)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
+        self._drop_cue = FileDropCue(self)
         self.setDragEnabled(False)
 
         self._data_service = data_service or _catalog_service()
@@ -692,6 +697,8 @@ class FileListView(TreeView):
         self._thumbnail_pending: set[tuple[int, tuple[str, int, int, int]]] = set()
         self._thumbnail_bridge = _ThumbnailBridge(self)
 
+        self._compact_drop_area = False
+        self._workspace_running = False
         self.empty_hint_label = StrongBodyLabel(self._empty_state_text(), self.viewport())
         self.empty_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_hint_label.setWordWrap(True)
@@ -730,18 +737,29 @@ class FileListView(TreeView):
         self._delegate.set_remove_enabled(enabled)
 
     def _t(self, key: str, **kwargs) -> str:
-        try:
-            from services import get_i18n_manager
-
-            manager = get_i18n_manager()
-            if manager is not None:
-                return manager.translate(key, **kwargs)
-        except Exception:
-            pass
-        return key
+        return translate_ui(key, **kwargs)
 
     def _empty_state_text(self) -> str:
+        if self._workspace_running:
+            return self._t("Translation is running. See progress in the task panel.")
+        if self._compact_drop_area:
+            return self._t("Drag files or folders here")
         return self._t("Drag and drop files or folders here\nor click the buttons above to add")
+
+    def set_compact_drop_area(self) -> None:
+        self._compact_drop_area = True
+        self.refresh_empty_state_text()
+
+    def set_workspace_running(self, running: bool) -> None:
+        self._workspace_running = running
+        self.refresh_empty_state_text()
+
+    def _drop_area_rect(self) -> QRect:
+        rect = self.viewport().rect().adjusted(16, 16, -16, -16)
+        if self._compact_drop_area:
+            rect.setSize(rect.size().boundedTo(QSize(520, 150)))
+            rect.moveCenter(self.viewport().rect().center())
+        return rect
 
     def _set_empty_hint_color(self, *, error: bool = False) -> None:
         if error:
@@ -828,7 +846,7 @@ class FileListView(TreeView):
             self.catalog_model.clear()
         self._state = "loading"
         self._set_empty_hint_color()
-        self.empty_hint_label.setText(text or self._t("正在加载文件列表..."))
+        self.empty_hint_label.setText(text or self._t("Loading file list..."))
         self._sync_empty_state_overlay()
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
@@ -989,20 +1007,28 @@ class FileListView(TreeView):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if self.catalog_model.rowCount() != 0:
+        if self.catalog_model.rowCount() != 0 or self._compact_drop_area and (
+            self._workspace_running or self._state != "empty"
+        ):
             return
         painter = QPainter(self.viewport())
         pen = QPen(QColor(127, 127, 127, 105), 1.5, Qt.PenStyle.DashLine)
         pen.setDashPattern([6, 4])
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(self.viewport().rect().adjusted(16, 16, -16, -16), 12, 12)
+        area = self._drop_area_rect()
+        painter.drawRoundedRect(area, 12, 12)
+        if self._compact_drop_area and area.height() >= 70:
+            FIF.FOLDER_ADD.icon().paint(painter, QRect(area.center().x() - 13, area.center().y() - 32, 26, 26))
 
     def _sync_empty_state_overlay(self) -> None:
         empty = self.catalog_model.rowCount() == 0
         self.empty_hint_label.setVisible(empty)
         if empty:
-            self.empty_hint_label.setGeometry(self.viewport().rect().adjusted(20, 20, -20, -20))
+            area = self._drop_area_rect()
+            with_icon = self._compact_drop_area and self._state == "empty" and not self._workspace_running
+            top = 38 if with_icon and area.height() >= 70 else 4
+            self.empty_hint_label.setGeometry(area.adjusted(6, top, -6, -4))
             self.empty_hint_label.raise_()
         self.viewport().update()
 

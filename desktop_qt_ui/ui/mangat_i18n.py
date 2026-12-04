@@ -31,3 +31,19 @@ def tr(key, *, locale=DEFAULT_LOCALE, directory=None, **values):
         return text.format(**values) if values else text
     except (KeyError, IndexError, ValueError):
         return text
+
+
+def language_name(code):
+    """Display either a chapter language tag or a translator language code."""
+    from manga_translator.translators.common import ISO_639_1_TO_KEEP_LANGUAGES
+
+    if not code:
+        return ""
+    tag = code.lower().replace("_", "-")
+    if tag in {"zh-hant", "zh-hk", "zh-mo", "zh-tw"}:
+        key = "lang_CHT"
+    elif tag in {"pt", "pt-pt"}:
+        key = "ocr_lang_portuguese"
+    else:
+        key = f"lang_{ISO_639_1_TO_KEEP_LANGUAGES.get(tag.split('-')[0], code.upper())}"
+    return load().get(key, code)

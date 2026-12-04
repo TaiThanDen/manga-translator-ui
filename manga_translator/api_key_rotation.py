@@ -28,7 +28,7 @@ ROTATION_STRATEGIES = {
     "round_robin": "轮询",
 }
 
-_STATUS_RE = re.compile(r"\b(400|402|404|429)\b")
+_STATUS_RE = re.compile(r"\b(400|401|402|404|429)\b")
 _INDEXED_ENV_RE = re.compile(r"^(?P<base>.+)_(?P<index>[1-9]\d*)$")
 _STATUS_LOCK = threading.RLock()
 _API_STATUS: dict[str, dict[str, Any]] = {}
@@ -52,6 +52,7 @@ class APIEndpoint:
     model_name: str
     status_key: str
     label: str
+    supports_images: bool = True
 
 
 def normalize_rotation_strategy(value: str | None) -> str:
@@ -269,9 +270,7 @@ def _is_bad_request_api_unavailable_error(error: Exception) -> bool:
 
 def is_permanent_api_unavailable_error(error: Exception) -> bool:
     status_code = _extract_status_code(error)
-    if status_code == 400:
-        return _is_bad_request_api_unavailable_error(error)
-    if status_code in (402, 404):
+    if status_code in (401, 402, 404):
         return True
     if _is_bad_request_api_unavailable_error(error):
         return True
@@ -407,6 +406,9 @@ async def run_with_api_candidates(
 
     last_error: Exception | None = None
     for candidate_index, endpoint in enumerate(candidates, start=1):
+        # Another request can put this endpoint on cooldown after the list was built.
+        if is_endpoint_unavailable(endpoint):
+            continue
         candidate_attempt = 0
         while True:
             candidate_attempt += 1
@@ -418,6 +420,7 @@ async def run_with_api_candidates(
                 last_error = exc
                 can_retry_same_candidate = (
                     not is_permanent_api_unavailable_error(exc)
+                    and not (len(endpoints) > 1 and is_rate_limit_cooldown_error(exc))
                     and (max_total_attempts == -1 or candidate_attempt < max_total_attempts)
                 )
 

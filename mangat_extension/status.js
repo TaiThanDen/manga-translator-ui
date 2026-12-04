@@ -2,8 +2,10 @@
 const $ = s => document.querySelector(s);
 const state = {settings: {...MT.DEFAULTS}, page: null, info: null, snapshot: null, tabId: null, readerCatalog: null,
   work: null, workRequest: null, langs: null,
-  languagesLoading: false, feed: [], loadedLang: '', loadingFeed: false, picked: [], submittingBatch: false,
-  loadingCuuCatalog: false, cuuCatalog: null, jobs: null, failures: 0, busy: false, timer: 0};
+  languagesLoading: false, feed: [], feedComplete: false, loadedLang: '', loadingFeed: false,
+  totalRequest: null, chapterTotal: null, picked: [], submittingBatch: false,
+  loadingCuuCatalog: false, cuuCatalog: null, jobs: null, failures: 0, busy: false, timer: 0,
+  download: null, submittingDownload: false, pollAgain: false};
 const BATCH = 50;
 const READER_RELEASES = 'reader-releases';
 const COOLDOWN_MS = 30000;
@@ -102,7 +104,42 @@ $('#settingsBox').addEventListener('keydown', event => {
 });
 
 // ---- sending -------------------------------------------------------------
+function syncChapterTotal() {
+  const id = state.info?.mangaId || state.snapshot?.mangaId
+    || (state.page?.kind === 'title' ? state.page.id : '');
+  if (!id || state.totalRequest) return;
+  let saved = false;
+  state.totalRequest = chrome.runtime.sendMessage({kind: 'sync-chapter-total', id}).then(reply => {
+    if (reply) state.chapterTotal = reply.total;
+    saved = !!reply?.saved;
+    recompute();
+  }).catch(() => {}).finally(() => {
+    if (!saved) state.totalRequest = null;
+  });
+}
+
 async function submit(message, label) {
+  if (message.kind === 'title' || message.kind === 'chapter' || message.kind === 'pair') syncChapterTotal();
+  if (message.kind === 'chapter') {
+    if (state.submittingDownload) return;
+    state.download = message;
+    state.submittingDownload = true;
+    say('');
+    hint('');
+    renderDownload([]);
+    try {
+      await MT.sendNative(message);
+      setConn(true, 'Đã kết nối');
+    } catch (e) {
+      state.download = null;
+      $('#chapterDownload').hidden = true;
+      fail(e);
+    } finally {
+      state.submittingDownload = false;
+      pollNow();
+    }
+    return;
+  }
   try {
     const r = await MT.sendNative(message);
     if (r.duplicate) {
@@ -113,7 +150,7 @@ async function submit(message, label) {
           onclick: () => submit({...message, force: true}, label)})
         : null);
     } else {
-      say('Đã gửi: ' + label + '. Theo dõi ở Hàng đợi bên dưới.', 'ok');
+      say('Đang chờ MangaT xử lý: ' + label + '. Theo dõi ở Hàng đợi bên dưới.');
       hint('');
     }
     setConn(true, 'Đã kết nối');
@@ -132,6 +169,7 @@ async function detectPage() {
   }
   state.tabId = tab.id;
   state.page = MT.parsePage(tab.url);
+  if (state.page?.kind === 'chapter') pollNow();
   if (!state.page) {
     const target = MTReader.describe(tab.url, tab.title);
     if (target) await showWebReader(target);
@@ -462,6 +500,7 @@ function showLanguages(langs) {
 async function loadLanguages(refresh = false) {
   if (state.languagesLoading || (state.langs && !refresh)) return;
   if (!state.info?.mangaId && !readerFeed().length && !state.snapshot?.catalogUrl) return;
+  syncChapterTotal();
   state.languagesLoading = true;
   $('#sLangRetry').hidden = true;
   syncSeriesControls();
@@ -504,7 +543,7 @@ function syncSeriesControls() {
   $('#sTo').disabled = !hasFeed || locked;
   $('#sStart').disabled = !state.picked.length || locked;
   $('#sResult').hidden = !hasFeed;
-  $('#sSummary').hidden = !hasFeed;
+  $('#sSummary').hidden = !hasFeed && state.chapterTotal === null;
   $('#sSkipped').hidden = !hasFeed || !$('#sSkipped').textContent;
   $('#sSource').hidden = !fromReader;
   $('#sChapters').hidden = !hasFeed || !state.picked.length;
@@ -514,12 +553,14 @@ function syncSeriesControls() {
 
 function resetSeriesFeed() {
   state.feed = [];
+  state.feedComplete = false;
   state.loadedLang = '';
   $('#sGroup').replaceChildren(el('option', {value: '', textContent: 'Tất cả nhóm'}));
 }
 
-function showSeriesFeed(feed, lang) {
+function showSeriesFeed(feed, lang, complete = false) {
   state.feed = feed;
+  state.feedComplete = complete;
   state.loadedLang = lang;
   const group = $('#sGroup').value;
   const groups = [...new Set(feed.map(x => x.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'vi'));
@@ -543,16 +584,17 @@ $('#sLoad').addEventListener('click', async () => {
   const lang = $('#sLang').value;
   if (!lang || lang === READER_RELEASES || !state.info?.mangaId || state.loadingFeed || state.submittingBatch) return;
   state.loadingFeed = true;
+  syncChapterTotal();
   syncSeriesControls();
   hint('');
   say('Đang lấy danh sách chương…');
   try {
-    const feed = await MT.fetchFeed(state.info.mangaId, lang, {
+    const {items, complete} = await MT.fetchFeed(state.info.mangaId, lang, {
       gap: state.settings.gapMs,
       onWait: (ms, n) => say('MangaDex đang giới hạn tốc độ. Chờ ' + Math.ceil(ms / 1000) + ' giây rồi thử lại (lần ' + n + ').', 'warn'),
       onProgress: (n, total) => say('Đã lấy ' + n + '/' + total + ' bản phát hành…')
     });
-    showSeriesFeed(feed, lang);
+    showSeriesFeed(items, lang, complete);
     say('');
   } catch (e) {
     fail(e);
@@ -579,8 +621,15 @@ function recompute() {
   const skip = [['ngoài MangaDex', s.external], ['không có trang', s.empty], ['không có số chương', s.unnumbered],
     ['trùng số chương', s.duplicate], ['vượt giới hạn ' + state.settings.limit, s.overLimit]]
     .filter(x => x[1]).map(x => x[0] + ': ' + x[1]).join('; ');
-  const knownPages = r.picked.every(chapter => chapter.pages >= 0);
-  $('#sSummary').textContent = r.picked.length + ' chương' + (knownPages ? ' · khoảng ' + pages + ' trang' : '');
+  const knownPages = r.picked.length > 0 && r.picked.every(chapter => chapter.pages >= 0);
+  const editionTotal = MT.chapterCount(state.feed, $('#sGroup').value);
+  const fromReader = state.loadedLang === READER_RELEASES;
+  const edition = state.feedComplete ? 'Bản đã chọn: ' + editionTotal + ' chương'
+    : fromReader ? 'Danh sách trên tab: ' + editionTotal + ' chương' : '';
+  const whole = state.chapterTotal === null ? '' : 'Cả bộ trên MangaDex: ' + state.chapterTotal + ' chương';
+  const picked = state.loadedLang
+    ? 'Đã chọn tải ' + r.picked.length + ' chương' + (knownPages ? ' (' + pages + ' trang)' : '') : '';
+  $('#sSummary').textContent = [whole, edition, picked].filter(Boolean).join(' · ');
   $('#sSkipped').textContent = skip ? 'Bỏ qua — ' + skip + '.' : '';
   $('#sSource').textContent = 'Lấy từ tab MangaDex, theo bản phát hành đang đọc.';
   const chapters = $('#sChapters');
@@ -596,6 +645,7 @@ for (const id of ['#sFrom', '#sTo', '#sGroup']) $(id).addEventListener('input', 
 $('#sStart').addEventListener('click', async () => {
   const ids = state.picked.map(x => x.id);
   if (!ids.length || state.submittingBatch || state.loadingFeed) return;
+  syncChapterTotal();
   state.submittingBatch = true;
   syncSeriesControls();
   let queued = 0, duplicate = 0;
@@ -605,7 +655,7 @@ $('#sStart').addEventListener('click', async () => {
       queued += r.queued || 0;
       duplicate += r.duplicate || 0;
     }
-    say('Đã xếp ' + queued + ' chương' + (duplicate ? ', ' + duplicate + ' chương đã có sẵn nên bỏ qua' : '') + '.', 'ok');
+    say('Đã xếp ' + queued + ' chương' + (duplicate ? ', ' + duplicate + ' chương đã có trong hàng đợi hoặc thư viện' : '') + '.');
     hint('');
     setConn(true, 'Đã kết nối');
   } catch (e) {
@@ -622,6 +672,43 @@ $('#sStart').addEventListener('click', async () => {
 const KIND = {title: 'Truyện', chapter: 'Chương', pair: 'Cặp Anh–Việt', catalog: 'Danh sách', browser: 'Ảnh từ tab'};
 const STATE = {pending: 'Chờ', processing: 'Đang tải', done: 'Xong', failed: 'Lỗi'};
 const RANK = {processing: 0, pending: 1, failed: 2, done: 3};
+
+function downloadItem() {
+  return state.download?.id || (state.page?.kind === 'chapter' ? state.page.id : null);
+}
+
+function chapterProgress(job) {
+  if (job.state === 'done') return {text: 'Đã có trong thư viện MangaT · 100%', value: 100};
+  if (job.state === 'failed') return {text: job.error || 'Không tải được chương.'};
+  if (job.state === 'pending') return {text: 'Đang chờ tải…'};
+  if (!job.total) return {text: 'Đang lấy danh sách trang…'};
+  if (job.completed === job.total) return {text: 'Đã lưu ' + job.total + ' trang. Đang cập nhật thư viện…'};
+  const value = Math.floor(100 * job.completed / job.total);
+  return {text: 'Đang tải · ' + job.completed + '/' + job.total + ' trang · ' + value + '%', value};
+}
+
+function renderDownload(jobs) {
+  const item = downloadItem();
+  const matching = jobs.filter(j => j.kind === 'chapter' && j.item === item);
+  const job = state.download ? matching.find(j => j.role === state.download.role)
+    : matching.sort((a, b) => Number(b.state === 'processing' || b.state === 'pending')
+      - Number(a.state === 'processing' || a.state === 'pending') || b.id - a.id)[0];
+  const box = $('#chapterDownload');
+  box.hidden = !job && !state.download;
+  if (box.hidden) return;
+  const progress = job ? chapterProgress(job)
+    : {text: state.submittingDownload ? 'Đang gửi yêu cầu tải…' : 'Đang chờ desktop cập nhật hàng đợi…'};
+  const chapter = job?.chapter || (state.page?.id === item && state.info?.chapter);
+  const title = chapter ? 'Chương ' + chapter : 'Chương';
+  const role = (job?.role || state.download?.role) === 'reference' ? ' (tham khảo)' : '';
+  const text = title + role + ' · ' + progress.text;
+  if ($('#downloadText').textContent !== text) $('#downloadText').textContent = text;
+  box.dataset.tone = job?.state === 'done' ? 'ok' : job?.state === 'failed' ? 'bad' : '';
+  const bar = $('#downloadBar');
+  bar.hidden = job?.state === 'failed';
+  if (progress.value === undefined) bar.removeAttribute('value');
+  else bar.value = progress.value;
+}
 
 function cooling(id) {
   const t = Number(localStorage.getItem('mt-retry-' + id) || 0);
@@ -645,6 +732,13 @@ function renderJobs(jobs) {
     const title = j.kind === 'browser' ? kind : kind + ' ' + (chapter || String(j.item).slice(0, 8) + '…');
     li.append(el('div', {className: 'job-title'}, icon('file'), el('strong', {textContent: title})),
       el('span', {className: 'tag', textContent: (j.role === 'reference' ? 'tham khảo · ' : '') + (STATE[j.state] || j.state)}));
+    if (j.kind === 'chapter' && j.state === 'processing') {
+      const {text, value} = chapterProgress(j);
+      const bar = el('progress', {className: 'download-bar', max: 100});
+      if (value !== undefined) bar.value = value;
+      bar.setAttribute('aria-label', title + ' · ' + text);
+      li.append(bar, el('div', {className: 'download-detail', textContent: text}));
+    }
     if (j.state === 'failed') {
       const waitMs = cooling(j.id);
       const rate = j.code === 'rate';
@@ -676,16 +770,19 @@ function retry(j) {
 }
 
 async function refreshQueue() {
-  if (state.busy) return;
   state.busy = true;
   let delay = 4000;
+  const chapter = downloadItem();
+  const tracked = state.download;
+  const submitting = state.submittingDownload;
   try {
-    const r = await MT.sendNative({kind: 'status'});
+    const r = await MT.sendNative({kind: 'status', chapter});
     const jobs = r.jobs || [];
     renderJobs(jobs);
+    if (!submitting && tracked === state.download && chapter === downloadItem()) renderDownload(jobs);
     setConn(true, 'Đã kết nối');
     state.failures = 0;
-    delay = jobs.some(j => j.state === 'pending' || j.state === 'processing') ? 4000 : 12000;
+    delay = jobs.some(j => j.state === 'pending' || j.state === 'processing') ? 1000 : 12000;
   } catch (e) {
     state.failures++;
     setConn(false, 'Mất kết nối');
@@ -695,10 +792,16 @@ async function refreshQueue() {
   } finally {
     state.busy = false;
     clearTimeout(state.timer);
+    if (state.pollAgain) delay = 0;
+    state.pollAgain = false;
     state.timer = setTimeout(refreshQueue, delay);
   }
 }
-function pollNow() { clearTimeout(state.timer); refreshQueue(); }
+function pollNow() {
+  clearTimeout(state.timer);
+  if (state.busy) state.pollAgain = true;
+  else refreshQueue();
+}
 
 // ---- settings -------------------------------------------------------------
 function fillSettings() {

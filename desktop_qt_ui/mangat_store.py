@@ -114,9 +114,21 @@ def database():
                 state TEXT DEFAULT 'pending', error TEXT DEFAULT '',
                 UNIQUE (kind, item, role)
             );
+            CREATE TABLE IF NOT EXISTS inbox_progress (
+                job INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE,
+                completed INTEGER NOT NULL, total INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS works (
                 id TEXT PRIMARY KEY, title TEXT, cover TEXT, original_lang TEXT,
                 description TEXT, updated TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS work_catalog (
+                work TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+                status TEXT, tags TEXT NOT NULL DEFAULT '[]'
+            );
+            -- The extension can look up a MangaDex title before it is imported.
+            CREATE TABLE IF NOT EXISTS mangadex_chapter_totals (
+                work TEXT PRIMARY KEY, total INTEGER NOT NULL CHECK(total BETWEEN 0 AND 100000)
             );
             CREATE TABLE IF NOT EXISTS chapters (
                 id TEXT PRIMARY KEY, work TEXT NOT NULL, volume TEXT, number TEXT,
@@ -127,6 +139,10 @@ def database():
             CREATE TABLE IF NOT EXISTS reading_history (
                 work TEXT PRIMARY KEY REFERENCES works(id),
                 chapter TEXT NOT NULL REFERENCES chapters(id)
+            );
+            CREATE TABLE IF NOT EXISTS chapter_reading_progress (
+                chapter TEXT PRIMARY KEY REFERENCES chapters(id) ON DELETE CASCADE,
+                furthest_page INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS memory (
                 id INTEGER PRIMARY KEY, work TEXT NOT NULL, kind TEXT NOT NULL,
@@ -181,7 +197,8 @@ def database():
             CREATE TABLE IF NOT EXISTS chapter_memory_jobs (
                 revision TEXT PRIMARY KEY REFERENCES continuation_snapshots(id),
                 chapter TEXT NOT NULL REFERENCES chapters(id), target TEXT NOT NULL,
-                paths TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'
+                paths TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                provider TEXT NOT NULL DEFAULT ''
             );
         """)
         if "target_language" not in {row[1] for row in db.execute("PRAGMA table_info(memory)")}:
@@ -207,6 +224,12 @@ def database():
                     ) THEN 'ocr_verified' ELSE 'machine_generated' END
                     WHERE EXISTS (SELECT 1 FROM memory_sources s WHERE s.memory_id=memory.id)
                 """)
+        if "provider" not in {row[1] for row in db.execute("PRAGMA table_info(chapter_memory_jobs)")}:
+            try:
+                db.execute("ALTER TABLE chapter_memory_jobs ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                if "provider" not in {row[1] for row in db.execute("PRAGMA table_info(chapter_memory_jobs)")}:
+                    raise
         with db:
             yield db
     finally:
@@ -263,7 +286,9 @@ def companion_gate():
 
 def enqueue(kind, item, role="translate", metadata=None):
     identifier(item)
-    if kind not in ("title", "chapter", "catalog", "pair") or role not in ("translate", "reference"):
+    if (kind not in ("title", "chapter", "catalog", "pair")
+            or role not in ("translate", "reference", "download")
+            or (role == "download" and kind != "chapter")):
         raise ValueError("Yêu cầu nhập không hợp lệ.")
     if kind == "pair":
         identifier(metadata.get("reference") if isinstance(metadata, dict) else None)
@@ -275,6 +300,27 @@ def enqueue(kind, item, role="translate", metadata=None):
             ON CONFLICT(kind,item,role) DO UPDATE SET metadata=excluded.metadata,
                 state='pending', error='' WHERE inbox.state IN ('failed','done')
         """, (kind, item, role, json.dumps(metadata, ensure_ascii=False)))
+
+
+def available_pages(stored_pages):
+    paths = json.loads(stored_pages or "[]")
+    return paths if paths and all(Path(path).is_file() for path in paths) else []
+
+
+def numbered_chapter(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value.strip()):
+        return None
+    return Decimal(value)
+
+
+def save_chapter_total(db, work, total):
+    identifier(work)
+    if type(total) is not int or not 0 <= total <= 100000:
+        raise ValueError("Tổng số chương không hợp lệ.")
+    db.execute("""
+        INSERT INTO mangadex_chapter_totals(work,total) VALUES(?,?)
+        ON CONFLICT(work) DO UPDATE SET total=excluded.total
+    """, (work, total))
 
 
 def choose_text(values):
@@ -361,6 +407,16 @@ class MangaDex:
                 cover = str(path)
             except (OSError, ValueError):
                 pass  # A missing thumbnail should not prevent a chapter import.
+        tags = {}
+        if isinstance(attrs.get("tags"), list):
+            for tag in attrs["tags"]:
+                if not isinstance(tag, dict) or not isinstance(tag.get("id"), str):
+                    continue
+                details = tag.get("attributes")
+                name = choose_text(details.get("name")) if isinstance(details, dict) else ""
+                if name:
+                    tags[tag["id"]] = name
+        status = attrs.get("status")
         with database() as db:
             db.execute("""
                 INSERT INTO works(id,title,cover,original_lang,description) VALUES(?,?,?,?,?)
@@ -369,6 +425,10 @@ class MangaDex:
                   description=excluded.description, updated=CURRENT_TIMESTAMP
             """, (work_id, title or work_id, cover, attrs.get("originalLanguage"),
                   choose_text(attrs.get("description"))))
+            db.execute("""
+                INSERT INTO work_catalog(work,status,tags) VALUES(?,?,?)
+                ON CONFLICT(work) DO UPDATE SET status=excluded.status, tags=excluded.tags
+            """, (work_id, status if isinstance(status, str) else None, json.dumps(tags, ensure_ascii=False)))
 
     @staticmethod
     def chapter_record(db, data, work):
@@ -384,17 +444,34 @@ class MangaDex:
               attrs.get("title"), attrs.get("translatedLanguage"), ", ".join(groups)))
 
     def catalog(self, work):
+        numbers = set()
         for offset in range(0, 10000, 100):
             feed = self.api(f"/manga/{work}/feed?limit=100&offset={offset}"
                             "&includes[]=scanlation_group&order[chapter]=desc")
+            items = feed["data"]
+            numbers.update(number for item in items
+                           if (number := numbered_chapter(item["attributes"].get("chapter"))) is not None)
+            complete = offset + len(items) >= feed["total"] and (bool(items) or offset == 0)
             with database() as db:
-                for item in feed["data"]:
+                for item in items:
                     self.chapter_record(db, item, work)
-            if offset + len(feed["data"]) >= feed["total"] or not feed["data"]:
+                if complete:
+                    save_chapter_total(db, work, len(numbers))
+            if complete or not items:
                 return
         raise ValueError("Đã tải 10.000 bản phát hành đầu tiên của danh sách chương.")
 
-    def chapter(self, item, role, browser):
+    def chapter(self, item, role, browser, progress=None):
+        with database() as db:
+            local = db.execute("SELECT work,pages FROM chapters WHERE id=?", (item,)).fetchone()
+            cached = available_pages(local["pages"]) if local else []
+            if cached and role == "reference":
+                db.execute("UPDATE chapters SET reference=1 WHERE id=?", (item,))
+        if cached:
+            if progress:
+                progress(len(cached), len(cached))
+            return local["work"]
+
         data = self.api(f"/chapter/{item}?includes[]=scanlation_group")["data"]
         work = identifier(next(row["id"] for row in data["relationships"] if row["type"] == "manga"))
         self.work(work, browser)
@@ -402,9 +479,6 @@ class MangaDex:
             self.chapter_record(db, data, work)
             if role == "reference":
                 db.execute("UPDATE chapters SET reference=1 WHERE id=?", (item,))
-            cached = json.loads(db.execute("SELECT pages FROM chapters WHERE id=?", (item,)).fetchone()[0])
-        if cached and all(Path(path).is_file() for path in cached):
-            return work
         if data["attributes"].get("externalUrl"):
             raise ValueError("Chương dẫn ra website ngoài MangaDex.")
         delivery = self.api(f"/at-home/server/{item}")
@@ -414,17 +488,22 @@ class MangaDex:
         if not re.fullmatch(r"[a-f0-9]{32,128}", digest) or not 0 < len(names) <= 500:
             raise ValueError("Danh sách ảnh của chương không hợp lệ.")
         paths = []
+        total = len(names)
+        if progress:
+            progress(0, total)
         for index, name in enumerate(names, 1):
             if not FILENAME.fullmatch(name):
                 raise ValueError("Tên ảnh MangaDex không hợp lệ.")
             path = library_root() / "pages" / item / digest / f"{index:04d}{Path(name).suffix.lower()}"
             self.image(f"{base}/data/{digest}/{name}", path)
             paths.append(str(path))
+            if progress:
+                progress(index, total)
         with database() as db:
             db.execute("UPDATE chapters SET pages=? WHERE id=?", (json.dumps(paths), item))
         return work
 
-    def process(self, job):
+    def process(self, job, progress=None):
         if job["kind"] == "browser":
             with database() as db:
                 row = db.execute("SELECT work FROM chapters WHERE id=?", (job["item"],)).fetchone()
@@ -434,7 +513,7 @@ class MangaDex:
         if job["kind"] == "pair":
             return self.pair(job["item"], json.loads(job["metadata"])["reference"])
         if job["kind"] == "chapter":
-            return self.chapter(job["item"], job["role"], json.loads(job["metadata"]))
+            return self.chapter(job["item"], job["role"], json.loads(job["metadata"]), progress)
         self.work(job["item"], json.loads(job["metadata"]))
         if job["kind"] in ("title", "catalog"):
             self.catalog(job["item"])
@@ -478,10 +557,12 @@ def has_vietnamese_reference(db, work):
     return False
 
 
+def memory_is_earlier(kind, known_from, chapter):
+    return ((known_from == "" and kind in ("term", "style", "address"))
+            or (known_from != "" and 0 <= order(known_from) < order(chapter)))
+
+
 def eligible_memory(db, work, chapter, language=""):
     rows = db.execute("SELECT * FROM memory WHERE work=? AND target_language IN ('',?) ORDER BY id DESC",
                       (work, language))
-    current = order(chapter)
-    return [dict(row) for row in rows if
-            (row["known_from"] == "" and row["kind"] in ("term", "style", "address"))
-            or (row["known_from"] != "" and 0 <= order(row["known_from"]) < current)]
+    return [dict(row) for row in rows if memory_is_earlier(row["kind"], row["known_from"], chapter)]

@@ -23,6 +23,7 @@ class LocalImportTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.root = self.base / "library"
+        self.enterContext(patch.dict("os.environ", {"MANGAT_LIBRARY_SETTINGS_DIR": str(self.base / "settings")}))
         patcher = patch.object(mangat_store, "ROOT", self.root)
         patcher.start()
         self.addCleanup(patcher.stop)

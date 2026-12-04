@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -140,8 +141,9 @@ def test_local_json_exports_do_not_require_api_candidates(cli):
 
 
 def test_legacy_export_still_uses_api_validation():
+    validate = Mock(return_value=False)
     controller = SimpleNamespace(
-        main_view=SimpleNamespace(_validate_api_candidate_availability=lambda: False)
+        main_view=SimpleNamespace(_validate_api_candidate_availability=validate)
     )
     config = SimpleNamespace(
         cli=SimpleNamespace(
@@ -153,6 +155,7 @@ def test_legacy_export_still_uses_api_validation():
     )
 
     assert MainAppLogic._validate_runtime_api_requirements(controller, config) is False
+    validate.assert_called_once_with(config)
 
 
 def test_local_json_export_fails_without_falling_back_to_ocr(tmp_path, monkeypatch):

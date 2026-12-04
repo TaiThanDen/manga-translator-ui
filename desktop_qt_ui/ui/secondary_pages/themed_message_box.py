@@ -7,6 +7,7 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QMessageBox
 from qfluentwidgets import Dialog, FluentIcon as FIF, PlainTextEdit, PushButton
 
+from services import translate_ui
 from ui.secondary_pages.fluent_dialog import normalize_dialog_parent as _dialog_parent
 
 _INSTALLED = False
@@ -55,7 +56,7 @@ def _button_icon(button: QMessageBox.StandardButton, fallback=FIF.ACCEPT) -> QIc
 
 
 def _button_text(button: QMessageBox.StandardButton) -> str:
-    return _BUTTON_LABELS.get(button, "OK")
+    return translate_ui(_BUTTON_LABELS.get(button, "OK"))
 
 
 def _resolve_dialog_buttons(

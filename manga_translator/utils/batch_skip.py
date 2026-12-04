@@ -164,6 +164,14 @@ def _load_resume_pages(
                     else []
                 )
             )
+            saved_history = image_data.get('mangat_page_context', []) if isinstance(image_data, dict) else []
+            addresses = {}
+            if isinstance(saved_history, list):
+                for entry in saved_history:
+                    if (isinstance(entry, dict) and isinstance(entry.get('text'), str)
+                            and isinstance(entry.get('translation'), str) and isinstance(entry.get('address_decision'), dict)):
+                        key = (entry['text'], entry['translation'])
+                        addresses[key] = entry['address_decision'] if key not in addresses else None
             entries = []
             for region in regions:
                 if not isinstance(region, dict):
@@ -174,13 +182,13 @@ def _load_resume_pages(
                     continue
                 lines = region.get("lines")
                 region_count = len(lines) if isinstance(lines, list) else 1
-                entries.append(
-                    {
-                        "text": original_text,
-                        "translation": translated_text,
-                        "original_region_count": max(region_count, 1),
-                    }
-                )
+                entry = {"text": original_text, "translation": translated_text,
+                         "original_region_count": max(region_count, 1)}
+                if isinstance(original_text, str) and isinstance(translated_text, str):
+                    note = addresses.get((original_text, translated_text))
+                    if note:
+                        entry['address_decision'] = note
+                entries.append(entry)
             if entries:
                 resume_pages.append((order, image_path, entries))
                 logger.info(

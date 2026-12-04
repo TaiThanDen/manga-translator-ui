@@ -355,7 +355,7 @@ class I18nManager:
             translation = key
         
         # 格式化翻译（支持参数替换）
-        if kwargs and translation != key:
+        if kwargs:
             try:
                 translation = translation.format(**kwargs)
             except Exception as e:

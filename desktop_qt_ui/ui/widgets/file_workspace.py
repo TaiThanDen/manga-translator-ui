@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import FluentIcon as FIF, isDarkTheme, setFont, themeColor
 
 from services.file_list_data_service import KIND_FOLDER, KIND_IMAGE, canonical_path_key
+from ui.widgets.motion_feedback import FileDropCue
 from ui.widgets.file_list_view import (
     KIND_ROLE, NODE_ROLE, PATH_ROLE, THUMBNAIL_ROLE, FileListView, _single_shot,
 )
@@ -241,6 +242,7 @@ class _WorkspaceView(QListView):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
+        self._drop_cue = FileDropCue(self)
         self.setDragEnabled(False)
         self.workspace_model.modelReset.connect(self._restore_state)
         self.workspace_model.rowsRemoved.connect(self._restore_state)

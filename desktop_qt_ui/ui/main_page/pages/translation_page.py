@@ -1,34 +1,63 @@
-from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QBoxLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget, QWIDGETSIZE_MAX
 from qfluentwidgets import (
-    BodyLabel,
     CaptionLabel,
+    FlowLayout,
+    SubtitleLabel,
+    TitleLabel,
     CardWidget,
-    ComboBox,
     LineEdit,
     PrimaryPushButton,
     PushButton,
     FluentIcon as FIF,
 )
+from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
 
+from ui.main_page.runtime import WORKFLOW_MODES
 from ui.widgets.file_workspace import FileWorkspace
+
+
+class _TranslationWorkspace(QWidget):
+    def __init__(self, files, sidebar, task_fields, destination_controls):
+        super().__init__()
+        self._sidebar = sidebar
+        self._task_fields = task_fields
+        self._destination_controls = destination_controls
+        self._layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(12)
+        self._layout.addWidget(files, 1)
+        self._layout.addWidget(sidebar)
+        sidebar.setFixedWidth(330)
+
+    def resizeEvent(self, event):
+        stacked = event.size().width() < 860
+        direction = QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
+        if self._layout.direction() != direction:
+            self._layout.setDirection(direction)
+            field_direction = QBoxLayout.Direction.LeftToRight if stacked else QBoxLayout.Direction.TopToBottom
+            self._task_fields.setDirection(field_direction)
+            self._destination_controls.setDirection(field_direction)
+            self._sidebar.setMinimumWidth(0 if stacked else 330)
+            self._sidebar.setMaximumWidth(QWIDGETSIZE_MAX if stacked else 330)
+        super().resizeEvent(event)
 
 
 def create_translation_page(self) -> QWidget:
     page = QWidget()
     page_layout = QVBoxLayout(page)
-    page_layout.setContentsMargins(12, 10, 12, 8)
-    page_layout.setSpacing(8)
+    page_layout.setContentsMargins(18, 16, 18, 14)
+    page_layout.setSpacing(12)
 
     page_header = QWidget()
-    page_header_layout = QHBoxLayout(page_header)
+    page_header_layout = QVBoxLayout(page_header)
     page_header_layout.setContentsMargins(2, 0, 2, 0)
-    page_header_layout.setSpacing(10)
-    self.translation_page_title = BodyLabel(self._t("Normal Translation"))
-    self.translation_page_title.setStyleSheet("font-size: 16px; font-weight: 600;")
+    page_header_layout.setSpacing(4)
+    self.translation_page_title = TitleLabel(self._t("Normal Translation"))
     self.translation_page_subtitle = CaptionLabel(
         self._t("Tip: Standard translation pipeline with detection, OCR, translation and rendering")
     )
-    self.translation_page_subtitle.setWordWrap(False)
+    self.translation_page_subtitle.setWordWrap(True)
     self.translation_page_subtitle.setToolTip(self.translation_page_subtitle.text())
     page_header_layout.addWidget(self.translation_page_title)
     page_header_layout.addWidget(self.translation_page_subtitle, 1)
@@ -36,12 +65,15 @@ def create_translation_page(self) -> QWidget:
 
     input_card = CardWidget()
     input_layout = QVBoxLayout(input_card)
-    input_layout.setContentsMargins(10, 8, 10, 8)
-    input_layout.setSpacing(6)
+    input_layout.setContentsMargins(14, 12, 14, 12)
+    input_layout.setSpacing(8)
+    self.translation_files_title = SubtitleLabel(self._t("Input Files"))
+    input_layout.addWidget(self.translation_files_title)
 
-    file_toolbar = QHBoxLayout()
+    file_toolbar = FlowLayout()
     file_toolbar.setContentsMargins(0, 0, 0, 0)
-    file_toolbar.setSpacing(6)
+    file_toolbar.setHorizontalSpacing(6)
+    file_toolbar.setVerticalSpacing(6)
     self.add_files_button = PushButton(self._t("Add Files"))
     self.add_folder_button = PushButton(self._t("Add Folder"))
     self.clear_list_button = PushButton(self._t("Clear List"))
@@ -51,7 +83,6 @@ def create_translation_page(self) -> QWidget:
     file_toolbar.addWidget(self.add_files_button)
     file_toolbar.addWidget(self.add_folder_button)
     file_toolbar.addWidget(self.clear_list_button)
-    file_toolbar.addStretch(1)
     input_layout.addLayout(file_toolbar)
 
     self.file_workspace = FileWorkspace(
@@ -59,54 +90,65 @@ def create_translation_page(self) -> QWidget:
         translate=self._t,
     )
     self.file_list = self.file_workspace
+    self.file_workspace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+    self.file_workspace.setMinimumHeight(82)
+    self.file_workspace.tree.set_compact_drop_area()
     input_layout.addWidget(self.file_workspace, 1)
-    page_layout.addWidget(input_card, 1)
+
+    sidebar = QWidget()
+    aside = QVBoxLayout(sidebar)
+    aside.setContentsMargins(0, 0, 0, 0)
+    aside.setSpacing(10)
+    self.translation_sidebar_layout = aside
 
     task_card = CardWidget()
-    task_layout = QGridLayout(task_card)
-    task_layout.setContentsMargins(12, 8, 12, 8)
-    task_layout.setHorizontalSpacing(8)
-    task_layout.setVerticalSpacing(4)
-    self.translation_task_title = BodyLabel(self._t("Translation Task"))
-    self.translation_task_title.setStyleSheet("font-weight: 600;")
-    task_layout.addWidget(self.translation_task_title, 0, 0, 1, 6)
-
-    self.output_folder_label = CaptionLabel(self._t("Output Directory:"))
-    task_layout.addWidget(self.output_folder_label, 1, 0)
-    self.output_folder_input = LineEdit()
-    self.output_folder_input.setPlaceholderText(self._t("Select or drag output folder..."))
-    task_layout.addWidget(self.output_folder_input, 1, 1, 1, 3)
-    self.browse_button = PushButton(self._t("Browse..."))
-    self.open_button = PushButton(self._t("Open"))
-    task_layout.addWidget(self.browse_button, 1, 4)
-    task_layout.addWidget(self.open_button, 1, 5)
+    task_layout = QVBoxLayout(task_card)
+    task_layout.setContentsMargins(14, 12, 14, 12)
+    task_layout.setSpacing(8)
+    self.translation_task_title = SubtitleLabel(self._t("Translation Task"))
+    task_layout.addWidget(self.translation_task_title)
+    fields = QWidget(task_card)
+    task_fields = QBoxLayout(QBoxLayout.Direction.TopToBottom, fields)
+    task_fields.setContentsMargins(0, 0, 0, 0)
+    task_fields.setSpacing(8)
+    workflow_group = QWidget(fields)
+    workflow = QVBoxLayout(workflow_group)
+    workflow.setContentsMargins(0, 0, 0, 0)
+    workflow.setSpacing(6)
+    destination_group = QWidget(fields)
+    destination = QVBoxLayout(destination_group)
+    destination.setContentsMargins(0, 0, 0, 0)
+    destination.setSpacing(6)
+    task_fields.addWidget(workflow_group, 1)
+    task_fields.addWidget(destination_group, 2)
+    task_layout.addWidget(fields)
 
     self.workflow_mode_label = CaptionLabel(self._t("Translation Workflow Mode:"))
-    task_layout.addWidget(self.workflow_mode_label, 2, 0)
+    workflow.addWidget(self.workflow_mode_label)
     self.workflow_mode_combo = ComboBox()
-    self.workflow_mode_combo.addItems([
-        self._t("Normal Translation"),
-        self._t("Export Translation"),
-        self._t("Export Original Text"),
-        self._t("Translate JSON Only"),
-        self._t("Import Translation and Render"),
-        self._t("Colorize Only"),
-        self._t("Upscale Only"),
-        self._t("Inpaint Only"),
-        self._t("Replace Translation"),
-    ])
-    task_layout.addWidget(self.workflow_mode_combo, 2, 1, 1, 2)
-    self.workflow_mode_hint_label = CaptionLabel(
-        self._t("Choose translation workflow mode before starting the task.")
-    )
-    self.workflow_mode_hint_label.setWordWrap(False)
-    self.workflow_mode_hint_label.setToolTip(self.workflow_mode_hint_label.text())
-    task_layout.addWidget(self.workflow_mode_hint_label, 2, 3, 1, 2)
+    self.workflow_mode_combo.addItems([self._t(key) for _, key in WORKFLOW_MODES])
+    workflow.addWidget(self.workflow_mode_combo)
+    workflow.setAlignment(Qt.AlignmentFlag.AlignTop)
+    self.output_folder_label = CaptionLabel(self._t("Output Directory:"))
+    destination.addWidget(self.output_folder_label)
+    self.output_folder_input = LineEdit()
+    self.output_folder_input.setPlaceholderText(self._t("Select or drag output folder..."))
+    destination_controls = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+    destination_controls.setSpacing(6)
+    destination_controls.addWidget(self.output_folder_input, 1)
+    destination.addLayout(destination_controls)
+    self.browse_button = PushButton(self._t("Browse..."), icon=FIF.FOLDER)
+    self.open_button = PushButton(self._t("Open"))
+    folder_actions = QHBoxLayout()
+    folder_actions.addWidget(self.browse_button)
+    folder_actions.addWidget(self.open_button)
+    destination_controls.addLayout(folder_actions)
     self.start_button = PrimaryPushButton(self._t("Start Translation"))
-    self.start_button.setFixedHeight(36)
-    task_layout.addWidget(self.start_button, 2, 5)
-    page_layout.addWidget(task_card, 0)
+    task_layout.addWidget(self.start_button)
+    aside.addWidget(task_card)
+    aside.addStretch()
     self.translation_task_card = task_card
+    page_layout.addWidget(_TranslationWorkspace(input_card, sidebar, task_fields, destination_controls), 1)
 
     self.add_files_button.clicked.connect(self._trigger_add_files)
     self.add_folder_button.clicked.connect(self.controller.add_folder)

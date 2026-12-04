@@ -4,6 +4,7 @@ import re
 import textwrap
 from functools import partial
 
+from manga_translator.api_connections import CONNECTIONS_ENV, ConnectionStore, desktop_translation_candidates
 from manga_translator.api_key_rotation import (
     MAX_ROTATION_SLOTS,
     ROTATION_STRATEGIES,
@@ -20,10 +21,7 @@ from manga_translator.api_key_rotation import (
     record_api_failure,
     record_api_success,
 )
-from manga_translator.image_formats import (
-    IMAGE_FILE_DIALOG_FILTER,
-    IMAGE_FILE_DIALOG_PATTERNS,
-)
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_PATTERNS
 from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
 from PyQt6.QtCore import QByteArray, QEasingCurve, QMimeData, QPoint, QPropertyAnimation, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QDrag, QIcon, QPainter, QPen
@@ -768,6 +766,15 @@ def _reorder_api_rotation_slot(
     )
     if not updates:
         return
+    if current_values.get(CONNECTIONS_ENV):
+        order = list(range(1, slot_count + 1))
+        order.insert(target_index - 1, order.pop(source_index - 1))
+        store = ConnectionStore.read(current_values)
+        store.remap_legacy_slots({
+            get_indexed_env_key(slot_keys[0], old): get_indexed_env_key(slot_keys[0], new)
+            for new, old in enumerate(order, 1)
+        })
+        updates[CONNECTIONS_ENV] = store.serialize()
     if not config_service.save_env_vars(updates):
         logger.error(
             "Failed to reorder API slots from %s to %s",
@@ -794,6 +801,15 @@ def _delete_api_rotation_slot(self, slot_keys: tuple[str, str, str], slot_index:
         maximum=API_ROTATION_UI_MAX_SLOTS,
     )
     slot_index = max(1, min(int(slot_index), slot_count))
+    if current_values.get(CONNECTIONS_ENV):
+        store = ConnectionStore.read(current_values)
+        mapping = {get_indexed_env_key(slot_keys[0], slot_index): None}
+        mapping.update({
+            get_indexed_env_key(slot_keys[0], old): get_indexed_env_key(slot_keys[0], old - 1)
+            for old in range(slot_index + 1, slot_count + 1)
+        })
+        store.remap_legacy_slots(mapping)
+        config_service.save_env_var(CONNECTIONS_ENV, store.serialize())
 
     for index in range(slot_index, slot_count):
         for base_key in slot_keys:
@@ -840,6 +856,8 @@ def _restore_api_slot_status(self, endpoint: APIEndpoint) -> None:
 def _refresh_api_groups_after_dialog(self) -> None:
     for update in self._api_slot_summaries:
         update()
+    if hasattr(self, "api_connections_page"):
+        self.api_connections_page.update_statuses()
     reveal_api_content(self.env_stack.currentWidget().widget())
 
 
@@ -1382,7 +1400,15 @@ def _get_current_translator_key(self) -> str:
     return _resolve_config_value(self.controller.config_service.get_config(), "translator.translator")
 
 
-def _collect_api_test_items(self, section_key: str) -> list[dict]:
+def _translation_pool_test_items(endpoints):
+    return [
+        {"label": endpoint.label, "test_target": "openai", "api_key": endpoint.api_key,
+         "api_base": endpoint.base_url, "model": endpoint.model_name, "endpoint": endpoint}
+        for endpoint in endpoints
+    ]
+
+
+def _collect_api_test_items(self, section_key: str, *, include_pool=True) -> list[dict]:
     section_scopes = {
         "translation": "",
         "ocr": "OCR_",
@@ -1391,6 +1417,10 @@ def _collect_api_test_items(self, section_key: str) -> list[dict]:
     }
     expected_scope = section_scopes.get(section_key)
     translator_key = _get_current_translator_key(self)
+    if include_pool and section_key == "translation" and translator_key in {"openai", "openai_hq", "gemini", "gemini_hq"}:
+        pool = desktop_translation_candidates(self.controller.config_service.get_config())
+        if pool:
+            return _translation_pool_test_items(pool)
     items: list[dict] = []
     seen: set[str] = set()
 
@@ -1463,7 +1493,7 @@ def _collect_required_api_candidate_groups(self, section_key: str) -> dict[tuple
     return groups
 
 
-def validate_api_candidate_availability(self) -> bool:
+def validate_api_candidate_availability(self, config=None) -> bool:
     from PyQt6.QtWidgets import QMessageBox
 
     flush_all_pending_env_vars(self)
@@ -1472,13 +1502,22 @@ def validate_api_candidate_availability(self) -> bool:
 
     blocked: list[str] = []
     blocked_groups: list[tuple[str, str]] = []
+    config = config if config is not None else self.controller.config_service.get_config()
+    translator_key = _resolve_config_value(config, "translator.translator")
     for section_key in ("translation", "ocr", "color", "render"):
+        if section_key == "translation" and translator_key in {"openai", "openai_hq", "gemini", "gemini_hq"}:
+            pool = desktop_translation_candidates(config)
+            if pool:
+                if not iter_api_candidates(pool, "failover"):
+                    blocked.append(self._t("All API keys"))
+                    blocked_groups.append(("translator", "pool"))
+                continue
         required_groups = _collect_required_api_candidate_groups(self, section_key)
         if not required_groups:
             continue
 
         grouped_endpoints: dict[tuple[str, str], list[APIEndpoint]] = {}
-        for item in _collect_api_test_items(self, section_key):
+        for item in _collect_api_test_items(self, section_key, include_pool=False):
             endpoint = item.get("endpoint")
             if endpoint is None:
                 continue
@@ -1936,11 +1975,11 @@ def trigger_add_files(self):
         self._dialog_parent(),
         self._t("Add Files"),
         last_dir,
-        f"All Supported Files ({IMAGE_FILE_DIALOG_PATTERNS} {archive_patterns});;"
-        f"{IMAGE_FILE_DIALOG_FILTER};;"
-        "PDF Files (*.pdf);;"
-        "EPUB Files (*.epub);;"
-        "Comic Book Archives (*.cbz *.cbr *.zip)",
+        f"{self._t('All supported files')} ({IMAGE_FILE_DIALOG_PATTERNS} {archive_patterns});;"
+        f"{self._t('Images')} ({IMAGE_FILE_DIALOG_PATTERNS});;"
+        f"{self._t('PDF files')} (*.pdf);;"
+        f"{self._t('EPUB files')} (*.epub);;"
+        f"{self._t('Comic archives')} (*.cbz *.cbr *.zip)",
     )
     if file_paths:
         self.controller.add_files(file_paths)

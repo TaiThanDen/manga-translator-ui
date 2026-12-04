@@ -1,6 +1,7 @@
 """Extract sourced project context from a reference release's local OCR."""
 
 import asyncio
+from contextlib import nullcontext
 import json
 from pathlib import Path
 
@@ -15,7 +16,10 @@ TASK = (
     "with a notes array. Each entry has kind (short, long, address, term, or style), subject, "
     "value, page (integer), quote (short exact excerpt copied from that page). "
     "Short notes summarize immediate events. Long notes cover stable relationships or facts. "
-    "For address, name speaker → listener and distinguish self-reference from address; "
+    "For address, name speaker → listener and state the observed self-reference, form of "
+    "address and situation separately in value; leave an unobserved form unspecified and "
+    "keep the reverse direction separate. For terms, name the source expression in subject "
+    "and put its observed rendering in value. "
     "omit uncertain speaker/listener assignments. Preserve attested terms and speech style "
     "in the reference's language; never invent an original or a prior translation. "
     "Skip advertisements, OCR noise and weak inferences. Cite only literal evidence and "
@@ -123,7 +127,7 @@ def batches(pages):
         yield current
 
 
-def save_notes(chapter, target, notes, provider, model, origin=None):
+def save_notes(chapter, target, notes, provider, model, origin=None, *, connection=None):
     """Store notes whose quotes were checked against source OCR.
 
     origin: ocr_verified (extracted from a human reference release and quote-checked),
@@ -132,7 +136,7 @@ def save_notes(chapter, target, notes, provider, model, origin=None):
     if origin is None:
         origin = "ocr_verified" if chapter.get("reference") else "machine_generated"
     count = 0
-    with database() as db:
+    with (database() if connection is None else nullcontext(connection)) as db:
         for kind, subject, value, page, quote in notes:
             duplicate = db.execute("""
                 SELECT 1 FROM memory JOIN memory_sources ON memory.id=memory_sources.memory_id
@@ -154,11 +158,11 @@ def save_notes(chapter, target, notes, provider, model, origin=None):
     return count
 
 
-async def request_notes(translator, provider, payload):
+async def request_notes(translator, provider, payload, *, instruction=TASK):
     if provider.startswith("openai"):
         response = await translator.client.chat.completions.create(
             model=translator.model, messages=[
-                {"role": "system", "content": TASK},
+                {"role": "system", "content": instruction},
                 {"role": "user", "content": payload},
             ], stream=False,
         )
@@ -167,7 +171,7 @@ async def request_notes(translator, provider, payload):
     from google.genai import types
 
     config = types.GenerateContentConfig(
-        system_instruction=TASK, response_mime_type="application/json",
+        system_instruction=instruction, response_mime_type="application/json",
     )
     if getattr(translator, "_use_curl_cffi", False):
         response = await translator.client.models.generate_content(

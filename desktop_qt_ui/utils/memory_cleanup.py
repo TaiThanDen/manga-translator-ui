@@ -9,7 +9,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def cleanup_all_model_caches(unload_models: bool = False, *, keep_translators: bool = False) -> int:
+def cleanup_all_model_caches(unload_models: bool = False, *, keep_translators: bool = False,
+                             keep_detectors: bool = False) -> int:
     """
     清理所有模块的模型缓存，并可选择显式卸载模型实例
     
@@ -69,7 +70,7 @@ def cleanup_all_model_caches(unload_models: bool = False, *, keep_translators: b
     # 清理检测器缓存
     try:
         from manga_translator.detection import detector_cache
-        if detector_cache:
+        if detector_cache and not keep_detectors:
             if unload_models:
                 # 先卸载所有模型实例
                 for model_instance in list(detector_cache.values()):
@@ -176,13 +177,13 @@ def cleanup_gpu_memory():
     return False
 
 
-def release_idle_image_models():
+def release_idle_image_models(*, keep_detectors=False):
     """Drop image model cache references between stages, preserving translation state."""
     import gc
 
     import torch
 
-    cleanup_all_model_caches(keep_translators=True)
+    cleanup_all_model_caches(keep_translators=True, keep_detectors=keep_detectors)
     gc.collect()
     if torch.cuda.is_initialized():
         try:

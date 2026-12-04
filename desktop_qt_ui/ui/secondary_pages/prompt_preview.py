@@ -21,18 +21,19 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    CheckBox,
     FluentIcon as FIF,
     HorizontalSeparator,
     IconWidget,
     PopUpAniStackedWidget,
     PrimaryPushButton,
     RoundMenu,
-    SegmentedWidget,
     SimpleCardWidget,
+    SubtitleLabel,
     TitleLabel,
     ToolButton,
+    isDarkTheme,
 )
+from ui.widgets.motion_widgets import SwitchButton, SegmentedWidget
 from ui.widgets.wheel_filter import TopLevelComboBox as QComboBox
 from qfluentwidgets import (
     LineEdit as QLineEdit,
@@ -333,7 +334,9 @@ class PromptPreviewPanel(CardWidget):
 
         # Title row
         title_row = QHBoxLayout()
-        self._title_label = TitleLabel(self._t("Prompt Preview"))
+        self._title_label = SubtitleLabel(self._t("Prompt Preview"))
+        self._title_label.setWordWrap(True)
+        self._title_label.setMinimumWidth(0)
         title_row.addWidget(self._title_label, 1)
 
         self._edit_btn = QPushButton(self._t("Edit"))
@@ -342,28 +345,40 @@ class PromptPreviewPanel(CardWidget):
         self._edit_btn.clicked.connect(self._on_edit_clicked)
         self._edit_btn.setEnabled(False)
         title_row.addWidget(self._edit_btn)
+        self.apply_button = PrimaryPushButton(self._t("Apply"), icon=FIF.ACCEPT)
+        self.apply_button.setEnabled(False)
+        title_row.addWidget(self.apply_button)
         card_layout.addLayout(title_row)
 
         card_layout.addWidget(_divider())
 
-        # 文件名
-        self._filename_label = _dim_label(self._t("Select a prompt file to preview"))
-        card_layout.addWidget(self._filename_label)
+        self._empty_label = _dim_label(self._t("Select a prompt file to preview"))
+        card_layout.addWidget(self._empty_label)
 
         # Scroll area for content
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._content_widget = QWidget(scroll)
+        self._content_widget.setObjectName("promptPreviewContent")
+        self._content_widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self._content_layout = QVBoxLayout(self._content_widget)
         self._content_layout.setContentsMargins(0, 4, 0, 4)
         self._content_layout.setSpacing(8)
-        scroll.setWidget(self._content_widget)
         scroll.enableTransparentBackground()
+        scroll.setWidget(self._content_widget)
         card_layout.addWidget(scroll, 1)
+        self._apply_preview_surface()
+
+    def _apply_preview_surface(self):
+        background = "#27282a" if isDarkTheme() else "#fafafa"
+        self._content_widget.setStyleSheet(
+            f"#promptPreviewContent {{ background-color: {background}; }}"
+        )
 
     def apply_theme(self):
         """主题切换后重建本面板的局部样式。"""
+        self._apply_preview_surface()
         if self._current_path:
             self.load_file(self._current_path)
 
@@ -371,8 +386,8 @@ class PromptPreviewPanel(CardWidget):
         """语言切换后刷新固定文案，并按当前文件重绘内容。"""
         global _current_t
         _current_t = self._t
-        self._title_label.setText(self._t("Prompt Preview"))
         self._edit_btn.setText(self._t("Edit"))
+        self.apply_button.setText(self._t("Apply"))
         if self._current_path:
             self.load_file(self._current_path)
         else:
@@ -391,14 +406,17 @@ class PromptPreviewPanel(CardWidget):
         """加载 prompt 文件并展示预览。"""
         self._current_path = file_path
         self._clear_content()
-        self._edit_btn.setEnabled(bool(file_path))
-
         if not file_path or not os.path.isfile(file_path):
-            self._edit_btn.setEnabled(False)
-            self._filename_label.setText(self._t("File not found"))
+            self.clear()
+            self._empty_label.setText(self._t("File not found"))
             return
 
-        self._filename_label.setText(os.path.basename(file_path))
+        filename = os.path.basename(file_path)
+        self._title_label.setText(filename)
+        self._title_label.setToolTip(filename)
+        self._edit_btn.setEnabled(True)
+        self.apply_button.setEnabled(True)
+        self._empty_label.hide()
 
         # 尝试解析
         data = self._try_load(file_path)
@@ -411,7 +429,11 @@ class PromptPreviewPanel(CardWidget):
         self._current_path = None
         self._clear_content()
         self._edit_btn.setEnabled(False)
-        self._filename_label.setText(self._t("Select a prompt file to preview"))
+        self.apply_button.setEnabled(False)
+        self._title_label.setText(self._t("Prompt Preview"))
+        self._title_label.setToolTip("")
+        self._empty_label.setText(self._t("Select a prompt file to preview"))
+        self._empty_label.show()
 
     # ─── 解析 ──────────────────────────────────────────
     @staticmethod
@@ -505,7 +527,16 @@ class PromptPreviewPanel(CardWidget):
         # 5. Glossary (auto-extracted)
         glossary = data.get("glossary")
         if isinstance(glossary, dict) and glossary:
-            total = sum(len(v) for v in glossary.values() if isinstance(v, list))
+            groups = {}
+            for category in dict.fromkeys((*_GLOSSARY_CATEGORIES, *glossary)):
+                raw_entries = glossary.get(category)
+                if isinstance(raw_entries, list):
+                    entries = [normalize_glossary_entry(entry) for entry in raw_entries]
+                    groups[category] = [
+                        entry for entry in entries
+                        if entry["original"] or entry["description"] or alias_summary(entry)
+                    ]
+            total = sum(map(len, groups.values()))
             layout.addWidget(
                 _section_label(self._t("Glossary") + f" ({total})", _prompt_icon("glossary"))
             )
@@ -514,73 +545,14 @@ class PromptPreviewPanel(CardWidget):
                 layout.addWidget(_dim_label(self._t("No glossary entries")))
                 layout.addWidget(_divider())
             else:
-                glossary_tab_container = CardWidget(self._content_widget)
-                glossary_tab_layout = QVBoxLayout(glossary_tab_container)
-                glossary_tab_layout.setContentsMargins(10, 10, 10, 10)
-                glossary_tab_layout.setSpacing(8)
-                glossary_segmented = SegmentedWidget(glossary_tab_container)
-                glossary_stack = PopUpAniStackedWidget(glossary_tab_container)
-                glossary_tab_layout.addWidget(glossary_segmented)
-                glossary_tab_layout.addWidget(glossary_stack, 1)
-
-                for cat_key in _GLOSSARY_CATEGORIES:
-                    entries = glossary.get(cat_key, [])
-                    if not isinstance(entries, list) or not entries:
+                for category, entries in groups.items():
+                    if not entries:
                         continue
-                    tab_page = SimpleCardWidget(glossary_stack)
-                    tab_lay = QVBoxLayout(tab_page)
-                    tab_lay.setContentsMargins(4, 4, 4, 4)
-                    tab_lay.addWidget(
-                        _make_glossary_entry_table(entries)
-                    )
-                    route_key = f"glossary_{cat_key}"
-                    page_index = glossary_stack.count()
-                    glossary_stack.addWidget(tab_page)
-                    glossary_segmented.addItem(
-                        route_key,
-                        f"{self._t(cat_key)} ({len(entries)})",
-                        onClick=lambda checked=False, key=route_key, index=page_index: (
-                            glossary_stack.setCurrentIndex(index),
-                            glossary_segmented.setCurrentItem(key),
-                        ),
-                        icon=_glossary_category_icon(cat_key),
-                    )
-                    if page_index == 0:
-                        glossary_stack.setCurrentIndex(page_index)
-                        glossary_segmented.setCurrentItem(route_key)
-
-                # 处理非标准分类
-                standard_keys = set(_GLOSSARY_CATEGORIES)
-                for cat_key, entries in glossary.items():
-                    if cat_key in standard_keys:
-                        continue
-                    if not isinstance(entries, list) or not entries:
-                        continue
-                    tab_page = SimpleCardWidget(glossary_stack)
-                    tab_lay = QVBoxLayout(tab_page)
-                    tab_lay.setContentsMargins(4, 4, 4, 4)
-                    tab_lay.addWidget(
-                        _make_glossary_entry_table(entries)
-                    )
-                    route_key = f"glossary_{cat_key}"
-                    page_index = glossary_stack.count()
-                    glossary_stack.addWidget(tab_page)
-                    glossary_segmented.addItem(
-                        route_key,
-                        f"{cat_key} ({len(entries)})",
-                        onClick=lambda checked=False, key=route_key, index=page_index: (
-                            glossary_stack.setCurrentIndex(index),
-                            glossary_segmented.setCurrentItem(key),
-                        ),
-                        icon=_glossary_category_icon(cat_key),
-                    )
-                    if page_index == 0:
-                        glossary_stack.setCurrentIndex(page_index)
-                        glossary_segmented.setCurrentItem(route_key)
-
-                glossary_tab_container.setMinimumHeight(200)
-                layout.addWidget(glossary_tab_container)
-                layout.addWidget(_divider())
+                    layout.addWidget(_section_label(
+                        f"{self._t(category)} ({len(entries)})",
+                        _glossary_category_icon(category),
+                    ))
+                    layout.addWidget(_make_glossary_entry_table(entries))
 
         layout.addStretch()
 
@@ -765,7 +737,7 @@ class GlossaryEntryDialog(FluentSecondaryDialog):
         self._original_edit.textChanged.connect(self._sync_new_alias_original)
         self._sync_new_alias_original(self._original_edit.text())
 
-        self._overwrite_box = CheckBox(self._t("Allow AI additions"), content)
+        self._overwrite_box = SwitchButton(self._t("Allow AI additions"), content)
         self._overwrite_box.setChecked(self._entry.get("overwrite") is True)
         install_hover_hint(
             self._overwrite_box,

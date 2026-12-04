@@ -23,11 +23,20 @@ Closes #
 
 ## 验证 / Verification
 
-<!-- 写明实际执行的命令、操作步骤和结果；不要只写“测试通过”。 -->
-<!-- List the exact commands or manual steps you ran and their results; do not write only "tests passed." -->
+<!-- 每个改动的行为填一行。写明用例、命令或复现步骤、预期结果，以及实际结果或证据链接。 -->
+<!-- Add a row for each changed behavior. Include the test name, command or reproduction steps, the expected result, and the actual result or evidence link. -->
+<!-- 结果使用 Pass、Fail 或 Not run。不适用的行可删除。用模拟数据替代真实服务时请注明。 -->
+<!-- Use Pass, Fail or Not run. Remove rows that do not apply. Note when you used fixtures or mocks for a live service. -->
 
-- 验证命令或步骤 / Commands or steps:
-- 验证结果 / Result:
+| 环境 / Environment | 命令或操作步骤 / Command or steps | 预期结果 / Expected result | 实际结果或证据 / Result or evidence |
+| --- | --- | --- | --- |
+| 本地自动化 / Local automated | | | Not run |
+| Windows CI (offscreen) | | | Not run |
+| Ubuntu 桌面 / Ubuntu desktop | | | Not run |
+| Windows 桌面 / Windows desktop | | | Not run |
+
+<!-- 动画改动请记录系统、渲染后端，以及可见时的开始、运行和结束状态。Windows CI offscreen 的结果仅适用于自动化测试覆盖的行为。 -->
+<!-- For animation changes, record the OS and rendering backend and check the visible start, running, and end states. Windows CI runs offscreen and reports results for covered automated cases. -->
 
 ## 截图或录屏 / Screenshots or Recordings
 

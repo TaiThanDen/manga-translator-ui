@@ -10,7 +10,10 @@ import openai
 from PIL import Image
 
 from ..api_request_params import merge_openai_chat_request_params
-from ..api_key_rotation import APIRotationExhaustedError, run_with_api_candidates
+from ..api_key_rotation import (
+    APIRotationExhaustedError, is_permanent_api_unavailable_error, is_rate_limit_cooldown_error,
+    run_with_api_candidates,
+)
 from ..runtime_api_resolver import resolve_runtime_api_config
 from ..utils.dotenv_utils import load_app_dotenv
 from ..utils.image_modes import normalize_rgb_image
@@ -78,6 +81,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
         self.base_url = os.getenv('OPENAI_API_BASE', 'https://api.openai.com/v1')
         self.model = os.getenv('OPENAI_MODEL', "gpt-4o")
         self._runtime_api_settings = None
+        self._candidate_supports_images = True
         self._refresh_runtime_api_settings(None)
         self.max_tokens = None  # 不限制，使用模型默认最大值
         self._MAX_REQUESTS_PER_MINUTE = 0  # 默认无限制
@@ -180,6 +184,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
         await self._close_current_client()
 
     def _apply_api_endpoint(self, endpoint):
+        self._candidate_supports_images = endpoint.supports_images
         signature = (endpoint.api_key or "", endpoint.base_url, endpoint.model_name)
         if signature == (self.api_key or "", self.base_url, self.model) and self.client:
             return
@@ -425,8 +430,11 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                     streamed_text = None
                     streamed_finish_reason = None
                     custom_api_params = self._resolve_translator_custom_api_params(self.model)
+                    candidate_params = {**api_params, "model": self.model}
+                    if not self._candidate_supports_images:
+                        candidate_params["messages"] = messages[:-1] + [{"role": "user", "content": user_prompt}]
                     request_params = merge_openai_chat_request_params(
-                        {**api_params, "model": self.model},
+                        candidate_params,
                         custom_api_params,
                     )
                     if custom_api_params:
@@ -448,6 +456,8 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                             self._finish_stream_inline()
                         except Exception as stream_error:
                             self._finish_stream_inline()
+                            if is_rate_limit_cooldown_error(stream_error) or is_permanent_api_unavailable_error(stream_error):
+                                raise
                             streamed_text = None
                             streamed_finish_reason = None
                             self.logger.warning(f"Streaming request unavailable; fell back to a non-streaming request: {stream_error}")
@@ -603,6 +613,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         await self._sleep_with_cancel_polling(2)
                         continue
 
+                    self._remember_reader_address(ctx, result_text, translations)
                     return translations[:len(texts)]
                 
                 # 如果不成功，则记录原因并准备重试

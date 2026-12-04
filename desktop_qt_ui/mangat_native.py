@@ -16,7 +16,7 @@ from pathlib import Path
 
 from mangat_store import (
     DB_NAME, FILENAME, HOST, ID, LibraryBusy, LibraryUnavailable, companion_gate, database,
-    enqueue, identifier, library_root, settings_dir,
+    available_pages, enqueue, identifier, library_root, save_chapter_total, settings_dir,
 )
 
 
@@ -173,6 +173,10 @@ def known_state(kind, item, role):
     with database() as db:
         row = db.execute("SELECT state FROM inbox WHERE kind=? AND item=? AND role=?",
                          (kind, item, role)).fetchone()
+        if row and row["state"] == "done" and kind == "chapter":
+            chapter = db.execute("SELECT pages FROM chapters WHERE id=?", (item,)).fetchone()
+            if not chapter or not available_pages(chapter["pages"]):
+                return "failed"  # Allow recovery when previously imported files are missing.
     return row["state"] if row else None
 
 
@@ -185,14 +189,21 @@ def classify(error):
     return "other" if text else ""
 
 
-def status():
+def status(chapter=None):
     """Read-only summary of the inbox for the popup. Never returns request metadata."""
+    if chapter is not None:
+        identifier(chapter)
     with database() as db:
         rows = db.execute(
             "SELECT inbox.id, inbox.kind, inbox.item, inbox.role, inbox.metadata, inbox.state, "
-            "inbox.error, chapters.number AS chapter_number FROM inbox "
+            "inbox.error, chapters.number AS chapter_number, "
+            "CASE WHEN inbox.item = ? AND inbox.state = 'done' THEN chapters.pages END AS local_pages, "
+            "inbox_progress.completed, inbox_progress.total "
+            "FROM inbox "
             "LEFT JOIN chapters ON inbox.kind = 'chapter' AND chapters.id = inbox.item "
-            "ORDER BY inbox.id DESC LIMIT ?", (STATUS_LIMIT,)
+            "LEFT JOIN inbox_progress ON inbox_progress.job = inbox.id AND inbox.state <> 'pending' "
+            "ORDER BY CASE WHEN inbox.kind = 'chapter' AND inbox.item = ? THEN 0 "
+            "WHEN inbox.state = 'processing' THEN 1 ELSE 2 END, inbox.id DESC LIMIT ?", (chapter, chapter, STATUS_LIMIT)
         ).fetchall()
     jobs = []
     for row in rows:
@@ -201,6 +212,15 @@ def status():
                "state": row["state"], "error": error[:200], "code": classify(error)}
         if row["chapter_number"]:
             job["chapter"] = row["chapter_number"][:40]
+        if row["total"]:
+            job["completed"] = row["completed"]
+            job["total"] = row["total"]
+        if row["kind"] == "chapter" and row["item"] == chapter and row["state"] == "done":
+            pages = available_pages(row["local_pages"])
+            if pages:
+                job.update(completed=len(pages), total=len(pages))
+            else:
+                job.update(state="failed", error="Thiếu ảnh đã lưu. Hãy thử tải lại.", code="other")
         if row["kind"] == "pair":
             try:
                 job["reference"] = identifier(json.loads(row["metadata"] or "null")["reference"])
@@ -314,9 +334,13 @@ def handle(caller):
 
 def handle_request(request):
     if isinstance(request, dict) and request.get("kind") == "status":
-        return status()
+        return status(request.get("chapter"))
     if isinstance(request, dict) and request.get("kind") == "cover":
         return cached_cover(request)
+    if isinstance(request, dict) and request.get("kind") == "chapter-total":
+        with database() as db:
+            save_chapter_total(db, request.get("id"), request.get("total"))
+        return {"ok": True}
     if not isinstance(request, dict) or request.get("kind") not in (*KINDS, "browser-capture"):
         raise ValueError("Chỉ nhận link truyện hoặc chapter MangaDex.")
     python = venv_python()

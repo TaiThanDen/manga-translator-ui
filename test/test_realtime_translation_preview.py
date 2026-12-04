@@ -76,6 +76,24 @@ def test_manga_translator_notify_file_completed_is_idempotent(tmp_path):
     assert len(events) == 1
 
 
+def test_file_progress_identifies_the_source_and_filters_failed_results(tmp_path):
+    translator = MangaTranslator.__new__(MangaTranslator)
+    events = []
+    translator.set_file_progress_callback(lambda path, stage: events.append((path, stage)))
+    first, second = str(tmp_path / "first.png"), str(tmp_path / "second.png")
+    translator._notify_file_progress(Context(image_name=first), "preprocessed")
+    translator._notify_file_progress(Context(image_name=second), "translated")
+    translator._notify_file_progress(Context(image_name=first, translation_error="failed"), "rendered")
+    assert events == [(first, "preprocessed"), (second, "translated")]
+
+    logic = SimpleNamespace(
+        current_task_id=5, _shutdown_started=False, file_translation_progress=_SignalRecorder(),
+    )
+    MainAppLogic.on_file_translation_progress(logic, first, "preprocessed", 4)
+    MainAppLogic.on_file_translation_progress(logic, second, "translated", 5)
+    assert logic.file_translation_progress.values == [(second, "translated")]
+
+
 def test_app_logic_on_file_completed_filters_task_id_and_emits_signal(tmp_path):
     source_file = str(tmp_path / "page1.png")
     output_file = str(tmp_path / "out" / "page1.png")

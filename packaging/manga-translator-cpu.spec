@@ -52,6 +52,11 @@ a = Analysis(
     binaries=onnx_binaries + pythainlp_binaries + nlpo3_binaries,
     datas=py3langid_datas + unidic_datas + pythainlp_datas + nlpo3_datas + onnx_datas + opencc_datas + [
         ('../desktop_qt_ui/ui/assets/mangat-folders/*.png', 'desktop_qt_ui/ui/assets/mangat-folders'),
+        ('../desktop_qt_ui/ui/assets/reader-icons', 'desktop_qt_ui/ui/assets/reader-icons'),
+        ('../desktop_qt_ui/ui/assets/sidebar-icons', 'desktop_qt_ui/ui/assets/sidebar-icons'),
+        ('../desktop_qt_ui/ui/libraries_dev/waves.html', 'desktop_qt_ui/ui/libraries_dev'),
+        ('../desktop_qt_ui/ui/libraries_dev/LICENSE', 'desktop_qt_ui/ui/libraries_dev'),
+        ('../desktop_qt_ui/ui/libraries_dev/dist/*.js', 'desktop_qt_ui/ui/libraries_dev/dist'),
     ],
     hiddenimports=[
         'pydensecrf.eigen', 

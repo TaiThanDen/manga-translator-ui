@@ -1,5 +1,20 @@
 from PyQt6.QtCore import QTimer
 
+
+WORKFLOW_MODES = (
+    (None, "Normal Translation"),
+    ("free_translation", "Free Translation"),
+    ("generate_and_export", "Export Translation"),
+    ("template", "Export Original Text"),
+    ("translate_json_only", "Translate JSON Only"),
+    ("load_text", "Import Translation and Render"),
+    ("colorize_only", "Colorize Only"),
+    ("upscale_only", "Upscale Only"),
+    ("inpaint_only", "Inpaint Only"),
+    ("replace_translation", "Replace Translation"),
+)
+
+
 def _set_progress_state(self, state: str):
     return
 
@@ -19,27 +34,17 @@ def update_workflow_mode_description(self, index: int | None = None):
         else:
             index = 0
 
-    mode_keys = {
-        0: "Normal Translation",
-        1: "Export Translation",
-        2: "Export Original Text",
-        3: "Translate JSON Only",
-        4: "Import Translation and Render",
-        5: "Colorize Only",
-        6: "Upscale Only",
-        7: "Inpaint Only",
-        8: "Replace Translation",
-    }
     tip_keys = {
-        0: "Tip: Standard translation pipeline with detection, OCR, translation and rendering",
-        1: "Tip: After exporting, check manga_translator_work/translations/ for imagename_translated.txt files",
-        2: "Tip: After exporting, manually translate imagename_original.txt in manga_translator_work/originals/, then use 'Import Translation and Render' mode",
-        3: "Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success",
-        4: "Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)",
-        5: "Tip: Only colorize images, no detection, OCR, translation or rendering",
-        6: "Tip: Only upscale images, no detection, OCR, translation or rendering",
-        7: "Tip: Detect text regions and inpaint to output clean images, no translation or rendering",
-        8: "Tip: Place translated images in manga_translator_work/translated_images with matching filenames. The app extracts translated text, matches regions on raw images, inpaints originals, and renders translated text.",
+        "Free Translation": "Tip: Translates dialogue scene by scene for Vietnamese with Gemini or OpenAI.",
+        "Normal Translation": "Tip: Standard translation pipeline with detection, OCR, translation and rendering",
+        "Export Translation": "Tip: After exporting, check manga_translator_work/translations/ for imagename_translated.txt files",
+        "Export Original Text": "Tip: After exporting, manually translate imagename_original.txt in manga_translator_work/originals/, then use 'Import Translation and Render' mode",
+        "Translate JSON Only": "Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success",
+        "Import Translation and Render": "Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)",
+        "Colorize Only": "Tip: Only colorize images, no detection, OCR, translation or rendering",
+        "Upscale Only": "Tip: Only upscale images, no detection, OCR, translation or rendering",
+        "Inpaint Only": "Tip: Detect text regions and inpaint to output clean images, no translation or rendering",
+        "Replace Translation": "Tip: Place translated images in manga_translator_work/translated_images with matching filenames. The app extracts translated text, matches regions on raw images, inpaints originals, and renders translated text.",
     }
     try:
         local_json_export = bool(
@@ -48,13 +53,16 @@ def update_workflow_mode_description(self, index: int | None = None):
     except Exception:
         local_json_export = False
     if local_json_export:
-        tip_keys[1] = "Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back"
-        tip_keys[2] = "Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back"
-    mode_key = mode_keys.get(index, mode_keys[0])
-    tip_key = tip_keys.get(index, tip_keys[0])
+        tip_keys["Export Translation"] = "Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back"
+        tip_keys["Export Original Text"] = "Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back"
+    if not 0 <= index < len(WORKFLOW_MODES):
+        index = 0
+    _, mode_key = WORKFLOW_MODES[index]
+    tip_key = tip_keys[mode_key]
     if hasattr(self, "translation_page_title"):
         self.translation_page_title.setText(self._t(mode_key))
     self.translation_page_subtitle.setText(self._t(tip_key))
+    self.translation_page_subtitle.setToolTip(self.translation_page_subtitle.text())
 
 
 
@@ -75,7 +83,10 @@ def update_progress(self, current: int, total: int, message: str = ""):
         percentage = int((current / total) * 100) if total > 0 else 0
         self.progress_count_label.setText(f"{current}/{total} ({percentage}%)")
         if hasattr(self, "progress_info_label"):
-            self.progress_info_label.setText(message or f"已完成 {current}/{total}")
+            self.progress_info_label.setText(
+                message or self._t("task_progress_count", current=current, total=total)
+            )
+            self.progress_info_label.show()
 
         if not getattr(self, "_progress_active", False):
             self._progress_active = True
@@ -87,6 +98,7 @@ def update_progress(self, current: int, total: int, message: str = ""):
         self.progress_count_label.setText("0/0 (0%)")
         if hasattr(self, "progress_info_label"):
             self.progress_info_label.setText("")
+            self.progress_info_label.hide()
         _set_progress_state(self, "idle")
 
 
@@ -99,6 +111,7 @@ def reset_progress(self):
     self.progress_count_label.setText("0/0 (0%)")
     if hasattr(self, "progress_info_label"):
         self.progress_info_label.setText("")
+        self.progress_info_label.hide()
     _set_progress_state(self, "idle")
 
 
@@ -119,6 +132,9 @@ def on_translation_state_changed(self, is_translating: bool):
     file_list = getattr(self, "file_list", None)
     if file_list is not None and hasattr(file_list, "set_remove_enabled"):
         file_list.set_remove_enabled(not is_translating)
+    workspace = getattr(self, "file_workspace", None)
+    if workspace is not None:
+        workspace.tree.set_workspace_running(is_translating)
 
     if is_translating:
         self.start_button.setEnabled(False)
@@ -169,24 +185,15 @@ def sync_workflow_mode_from_config(self):
         config = self.config_service.get_config()
         self.workflow_mode_combo.blockSignals(True)
         try:
-            if config.cli.replace_translation:
-                self.workflow_mode_combo.setCurrentIndex(8)
-            elif config.cli.inpaint_only:
-                self.workflow_mode_combo.setCurrentIndex(7)
-            elif config.cli.upscale_only:
-                self.workflow_mode_combo.setCurrentIndex(6)
-            elif config.cli.colorize_only:
-                self.workflow_mode_combo.setCurrentIndex(5)
-            elif config.cli.load_text:
-                self.workflow_mode_combo.setCurrentIndex(4)
-            elif config.cli.translate_json_only:
-                self.workflow_mode_combo.setCurrentIndex(3)
-            elif config.cli.template:
-                self.workflow_mode_combo.setCurrentIndex(2)
-            elif config.cli.generate_and_export:
-                self.workflow_mode_combo.setCurrentIndex(1)
-            else:
-                self.workflow_mode_combo.setCurrentIndex(0)
+            index = next(
+                (
+                    index
+                    for index in range(len(WORKFLOW_MODES) - 1, 0, -1)
+                    if getattr(config.cli, WORKFLOW_MODES[index][0])
+                ),
+                0,
+            )
+            self.workflow_mode_combo.setCurrentIndex(index)
         finally:
             self.workflow_mode_combo.blockSignals(False)
         update_workflow_mode_description(self, self.workflow_mode_combo.currentIndex())
@@ -196,33 +203,12 @@ def sync_workflow_mode_from_config(self):
 
 def on_workflow_mode_changed(self, index: int):
     """处理翻译流程模式改变并持久化。"""
+    if not 0 <= index < len(WORKFLOW_MODES):
+        return
+
     config = self.config_service.get_config()
-
-    config.cli.load_text = False
-    config.cli.translate_json_only = False
-    config.cli.template = False
-    config.cli.generate_and_export = False
-    config.cli.colorize_only = False
-    config.cli.upscale_only = False
-    config.cli.inpaint_only = False
-    config.cli.replace_translation = False
-
-    if index == 1:
-        config.cli.generate_and_export = True
-    elif index == 2:
-        config.cli.template = True
-    elif index == 3:
-        config.cli.translate_json_only = True
-    elif index == 4:
-        config.cli.load_text = True
-    elif index == 5:
-        config.cli.colorize_only = True
-    elif index == 6:
-        config.cli.upscale_only = True
-    elif index == 7:
-        config.cli.inpaint_only = True
-    elif index == 8:
-        config.cli.replace_translation = True
+    for mode_index, (flag, _) in enumerate(WORKFLOW_MODES[1:], start=1):
+        setattr(config.cli, flag, mode_index == index)
 
     self.config_service.set_config(config)
     self.config_service.save_config_file()

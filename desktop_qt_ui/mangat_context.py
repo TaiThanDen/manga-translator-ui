@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from desktop_qt_ui import mangat_store
+from desktop_qt_ui.ui.mangat_i18n import language_name
 
 
 MEMORY_KINDS = {
@@ -34,7 +35,6 @@ ORIGINS = {
     "image_ocr": "Đã đối chiếu OCR",
     "image_candidate": "Chưa xác nhận bằng OCR",
 }
-LANGUAGES = {"vi": "Tiếng Việt", "VIN": "Tiếng Việt", "en": "Tiếng Anh", "ENG": "Tiếng Anh"}
 LOCAL_SOURCES = Path(__file__).resolve().parents[1] / "config" / "context-sources.local.json"
 
 
@@ -47,6 +47,7 @@ class LinkedNote:
     known_from: str
     target: str
     evidence: str
+    origin: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def source_label(chapter, page=None, language=None):
     return " · ".join(filter(None, (
         f"Chương {chapter}" if chapter else "",
         f"Trang {page}" if page else "",
-        LANGUAGES.get(language, language),
+        language_name(language),
     )))
 
 
@@ -133,7 +134,7 @@ def memory_entries(db, work, *, source=""):
         if source:
             linked = LinkedNote(work, source, row["id"], row["kind"], row["known_from"],
                                 row["target_language"] if "target_language" in columns else "",
-                                row["evidence"])
+                                row["evidence"], origin)
         entries.append(ContextEntry(
             ("linked" if source else "memory", row["id"]), "memory", kind, row["subject"], kind,
             location or "Ghi chú đã lưu", row["value"], citation,
@@ -244,7 +245,7 @@ def work_context(work):
         date = f"{row['created']} UTC" if row["created"] else ""
         entries.append(ContextEntry(("run", row["id"]), "runs", chapter, chapter,
                                     f"{len(notes)} mục", " · ".join(filter(None, (
-                                        LANGUAGES.get(row["target"], row["target"]), date,
+                                            language_name(row["target"]), date,
                                     ))), "\n\n".join(saved_notes) or
                                     "Lượt này không có mục ngữ cảnh để hiển thị."))
     return entries

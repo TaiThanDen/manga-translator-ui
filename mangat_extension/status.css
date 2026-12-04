@@ -304,6 +304,16 @@ select:disabled { color: var(--muted); }
 .job[data-state="failed"] .tag, .err { color: var(--bad); }
 .err { grid-column: 1 / -1; font-size: 12px; overflow-wrap: anywhere; }
 .job .retry { grid-column: 2; justify-self: end; }
+.download-status p { margin: 0; }
+.download-bar, #downloadBar {
+  display: block;
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+}
+#downloadBar { margin-top: 6px; }
+.job .download-bar { grid-column: 1 / -1; }
+.download-detail { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
 
 .settings-heading { display: flex; align-items: center; gap: 6px; margin: 0 0 12px -5px; }
 .settings-heading h2 { font-size: 20px; }

@@ -4,10 +4,9 @@ import re
 
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import QLibraryInfo, QLocale, Qt, QTimer, QTranslator, QUrl, pyqtSlot
-from PyQt6.QtGui import QAction, QDesktopServices
-from PyQt6.QtWidgets import QApplication
-from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import FluentWindow, NavigationItemPosition
+from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from qfluentwidgets import FluentWindow, MessageBox, NavigationDisplayMode, qrouter
 
 from app_logic import MainAppLogic
 from services import (
@@ -19,12 +18,16 @@ from services import (
 )
 from services.file_list_data_service import FileCatalogSnapshot, FileListDataService
 from theme_registry import THEME_OPTIONS
+from ui.frameless_resize import FramelessResizeMixin
 from ui.main_page.view import MainView
+from ui.qt_localization import VietnameseQtTranslator
 from ui.secondary_pages.themed_message_box import show_error_dialog
+from ui.sidebar_icon import SidebarIcon
+from ui.widgets.motion_curves import motion_enabled, spring_curve
 from utils.app_version import format_app_title, get_app_version
 
 
-class MainWindow(FluentWindow):
+class MainWindow(FramelessResizeMixin, FluentWindow):
     """
     应用主窗口。
     负责承载所有UI组件、侧边导航、页面切换等。
@@ -34,13 +37,18 @@ class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
 
+        self.restart_requested = False
         self.logger = get_logger(__name__)
         self.i18n = get_i18n_manager()
         self.app_version = get_app_version()
         self._qt_translator = None
+        self._native_dialogs_disabled = QApplication.testAttribute(
+            Qt.ApplicationAttribute.AA_DontUseNativeDialogs
+        )
         self._apply_qt_translator(
             self.i18n.get_current_locale() if self.i18n else "en_US"
         )
+        self._refresh_navigation_controls()
 
         self._update_window_title()
         self.resize(1300, 800)  # 设置默认窗口大小（增加20像素）
@@ -57,8 +65,11 @@ class MainWindow(FluentWindow):
 
         # 侧边栏：默认收起（48px 窄图标条），悬停显示提示，点汉堡按钮展开
         self.navigationInterface.setExpandWidth(200)
+        sidebar = self.navigationInterface.panel
+        sidebar.expandAni.setDuration(360 if motion_enabled(sidebar) else 0)
+        sidebar.expandAni.setEasingCurve(spring_curve(260, 24, 360))
         self.navigationInterface.setUpdateIndicatorPosOnCollapseFinished(True)
-        self.navigationInterface.setReturnButtonVisible(False)
+        self.navigationInterface.setReturnButtonVisible(True)
 
         # 顶部标题栏压窄：默认 48 → 36，内容区上边距同步收紧
         self.titleBar.setFixedHeight(36)
@@ -81,6 +92,24 @@ class MainWindow(FluentWindow):
         if self.i18n:
             return self.i18n.translate(key, **kwargs)
         return key
+
+    def show_first_run_device_settings(self):
+        if not self.config_service.first_run_settings_applied:
+            return
+        self.config_service.first_run_settings_applied = False
+        config = self.config_service.get_config()
+        content = self._t(
+            "first_run_device_settings_body",
+            device="GPU" if config.cli.use_gpu else "CPU",
+            detection=config.detector.detection_size,
+            inpainting=config.inpainter.inpainting_size,
+            batch=config.cli.batch_size,
+        )
+        dialog = MessageBox(self._t("first_run_device_settings_title"), content, self)
+        dialog.yesButton.setText(self._t("first_run_device_settings_open"))
+        dialog.cancelButton.setText(self._t("first_run_device_settings_close"))
+        if dialog.exec():
+            self._switch_main_page("settings")
 
     def _update_window_title(self):
         """Keep the product name stable across interface languages."""
@@ -133,67 +162,103 @@ class MainWindow(FluentWindow):
 
         self.stacked_widget = self.stackedWidget
         self._main_navigation_items = {}
-        self._register_main_interfaces()
-        from desktop_qt_ui.ui.mangat_library import Library
+        from desktop_qt_ui.ui.mangat_library import BACK_KEYS, Library
         self.mangat_library = Library(self)
         self.main_view.library_location.attach_library(self.mangat_library)
-        self.addSubInterface(self.mangat_library, FIF.LIBRARY, "Thư viện MangaT")
+        self.addSubInterface(self.mangat_library, SidebarIcon.LIBRARY, "Thư viện MangaT")
         self._ensure_editor_initialized()
+        self._register_main_interfaces()
         self.stacked_widget.currentChanged.connect(self._on_fluent_page_changed)
+        self._setup_back_navigation(BACK_KEYS)
+
+    def _setup_back_navigation(self, keys):
+        back_button = self.navigationInterface.panel.returnButton
+        back_button.clicked.disconnect(qrouter.pop)
+        back_button.clicked.connect(self._go_back)
+        self.back_shortcut = QShortcut(self)
+        self.back_shortcut.setKeys([QKeySequence(key) for key in keys])
+        self.back_shortcut.setAutoRepeat(False)
+        self.back_shortcut.activated.connect(self._go_back)
+        qrouter.emptyChanged.connect(self._update_back_availability)
+        self.stacked_widget.currentChanged.connect(self._update_back_availability)
+        self.mangat_library.tabs.currentChanged.connect(self._update_back_availability)
+        self.mangat_library.catalog_pages.currentChanged.connect(self._update_back_availability)
+        self._update_back_availability()
+
+    def _update_back_availability(self, *_):
+        local_back = (self.stacked_widget.currentWidget() is self.mangat_library
+                      and self.mangat_library.can_go_back())
+        enabled = local_back or bool(qrouter.history)
+        self.navigationInterface.panel.returnButton.setEnabled(enabled)
+        self.back_shortcut.setEnabled(enabled)
+
+    def _go_back(self):
+        if self.stacked_widget.currentWidget() is self.mangat_library and self.mangat_library.go_back():
+            return
+        qrouter.pop()
 
     def _register_main_interfaces(self):
         pages = [
             (
                 "translation",
                 self.main_view.translation_interface,
-                FIF.HOME,
+                SidebarIcon.TRANSLATION,
                 self._t("Translation Interface"),
             ),
             (
-                "settings",
-                self.main_view.settings_page,
-                FIF.SETTING,
-                self._t("Settings"),
+                "editor",
+                self.editor_view,
+                SidebarIcon.EDITOR,
+                self._t("Editor View"),
             ),
-            ("env", self.main_view.env_page, FIF.CONNECT, self._t("API Management")),
+            (
+                "batch_edit",
+                self.main_view.batch_edit_page,
+                SidebarIcon.BATCH,
+                self._t("Batch Management"),
+            ),
             (
                 "prompts",
                 self.main_view.prompt_page,
-                FIF.DOCUMENT,
+                SidebarIcon.PROMPTS,
                 self._t("Prompt Management"),
             ),
             (
                 "replacements",
                 self.main_view.replacements_page,
-                FIF.EDIT,
+                SidebarIcon.REPLACE,
                 self._t("Replacement Rules"),
             ),
             (
                 "rich_text_rules",
                 self.main_view.rich_text_rules_page,
-                FIF.FONT,
+                SidebarIcon.FORMAT,
                 self._t("Rich Text Rules"),
             ),
             (
-                "batch_edit",
-                self.main_view.batch_edit_page,
-                FIF.LIBRARY,
-                self._t("Batch Management"),
+                "settings",
+                self.main_view.settings_page,
+                SidebarIcon.SETTINGS,
+                self._t("Settings"),
             ),
+            ("env", self.main_view.env_page, SidebarIcon.API, self._t("API Management")),
             (
                 "about",
                 self.main_view.about_page,
-                FIF.INFO,
+                SidebarIcon.ABOUT,
                 self._t("About Application"),
             ),
         ]
         for key, page, icon, text in pages:
-            page.setObjectName(f"main_{key}_page")
+            if key != "editor":
+                page.setObjectName(f"main_{key}_page")
             self._main_navigation_items[key] = self.addSubInterface(page, icon, text)
 
         self._main_pages_by_widget = {page: key for key, page, _icon, _text in pages}
         self.main_view.set_navigation_switcher(self._switch_main_page)
-        self.switchTo(self.main_view.translation_interface)
+        translation = self.main_view.translation_interface
+        qrouter.setDefaultRouteKey(self.stacked_widget, translation.objectName())
+        self.switchTo(translation)
 
     def _switch_main_page(self, page_key: str):
         page = (
@@ -284,12 +349,6 @@ class MainWindow(FluentWindow):
             self,
         )
         self.editor_view.setObjectName("editor_page")
-        self._main_navigation_items["editor"] = self.addSubInterface(
-            self.editor_view,
-            FIF.EDIT,
-            self._t("Editor View"),
-            position=NavigationItemPosition.BOTTOM,
-        )
 
         self.app_logic.config_loaded.connect(
             self.editor_view.property_panel.repopulate_options
@@ -442,6 +501,9 @@ class MainWindow(FluentWindow):
         )
         self.app_logic.warning_dialog_requested.connect(
             self._show_warning_dialog, type=Qt.ConnectionType.QueuedConnection
+        )
+        self.app_logic.translation_restart_requested.connect(
+            self._offer_translation_restart, type=Qt.ConnectionType.QueuedConnection
         )
         self.config_service.write_failed.connect(
             self._show_config_write_failed,
@@ -639,6 +701,7 @@ class MainWindow(FluentWindow):
             self.config_service.save_config_file()
 
             # 刷新UI文本
+            self.main_view.set_parameters(config.model_dump())
             self._refresh_ui_texts()
             self.logger.info(f"Language switched to: {locale_code}")
 
@@ -652,6 +715,17 @@ class MainWindow(FluentWindow):
             app.removeTranslator(self._qt_translator)
             self._qt_translator.deleteLater()
             self._qt_translator = None
+
+        QApplication.setAttribute(
+            Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
+            self._native_dialogs_disabled or locale_code == "vi_VN",
+        )
+        if locale_code == "vi_VN":
+            catalog = self.i18n.translations.get(locale_code, {}) if self.i18n else {}
+            translator = VietnameseQtTranslator(catalog, self)
+            if app.installTranslator(translator):
+                self._qt_translator = translator
+            return
 
         translator = QTranslator(self)
         qt_translations_dir = QLibraryInfo.path(
@@ -674,6 +748,7 @@ class MainWindow(FluentWindow):
 
     def _refresh_ui_texts(self):
         """刷新UI文本"""
+        self._refresh_navigation_controls()
         self._update_window_title()
         self._refresh_action_texts()
 
@@ -838,6 +913,18 @@ class MainWindow(FluentWindow):
         except Exception as e:
             self.logger.error(f"_show_error_dialog error: {e}", exc_info=True)
 
+    @pyqtSlot()
+    def _offer_translation_restart(self):
+        dialog = MessageBox(self._t("translation_restart_title"), self._t("translation_restart_prompt"), self)
+        dialog.yesButton.setText(self._t("translation_restart_now"))
+        dialog.cancelButton.setText(self._t("translation_restart_later"))
+        if not dialog.exec():
+            return
+        if self.mangat_library.location_busy():
+            QMessageBox.information(self, self._t("translation_restart_title"), self._t("translation_restart_busy"))
+            return
+        self.restart_requested = self.close()
+
     def _resolve_log_folder_from_message(self, message: str) -> str:
         match = re.search(r"日志文件[：:]\s*(.+)", str(message or ""))
         if match:
@@ -954,6 +1041,14 @@ class MainWindow(FluentWindow):
 
             traceback.print_exc()
 
+    def _refresh_navigation_controls(self):
+        panel = self.navigationInterface.panel
+        expanded = panel.displayMode in (NavigationDisplayMode.EXPAND, NavigationDisplayMode.MENU)
+        panel.menuButton.setToolTip(panel.tr("Close Navigation" if expanded else "Open Navigation"))
+        back = panel.tr("Back")
+        panel.returnButton.setAccessibleName(back)
+        panel.returnButton.setToolTip(f"{back} · Alt+←")
+
     def _refresh_navigation_texts(self):
         nav_labels = {
             "translation": self._t("Translation Interface"),
@@ -990,9 +1085,9 @@ class MainWindow(FluentWindow):
 
             reply = show_error_dialog(
                 self,
-                "后台任务尚未完成",
+                self._t("Background tasks are still running"),
                 "",
-                f"还有 {unfinished_exports} 个保存或导出任务正在处理。\n\n等待全部任务完成后退出？",
+                self._t("{count} save or export tasks are still running.\n\nWait for them to finish before closing?", count=unfinished_exports),
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.Yes,

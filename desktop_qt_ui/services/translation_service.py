@@ -93,6 +93,7 @@ class TranslationService:
             'VIN': self._t('lang_VIN'),
             'ARA': self._t('lang_ARA'),
             'PER': self._t('lang_PER'),
+            'CNR': self._t('lang_CNR'),
             'SRP': self._t('lang_SRP'),
             'HRV': self._t('lang_HRV'),
             'THA': self._t('lang_THA'),

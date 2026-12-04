@@ -10,8 +10,9 @@ from PyQt6.QtWidgets import (
     QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
-from qfluentwidgets import FluentIcon, PushButton, SearchLineEdit, SegmentedWidget, isDarkTheme
+from qfluentwidgets import FluentIcon, PushButton, SearchLineEdit, isDarkTheme
 
+from ui.widgets.motion_widgets import SegmentedWidget
 from desktop_qt_ui.mangat_context import KIND_NAMES, MEMORY_KINDS, SECTIONS
 from desktop_qt_ui.ui.mangat_folder_tile import FolderTile
 
@@ -69,6 +70,7 @@ class ContextView(QFrame):
     source_requested = pyqtSignal(str, int)
     retry_requested = pyqtSignal()
     library_requested = pyqtSignal()
+    back_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -138,16 +140,25 @@ class ContextView(QFrame):
         layout = QVBoxLayout(main)
         layout.setContentsMargins(20, 14, 20, 16)
         layout.setSpacing(10)
+        self.back_button = PushButton()
+        self.back_button.setObjectName("contextBack")
+        self.back_button.setIconSize(QSize(16, 16))
+        self.back_button.setMinimumWidth(40)
+        self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_button.clicked.connect(self.back_requested.emit)
+        self.back_to_reader = False
         self.breadcrumb = plain_label("", "contextBreadcrumb")
         self.breadcrumb.setWordWrap(True)
-        self.breadcrumb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.breadcrumb.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         route = QHBoxLayout()
         self.home = QToolButton(text="‹", objectName="contextAdd")
         self.home.setAccessibleName("Về tất cả ngữ cảnh")
         self.home.setToolTip("Về tất cả ngữ cảnh")
         self.home.clicked.connect(lambda: self.select_scope(ROOT_SCOPE))
+        route.addWidget(self.back_button)
         route.addWidget(self.home)
-        route.addWidget(self.breadcrumb, 1)
+        route.addWidget(self.breadcrumb)
+        route.addStretch()
         layout.addLayout(route)
         self.folder_heading = plain_label("Thư mục", "contextHeading")
         layout.addWidget(self.folder_heading)
@@ -216,7 +227,7 @@ class ContextView(QFrame):
         detail_layout.addWidget(self.detail_text, 1)
         actions = QHBoxLayout()
         self.open_source = PushButton("Mở trang nguồn")
-        self.open_source.setToolTip("Mở trong Reader nếu đã tải, hoặc mở trên MangaDex")
+        self.open_source.setToolTip("Mở trong trình đọc nếu đã tải, hoặc mở trên MangaDex")
         self.open_source.clicked.connect(self.open_current_source)
         actions.addWidget(self.open_source)
         self.edit = PushButton("Chỉnh sửa")
@@ -236,10 +247,16 @@ class ContextView(QFrame):
         splitter.setSizes([252, 900])
         self.apply_theme()
 
-    def set_work(self, work, title, entries, *, can_retry=False, linked_path=None, link_error=""):
+    def set_work(self, work, title, entries, *, can_retry=False, linked_path=None, link_error="",
+                 back_to_reader=False, series_back="Về danh sách truyện"):
         same_work = self.work == work
         self.work = work
         self.work_title = title
+        self.back_to_reader = back_to_reader
+        destination = "Quay lại chương đang đọc" if back_to_reader else series_back
+        self.back_button.setText((title if back_to_reader else destination).replace("&", "&&"))
+        self.back_button.setAccessibleName(f"{destination} · {title}" if back_to_reader else destination)
+        self.back_button.setToolTip(f"{destination} · Alt+←")
         self.entries = entries
         self.linked_path = linked_path
         self.add_button.setEnabled(bool(work))
@@ -375,10 +392,12 @@ class ContextView(QFrame):
                 (not section or entry.section == section) and (not group or entry.group == group))
             and matches_search(entry, query, page_terms)
         ]
+        title = self.work_title or "Chọn một bộ truyện trong tab Truyện"
         self.breadcrumb.setText("  /  ".join(filter(None, (
-            self.work_title or "Chọn một bộ truyện trong tab Truyện",
+            title if not self.back_to_reader else "",
             "Nhãn" if section == TAG_SCOPE else SECTIONS[section][0] if section else "", group,
         ))))
+        self.breadcrumb.setVisible(bool(self.breadcrumb.text()))
         self.home.setVisible(self.scope != ROOT_SCOPE)
         self.result_count.setText(f"{len(self.visible_entries)} mục" if self.work else "")
         self.table.blockSignals(True)
@@ -460,6 +479,7 @@ class ContextView(QFrame):
             self.source_requested.emit(entry.paired_release, entry.paired_page)
 
     def apply_theme(self):
+        self.back_button.setIcon(FluentIcon.LEFT_ARROW.icon())
         dark = isDarkTheme()
         surface, canvas = ("#24272b", "#202226") if dark else ("#ffffff", "#f7f8f9")
         ink, muted = ("#f0f2f4", "#bcc1c7") if dark else ("#22262c", "#616871")
@@ -481,6 +501,10 @@ class ContextView(QFrame):
             #contextSidebarTitle {{ font-size: 14px; font-weight: 600; }}
             #contextMuted, #contextBreadcrumb, #contextEmpty {{ color: {muted}; }}
             #contextBreadcrumb {{ padding: 8px 0; border-bottom: 1px solid {border}; font-size: 13px; }}
+            #contextBack {{ color: {ink}; background: transparent; border: 1px solid transparent;
+                                  border-radius: 4px; padding: 6px 8px 6px 32px; font-size: 13px; }}
+            #contextBack:hover {{ background: {hover}; }}
+            #contextBack:focus {{ border-color: {accent}; }}
             #contextEmpty {{ padding: 12px; background: {surface}; border: 1px solid {border}; border-radius: 5px; }}
             #contextAdd {{ color: {ink}; border: 0; border-radius: 4px; min-width: 27px; min-height: 27px; font-size: 18px; }}
             #contextAdd:hover {{ background: {hover}; }}

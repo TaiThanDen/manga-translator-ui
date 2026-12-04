@@ -7,8 +7,8 @@ import sys
 from typing import Any, Callable, Dict, List, Optional
 
 import yaml
-from PyQt6.QtCore import QItemSelectionModel, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QFontDatabase, QSyntaxHighlighter, QTextCharFormat
+from PyQt6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPalette, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
@@ -21,16 +21,22 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     FluentIcon as FIF,
+    FlowLayout,
     LineEdit as FluentLineEdit,
     PlainTextEdit,
     PopUpAniStackedWidget,
+    PrimaryPushButton,
     PushButton,
-    SegmentedWidget,
     SimpleCardWidget,
     TableWidget,
+    Theme,
     ToolButton,
+    setCustomStyleSheet,
 )
+from ui.widgets.motion_widgets import UnderlinePivot
+from ui.widgets.wheel_filter import TopLevelComboBox
 from ui.secondary_pages.themed_message_box import themed_question, themed_warning
+from ui.theme import rule_editor_accent
 
 
 def _fixed_width_font(size: int = 11) -> QFont:
@@ -86,6 +92,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
     data_changed = pyqtSignal()
     _AUTOSAVE_DELAY_MS = 600
+    _COMPACT_NAV_WIDTH = 680
     COL_ENABLED, COL_PATTERN, COL_MIDDLE, COL_REGEX, COL_COMMENT = range(5)
     COL_COUNT = 5
     _YES, _NO = "✓", "✗"
@@ -108,6 +115,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
     def __init__(self, t_func: Optional[Callable] = None, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.setProperty("mangatRuleEditor", True)
         self._t = t_func or (lambda value, **kwargs: value.format(**kwargs) if kwargs else value)
         self._file_path = self._get_file_path()
         self._modified = False
@@ -120,6 +128,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._timer.timeout.connect(self._on_auto_save_timeout)
 
         self._setup_ui()
+        self._apply_rule_palette()
         self._init_backward_compatibility_aliases()
         self._load_data()
 
@@ -189,17 +198,22 @@ class BaseYamlRuleEditorPanel(CardWidget):
     # ─── UI 构建 ───
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        self.workspace = QWidget(self)
+        root.addWidget(self.workspace)
+        layout = QVBoxLayout(self.workspace)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         # 1. 顶部工具栏
-        toolbar = SimpleCardWidget(self)
-        toolbar_layout = QHBoxLayout(toolbar)
+        toolbar = SimpleCardWidget(self.workspace)
+        toolbar_layout = FlowLayout(toolbar, isTight=True)
         toolbar_layout.setContentsMargins(10, 8, 10, 8)
-        toolbar_layout.setSpacing(8)
+        toolbar_layout.setHorizontalSpacing(6)
+        toolbar_layout.setVerticalSpacing(6)
 
-        self.add_button = PushButton(self._t("Add Rule"), icon=FIF.ADD)
+        self.add_button = PrimaryPushButton(self._t("Add Rule"), icon=FIF.ADD.icon(Theme.DARK))
         self.delete_button = PushButton(self._t("Delete"), icon=FIF.DELETE)
         self.up_button = ToolButton(FIF.UP, self)
         self.up_button.setToolTip(self._t("Move Up"))
@@ -208,11 +222,10 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
         self.select_all_button = PushButton(self._t("Select All"), icon=FIF.CHECKBOX)
 
-        toolbar_layout.addWidget(self.add_button)
-        toolbar_layout.addWidget(self.delete_button)
+        toolbar_layout.addWidget(self.select_all_button)
         toolbar_layout.addWidget(self.up_button)
         toolbar_layout.addWidget(self.down_button)
-        toolbar_layout.addWidget(self.select_all_button)
+        toolbar_layout.addWidget(self.delete_button)
 
         self._init_extra_toolbar_buttons_before_toggles(toolbar_layout)
 
@@ -223,10 +236,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
         self._init_extra_toolbar_buttons_after_toggles(toolbar_layout)
 
-        toolbar_layout.addStretch()
         self.restore_button = PushButton(self._t("Restore Default"), icon=FIF.SYNC)
-        toolbar_layout.addWidget(self.restore_button)
-        layout.addWidget(toolbar)
         self._toolbar = toolbar
 
         # 2. 搜索过滤栏
@@ -235,19 +245,33 @@ class BaseYamlRuleEditorPanel(CardWidget):
         filter_layout.setContentsMargins(10, 8, 10, 8)
         filter_layout.setSpacing(8)
 
-        self.filter_label = CaptionLabel(self._t("Filter:"))
+        self.filter_label = CaptionLabel(self._t("Filter:"), filter_card)
+        self.filter_label.hide()
         self.search = FluentLineEdit()
+        self.search.setAccessibleName(self.filter_label.text())
         self.search.setPlaceholderText(self._get_filter_placeholder())
         self.search.setClearButtonEnabled(True)
 
-        filter_layout.addWidget(self.filter_label)
+        filter_layout.addWidget(self.add_button)
         filter_layout.addWidget(self.search, 1)
         self._init_extra_filter_widgets(filter_layout)
+        filter_layout.addWidget(self.restore_button)
         layout.addWidget(filter_card)
         self.filter_card = filter_card
 
         # 3. 双模式切换容器
-        self.mode_segment = SegmentedWidget(self)
+        nav = QHBoxLayout()
+        nav.setContentsMargins(10, 0, 10, 0)
+        nav.setSpacing(8)
+        self.group_segment = UnderlinePivot(self.workspace)
+        self.group_combo = TopLevelComboBox(self.workspace)
+        self.group_combo.setAccessibleName(self._t("Rule Group"))
+        self.yaml_button = PushButton(self._t("Edit YAML"), icon=FIF.CODE)
+        nav.addWidget(self.group_segment)
+        nav.addWidget(self.group_combo)
+        nav.addStretch()
+        nav.addWidget(self.yaml_button)
+        layout.addLayout(nav)
         self.mode_stack = PopUpAniStackedWidget(self)
         self._mode_pages: Dict[str, QWidget] = {}
 
@@ -257,7 +281,6 @@ class BaseYamlRuleEditorPanel(CardWidget):
         table_layout.setContentsMargins(10, 10, 10, 10)
         table_layout.setSpacing(8)
 
-        self.group_segment = SegmentedWidget(table_container)
         self.group_stack = PopUpAniStackedWidget(table_container)
         self.tables: Dict[str, TableWidget] = {}
 
@@ -267,12 +290,14 @@ class BaseYamlRuleEditorPanel(CardWidget):
             self.group_stack.addWidget(table)
             self.group_segment.addItem(
                 group_key,
-                self._t(group_label),
+                self._t("Common Rule Group" if group_key == "common" else group_label),
                 onClick=lambda checked=False, k=group_key: self._set_group(k),
-            )
+            ).setToolTip(self._t(group_label))
+            self.group_combo.addItem(self._t(group_label), userData=group_key)
 
-        table_layout.addWidget(self.group_segment)
+        table_layout.addWidget(toolbar)
         table_layout.addWidget(self.group_stack, 1)
+        self._init_table_footer(table_layout)
         self.mode_stack.addWidget(table_container)
         self._mode_pages["table_view"] = table_container
 
@@ -287,6 +312,8 @@ class BaseYamlRuleEditorPanel(CardWidget):
         )
         self.raw_hint.setWordWrap(True)
         self.raw_editor = PlainTextEdit()
+        # The Fluent overlay paints the application's accent directly.
+        self.raw_editor.layer.hide()
         self.raw_editor.setFont(_fixed_width_font(10))
         self.raw_editor.setLineWrapMode(PlainTextEdit.LineWrapMode.NoWrap)
         self.highlighter = YamlHighlighter(self.raw_editor.document())
@@ -296,17 +323,6 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self.mode_stack.addWidget(raw_container)
         self._mode_pages["raw_edit"] = raw_container
 
-        self.mode_segment.addItem(
-            "table_view",
-            self._t("Table View"),
-            onClick=lambda checked=False: self._set_mode("table_view"),
-        )
-        self.mode_segment.addItem(
-            "raw_edit",
-            self._t("Raw Edit"),
-            onClick=lambda checked=False: self._set_mode("raw_edit"),
-        )
-        layout.addWidget(self.mode_segment)
         layout.addWidget(self.mode_stack, 1)
 
         # 4. 底部状态栏
@@ -315,7 +331,12 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
         self._set_group("common")
         self._show_mode_page("table_view")
-        self.mode_segment.setCurrentItem("table_view")
+        self.group_combo.currentIndexChanged.connect(
+            lambda index: self._set_group(self.group_combo.itemData(index)) if index >= 0 else None
+        )
+        self.yaml_button.clicked.connect(
+            lambda: self._set_mode("table_view" if self._raw_mode else "raw_edit")
+        )
 
         # 信号连接
         self.add_button.clicked.connect(self._on_add_rule)
@@ -328,6 +349,9 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self.restore_button.clicked.connect(self._on_restore_default)
         self.search.textChanged.connect(self._on_search_changed)
         self.raw_editor.textChanged.connect(self._on_raw_changed)
+
+    def _init_table_footer(self, layout: QVBoxLayout) -> None:
+        pass
 
     def _init_backward_compatibility_aliases(self) -> None:
         """为保持历史调用/访问兼容提供的属性别名"""
@@ -346,7 +370,6 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._status_label = self.status
         self._auto_save_timer = self._timer
         self._filter_row = self.filter_card
-        self._mode_segmented = self.mode_segment
         self._mode_stack = self.mode_stack
         self._group_segmented = self.group_segment
         self._group_stack = self.group_stack
@@ -366,7 +389,12 @@ class BaseYamlRuleEditorPanel(CardWidget):
         header.setSectionResizeMode(self.COL_REGEX, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(self.COL_COMMENT, QHeaderView.ResizeMode.Stretch)
         table.setColumnWidth(self.COL_ENABLED, 55)
-        table.setColumnWidth(self.COL_REGEX, 55)
+        table.setColumnWidth(self.COL_REGEX, 66)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setSectionsMovable(True)
+        table.verticalHeader().sectionMoved.connect(
+            lambda row, old, new: self._on_row_dragged(table, row, old, new)
+        )
 
         table.cellChanged.connect(self._on_cell_changed)
         table.cellDoubleClicked.connect(self._handle_cell_double_clicked)
@@ -385,6 +413,8 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._current_group = group_key
         self.group_stack.setCurrentWidget(self.tables[group_key])
         self.group_segment.setCurrentItem(group_key)
+        with QSignalBlocker(self.group_combo):
+            self.group_combo.setCurrentIndex(self.group_combo.findData(group_key))
         self._apply_filter(self._current_table(), self.search.text())
         self._on_selection_changed()
 
@@ -392,6 +422,20 @@ class BaseYamlRuleEditorPanel(CardWidget):
         page = self._mode_pages.get(mode_key)
         if page:
             self.mode_stack.setCurrentWidget(page)
+            self._sync_rule_navigation()
+
+    def _sync_rule_navigation(self) -> None:
+        compact = self.width() < self._COMPACT_NAV_WIDTH
+        self.group_segment.setVisible(not self._raw_mode and not compact)
+        self.group_combo.setVisible(not self._raw_mode and compact)
+        label = self._t("Back to Table" if self._raw_mode else "Edit YAML")
+        if label != self.yaml_button.text():
+            self.yaml_button.setText(label)
+            self.yaml_button.setIcon(FIF.RETURN if self._raw_mode else FIF.CODE)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_rule_navigation()
 
     def _is_raw_mode(self) -> bool:
         return self._raw_mode
@@ -407,13 +451,13 @@ class BaseYamlRuleEditorPanel(CardWidget):
             self.toggle_regex_button,
         ):
             btn.setEnabled(enabled)
-        self.filter_card.setVisible(enabled)
+        self.add_button.setVisible(enabled)
+        self.search.setVisible(enabled)
 
     def _set_mode(self, route_key: str) -> None:
         raw = (route_key in ("raw_edit", "raw", True))
         target_route = "raw_edit" if raw else "table_view"
         if target_route == self._mode_route:
-            self.mode_segment.setCurrentItem(target_route)
             return
 
         if raw:
@@ -432,8 +476,8 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._raw_mode = True
         self._mode_route = "raw_edit"
         self._show_mode_page("raw_edit")
-        self.mode_segment.setCurrentItem("raw_edit")
         self._set_table_controls_enabled(False)
+        self.raw_editor.setFocus()
         self._update_status()
 
     def _enter_table_mode(self) -> None:
@@ -449,7 +493,6 @@ class BaseYamlRuleEditorPanel(CardWidget):
                 self._t("Parse Error"),
                 self._t("YAML syntax error, cannot switch to table view.") + f"\n\n{exc}",
             )
-            self.mode_segment.setCurrentItem("raw_edit")
             self._show_mode_page("raw_edit")
             self._mode_route = "raw_edit"
             self._set_table_controls_enabled(False)
@@ -464,10 +507,10 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._raw_mode = False
         self._mode_route = "table_view"
         self._show_mode_page("table_view")
-        self.mode_segment.setCurrentItem("table_view")
         self._set_table_controls_enabled(True)
+        self.yaml_button.setFocus()
         self._apply_filter(self._current_table(), self.search.text())
-        self._update_status()
+        self._on_selection_changed()
 
     # ─── 数据存取与同步 ───
 
@@ -490,7 +533,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
         self._timer.stop()
         self._modified = False
-        self._update_status()
+        self._on_selection_changed()
 
     def _populate_tables_from_dict(self, data: dict) -> None:
         for group_key, table in self.tables.items():
@@ -585,6 +628,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
         rows = self._get_selected_rows()
         table = self._current_table()
         visible_rows = [r for r in range(table.rowCount()) if not table.isRowHidden(r)]
+        self._update_row_actions(table, rows, visible_rows)
 
         if visible_rows and set(visible_rows).issubset(set(rows)):
             self.select_all_button.setText(self._t("Deselect All"))
@@ -621,6 +665,15 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
         self._on_selection_changed_extra(rows)
         self._update_status()
+
+    def _update_row_actions(self, table, rows, visible_rows):
+        can_move = not self.search.text().strip() and not self._raw_mode
+        current = table.currentRow()
+        self.up_button.setEnabled(can_move and current in rows and current > 0)
+        self.down_button.setEnabled(can_move and current in rows and current < table.rowCount() - 1)
+        self.select_all_button.setEnabled(bool(visible_rows))
+        for action in (self.delete_button, self.toggle_enabled_button, self.toggle_regex_button):
+            action.setVisible(bool(rows))
 
     def _on_select_all(self) -> None:
         """切换全部选中 / 取消全选（只作用于当前可见行）"""
@@ -685,30 +738,31 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self._on_selection_changed()
 
     def _on_move_rule(self, delta: int) -> None:
-        if self._raw_mode:
-            return
         table = self._current_table()
-        row = table.currentRow()
-        target = row + delta
-        if row < 0 or target < 0 or target >= table.rowCount():
+        self._move_row(table, table.currentRow(), table.currentRow() + delta)
+
+    def _on_row_dragged(self, table, row: int, old: int, new: int) -> None:
+        # Keep visual positions equal to data order so YAML and row numbers agree.
+        header = table.verticalHeader()
+        with QSignalBlocker(header):
+            header.moveSection(new, old)
+        self._move_row(table, row, new)
+
+    def _move_row(self, table, row: int, target: int) -> None:
+        if (self._raw_mode or self.search.text().strip() or table is not self._current_table()
+                or row == target or not 0 <= row < table.rowCount()
+                or not 0 <= target < table.rowCount()):
             return
-
-        data_row = self._extract_row_data(table, row)
-        data_target = self._extract_row_data(table, target)
-        if data_row is None or data_target is None:
+        rule = self._extract_row_data(table, row)
+        if rule is None:
             return
-
-        table.blockSignals(True)
-        table.removeRow(max(row, target))
-        table.removeRow(min(row, target))
-        low = min(row, target)
-        ordered = (data_row, data_target) if row < target else (data_target, data_row)
-        self._insert_rule_to_table(table, ordered[1], low)
-        self._insert_rule_to_table(table, ordered[0], low + 1)
-        table.blockSignals(False)
-
+        with QSignalBlocker(table), QSignalBlocker(table.verticalHeader()):
+            table.removeRow(row)
+            self._insert_rule_to_table(table, rule, target)
+        table.setCurrentCell(target, self.COL_PATTERN)
         table.selectRow(target)
         self._mark_modified()
+        self._on_selection_changed()
 
     def _on_toggle_enabled(self) -> None:
         if self._raw_mode:
@@ -778,6 +832,9 @@ class BaseYamlRuleEditorPanel(CardWidget):
 
     def _apply_filter(self, table: TableWidget, query: str) -> None:
         q = (query or "").strip().lower()
+        header = table.verticalHeader()
+        header.setSectionsMovable(not q)
+        header.setToolTip(self._t("Clear the filter to reorder" if q else "Drag a row number to reorder"))
         for r in range(table.rowCount()):
             if not q:
                 table.setRowHidden(r, False)
@@ -823,7 +880,7 @@ class BaseYamlRuleEditorPanel(CardWidget):
         modified_mark = " ●" if self._modified else ""
         mode = self._t("Raw Edit") if self._raw_mode else self._t("Table View")
         self.status.setText(
-            f"{group_key}: {enabled}/{total} {self._t('enabled')}{selected_info}{modified_mark}  [{mode}]"
+            f"{self._t(dict(self.GROUPS)[group_key])} · {enabled}/{total} {self._t('enabled')}{selected_info}{modified_mark}  [{mode}]"
         )
 
     # ─── 公共接口 ───
@@ -833,7 +890,29 @@ class BaseYamlRuleEditorPanel(CardWidget):
             self._load_data()
             self._apply_filter(self._current_table(), self.search.text())
 
+    def _apply_rule_palette(self) -> None:
+        accent = rule_editor_accent()
+        selection_text = "#222022" if accent.lightnessF() > 0.5 else "#ffffff"
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Highlight, accent)
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(selection_text))
+        self.setPalette(palette)
+        self.search.setCustomFocusedBorderColor(accent, accent)
+        editor_style = f"""
+            QLineEdit, QPlainTextEdit {{
+                selection-background-color: {accent.name()};
+                selection-color: {selection_text};
+            }}
+            QPlainTextEdit:focus {{ border-bottom: 2px solid {accent.name()}; }}
+        """
+        for editor in (self.search, self.raw_editor):
+            setCustomStyleSheet(editor, editor_style, editor_style)
+        self.group_segment.setIndicatorColor(accent, accent)
+        for table in self.tables.values():
+            table.setCheckedColor(accent, accent)
+
     def apply_theme(self) -> None:
+        self._apply_rule_palette()
         if hasattr(self, "highlighter"):
             self.highlighter.rehighlight()
         self._apply_theme_extra()
@@ -846,18 +925,21 @@ class BaseYamlRuleEditorPanel(CardWidget):
         self.down_button.setToolTip(self._t("Move Down"))
         self.restore_button.setText(self._t("Restore Default"))
         self.filter_label.setText(self._t("Filter:"))
+        self.search.setAccessibleName(self.filter_label.text())
         self.search.setPlaceholderText(self._get_filter_placeholder())
         self.raw_hint.setText(
             self._t("Edit raw YAML content directly. Changes are saved automatically.")
         )
-        self.mode_segment.setItemText("table_view", self._t("Table View"))
-        self.mode_segment.setItemText("raw_edit", self._t("Raw Edit"))
-        self.mode_segment.setCurrentItem("raw_edit" if self._raw_mode else "table_view")
-        for key, label in self.GROUPS:
-            self.group_segment.setItemText(key, self._t(label))
+        self._sync_rule_navigation()
+        self.group_combo.setAccessibleName(self._t("Rule Group"))
+        for index, (key, label) in enumerate(self.GROUPS):
+            self.group_segment.setItemText(key, self._t("Common Rule Group" if key == "common" else label))
+            self.group_segment.widget(key).setToolTip(self._t(label))
+            self.group_combo.setItemText(index, self._t(label))
         header_labels = self._get_header_labels()
         for table in self.tables.values():
             table.setHorizontalHeaderLabels(header_labels)
+        self._apply_filter(self._current_table(), self.search.text())
         self._on_selection_changed()
         self._refresh_ui_texts_extra()
         self._update_status()

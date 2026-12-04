@@ -29,7 +29,6 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    ComboBox,
     IconWidget,
     PrimaryPushButton,
     PushButton,
@@ -37,6 +36,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     SubtitleLabel,
 )
+from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
 from qfluentwidgets import (
     FluentIcon as FIF,
 )
@@ -49,10 +49,10 @@ from utils.app_version import format_version_label
 from utils.resource_helper import resource_path
 
 PROJECT_ROOT = Path(resource_path("."))
-GITHUB_REPOSITORY_URL = "https://github.com/hgmzhn/manga-translator-ui"
+GITHUB_REPOSITORY_URL = "https://github.com/TaiThanDen/manga-translator-ui"
 GITHUB_COMMIT_HASH = os.environ.get("GITHUB_SHA") or current_commit(PROJECT_ROOT)
+DOCUMENTATION_URL = "https://github.com/TaiThanDen/MangaT/blob/main/docs/README.md"
 KOFI_URL = "https://ko-fi.com/hgzmhn"
-WIKI_URL = "https://hgmzhn.github.io/manga-translator-ui/zh/"
 
 
 def _open_about_directory(self, relative_path: str):
@@ -570,7 +570,7 @@ def create_about_page(self) -> QWidget:
     link_buttons = QHBoxLayout()
     link_buttons.setSpacing(8)
     _add_about_link(self, link_buttons, "GitHub Repository", GITHUB_REPOSITORY_URL)
-    _add_about_link(self, link_buttons, "Wiki", WIKI_URL)
+    _add_about_link(self, link_buttons, "Project Documentation", DOCUMENTATION_URL)
     link_buttons.addStretch(1)
     links_layout.addLayout(link_buttons)
     right_resources.addWidget(links_card)

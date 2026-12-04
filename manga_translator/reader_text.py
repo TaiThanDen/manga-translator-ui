@@ -38,6 +38,75 @@ class ReaderBalloons:
         return (x, y), sl, self.labels[sl] == label
 
 
+READER_ART_LETTERING_COLOR = (67, 67, 67)
+READER_ART_OUTLINE_COLOR = (255, 255, 255)
+READER_ART_OUTLINE_WIDTH = .15
+
+
+def gray_lettering_has_white_outline(source, cleaned, lines, foreground):
+    """Find bright source pixels removed next to gray ink during cleanup."""
+    darkest, lightest = min(foreground), max(foreground)
+    if not 95 <= darkest <= lightest <= 170 or lightest - darkest >= 10 or not len(lines):
+        return False
+
+    polygons = np.rint(lines).astype(np.int32).reshape(-1, 4, 2)
+    x, y, w, h = cv2.boundingRect(polygons.reshape(-1, 2))
+    left, top = max(0, x - 6), max(0, y - 6)
+    patch = np.s_[top:y + h + 6, left:x + w + 6]
+    original = source[patch]
+    background = cleaned[patch]
+    if not original.size:
+        return False
+
+    mask = np.zeros(original.shape[:2], np.uint8)
+    cv2.fillPoly(mask, polygons - (left, top), 1)
+    near_lines = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    original_gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    background_gray = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    ink = (
+        near_lines & (abs(original_gray - np.mean(foreground)) < 32)
+        & (background_gray - original_gray > 25)
+    )
+    ink_count = np.count_nonzero(ink)
+    if ink_count < 24:
+        return False
+    near_ink = cv2.dilate(ink.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    outline = near_lines & near_ink & (original_gray >= 237) & (original_gray - background_gray >= 19)
+    return np.count_nonzero(outline) >= max(24, .35 * ink_count)
+
+
+def gray_lettering_needs_no_outline(source, cleaned, lines, foreground):
+    """Confirm mid-gray source ink on light paper before dropping a dark halo."""
+    darkest, lightest = min(foreground), max(foreground)
+    if darkest < 115 or lightest > 155 or lightest - darkest >= 10 or not len(lines):
+        return False
+
+    polygons = np.rint(lines).astype(np.int32).reshape(-1, 4, 2)
+    x, y, w, h = cv2.boundingRect(polygons.reshape(-1, 2))
+    left, top = max(0, x - 2), max(0, y - 2)
+    right, bottom = min(source.shape[1], x + w + 2), min(source.shape[0], y + h + 2)
+    if left >= right or top >= bottom:
+        return False
+
+    patch = np.s_[top:bottom, left:right]
+    mask = np.zeros((bottom - top, right - left), np.uint8)
+    cv2.fillPoly(mask, polygons - (left, top), 1)
+    if np.count_nonzero(mask) < 50:
+        return False
+
+    line_pixels = source[patch][mask > 0].min(axis=1)
+    nearby = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    source_pixels = source[patch][nearby].min(axis=1)
+    paper_pixels = cleaned[patch][nearby].min(axis=1)
+    low, high = np.percentile(paper_pixels, (5, 95))
+    ink = source_pixels[source_pixels <= lightest + 20]
+    return (
+        low >= lightest + 90 and high - low <= 12
+        and np.percentile(line_pixels, 5) <= lightest + 20
+        and np.count_nonzero(ink < darkest - 12) < .025 * len(ink)
+    )
+
+
 def group_dialogue_lines(lines, balloons):
     """Group adjacent aligned rows, leaving distinct lobes and columns separate."""
     groups = {}

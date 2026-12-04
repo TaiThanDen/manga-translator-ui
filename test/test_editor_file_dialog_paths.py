@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import desktop_qt_ui.editor.editor_logic as editor_logic_module
 from desktop_qt_ui.editor.editor_logic import EditorLogic
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_PATTERNS
+from services.i18n_service import I18nManager
 
 
 class _ConfigService:
@@ -31,11 +33,15 @@ def _logic(config_service):
     return logic
 
 
-def test_open_and_add_files_persists_selected_file_directory(monkeypatch):
-    config_service = _ConfigService(r"C:\previous")
+def test_open_and_add_files_persists_selected_file_directory(monkeypatch, tmp_path):
+    previous = tmp_path / "Thư mục trước"
+    chapter = tmp_path / "Truyện tiếng Việt" / "104"
+    config_service = _ConfigService(str(previous))
     logic = _logic(config_service)
-    selected = [r"D:\xiazai\图片助手(ImageAssistant)_批量图片下载器\104\page.png"]
+    selected = [str(chapter / "page.png")]
     calls = []
+    i18n = I18nManager(config_language="vi_VN")
+    monkeypatch.setattr("services.get_i18n_manager", lambda: i18n)
 
     def choose_files(parent, title, start_dir, file_filter):
         calls.append((parent, title, start_dir, file_filter))
@@ -45,11 +51,9 @@ def test_open_and_add_files_persists_selected_file_directory(monkeypatch):
 
     EditorLogic.open_and_add_files(logic)
 
-    assert calls[0][2] == r"C:\previous"
+    assert calls[0] == (None, "Thêm tệp vào trình chỉnh sửa", str(previous), f"Ảnh ({IMAGE_FILE_DIALOG_PATTERNS})")
     assert logic.added_files == selected
-    assert config_service.config.app.last_open_dir == (
-        r"D:\xiazai\图片助手(ImageAssistant)_批量图片下载器\104"
-    )
+    assert config_service.config.app.last_open_dir == str(chapter)
     assert config_service.save_count == 1
 
 

@@ -16,15 +16,10 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    CheckBox,
-    DoubleSpinBox,
     PopUpAniStackedWidget,
     PrimaryPushButton,
     PushButton,
-    SegmentedWidget,
     SimpleCardWidget,
-    Slider,
-    SpinBox,
     StrongBodyLabel,
     TextEdit,
     TogglePushButton,
@@ -42,6 +37,7 @@ from editor.region_geometry_state import normalize_region_geometry_data
 from services import get_config_service, get_i18n_manager
 
 # from .collapsible_frame import CollapsibleFrame  # 不再使用折叠框
+from ui.widgets.motion_widgets import SwitchButton, DoubleSpinBox, SegmentedWidget, Slider, SpinBox
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
 from utils.font_list import FontComboBox
 
@@ -256,8 +252,8 @@ class PropertyPanel(QWidget):
         content_layout.addStretch()
 
         # 将内容容器放入滚动区域
-        scroll_area.setWidget(content_widget)
         scroll_area.enableTransparentBackground()
+        scroll_area.setWidget(content_widget)
         main_layout.addWidget(scroll_area)
         # 统一滚轮语义：无焦点的滑块/数值框/下拉框不吞滚轮，事件直通滚动区域
         self._wheel_filter = install_wheel_filter(self)
@@ -394,7 +390,7 @@ class PropertyPanel(QWidget):
         brush_size_layout.addWidget(self.brush_size_value_label)
         mask_layout.addLayout(brush_size_layout)
 
-        self.show_refined_mask_checkbox = CheckBox(self._t("Show Refined Mask"))
+        self.show_refined_mask_checkbox = SwitchButton(self._t("Show Refined Mask"))
         self.show_refined_mask_checkbox.setChecked(False)
         mask_layout.addWidget(self.show_refined_mask_checkbox)
 
@@ -480,7 +476,7 @@ class PropertyPanel(QWidget):
         color_row.addStretch()
         paint_layout.addLayout(color_row)
 
-        self.show_paint_overlay_checkbox = CheckBox(self._t("Show Paint Layer"))
+        self.show_paint_overlay_checkbox = SwitchButton(self._t("Show Paint Layer"))
         self.show_paint_overlay_checkbox.setChecked(True)
         paint_layout.addWidget(self.show_paint_overlay_checkbox)
 
@@ -548,7 +544,7 @@ class PropertyPanel(QWidget):
         stamp_size_layout.addWidget(self.stamp_size_value_label)
         stamp_layout.addLayout(stamp_size_layout)
 
-        self.show_stamp_overlay_checkbox = CheckBox(self._t("Show Stamp Layer"))
+        self.show_stamp_overlay_checkbox = SwitchButton(self._t("Show Stamp Layer"))
         self.show_stamp_overlay_checkbox.setChecked(True)
         stamp_layout.addWidget(self.show_stamp_overlay_checkbox)
 
@@ -725,9 +721,9 @@ class PropertyPanel(QWidget):
         text_layout.addWidget(self.original_text_label)
         text_layout.addWidget(self.original_text_box)
         # 复选框:勾选时让"译文"框显示"替换前译文"(translation_raw),编辑会实时跑替换写回译文
-        self.translation_raw_checkbox = CheckBox(self._t("Show Translation (Raw)"))
+        self.translation_raw_checkbox = SwitchButton(self._t("Show Translation (Raw)"))
         self.translation_raw_checkbox.setChecked(True)
-        self.translation_raw_checkbox.toggled.connect(
+        self.translation_raw_checkbox.checkedChanged.connect(
             self._on_translation_raw_mode_toggled
         )
         text_layout.addWidget(self.translation_raw_checkbox)
@@ -897,9 +893,7 @@ class PropertyPanel(QWidget):
         self.brush_size_slider.valueChanged.connect(self._on_brush_size_changed)
         self.paint_size_slider.valueChanged.connect(self._on_brush_size_changed)
         self.stamp_size_slider.valueChanged.connect(self._on_brush_size_changed)
-        self.show_refined_mask_checkbox.stateChanged.connect(
-            lambda state: self.toggle_mask_visibility.emit(bool(state))
-        )
+        self.show_refined_mask_checkbox.checkedChanged.connect(self.toggle_mask_visibility.emit)
         self.clear_all_masks_button.clicked.connect(self.clear_all_masks_requested.emit)
 
         # Paint overlay
@@ -910,10 +904,10 @@ class PropertyPanel(QWidget):
         self.clear_stamp_overlay_button.clicked.connect(
             self.clear_stamp_overlay_requested.emit
         )
-        self.show_paint_overlay_checkbox.toggled.connect(
+        self.show_paint_overlay_checkbox.checkedChanged.connect(
             self.paint_overlay_visibility_changed.emit
         )
-        self.show_stamp_overlay_checkbox.toggled.connect(
+        self.show_stamp_overlay_checkbox.checkedChanged.connect(
             self.stamp_overlay_visibility_changed.emit
         )
         self.paint_segmented_widget.currentItemChanged.connect(
@@ -1087,7 +1081,7 @@ class PropertyPanel(QWidget):
         if hasattr(self, "original_text_label"):
             self.original_text_label.setText(self._t("Original Text:"))
         if hasattr(self, "translation_raw_checkbox"):
-            self.translation_raw_checkbox.setText(self._t("Show Translation (Raw)"))
+            self.translation_raw_checkbox.setLabel(self._t("Show Translation (Raw)"))
         if hasattr(self, "translated_text_label"):
             self.translated_text_label.setText(self._t("Translated Text:"))
         if hasattr(self, "quick_symbols_button"):
@@ -1126,9 +1120,9 @@ class PropertyPanel(QWidget):
         if hasattr(self, "clear_stamp_overlay_button"):
             self.clear_stamp_overlay_button.setText(self._t("Clear Stamp Layer"))
         if hasattr(self, "show_paint_overlay_checkbox"):
-            self.show_paint_overlay_checkbox.setText(self._t("Show Paint Layer"))
+            self.show_paint_overlay_checkbox.setLabel(self._t("Show Paint Layer"))
         if hasattr(self, "show_stamp_overlay_checkbox"):
-            self.show_stamp_overlay_checkbox.setText(self._t("Show Stamp Layer"))
+            self.show_stamp_overlay_checkbox.setLabel(self._t("Show Stamp Layer"))
         if hasattr(self, "paint_color_label"):
             self.paint_color_label.setText(self._t("Brush Color:"))
         if hasattr(self, "paint_color_picker"):
@@ -1162,7 +1156,7 @@ class PropertyPanel(QWidget):
 
         # 刷新复选框
         if hasattr(self, "show_refined_mask_checkbox"):
-            self.show_refined_mask_checkbox.setText(self._t("Show Refined Mask"))
+            self.show_refined_mask_checkbox.setLabel(self._t("Show Refined Mask"))
         if hasattr(self, "clear_all_masks_button"):
             self.clear_all_masks_button.setText(self._t("Clear All Masks"))
 

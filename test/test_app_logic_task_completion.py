@@ -1,6 +1,8 @@
 import _bootstrap  # noqa: I001
 
+import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,11 +11,47 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from desktop_qt_ui.app_logic import MainAppLogic
+from desktop_qt_ui.utils.translation_source import changed_translation_source, translation_source_snapshot
 from services.i18n_service import I18nManager
 from ui.main_window import MainWindow
 
 _QT_APP = QApplication.instance() or QApplication([])
 LOCALE_DIR = _bootstrap.ROOT / "desktop_qt_ui" / "locales"
+
+
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_worker_requests_restart_before_loading_updated_translator(tmp_path, monkeypatch, change):
+    registry = tmp_path / "manga_translator" / "translators" / "__init__.py"
+    registry.parent.mkdir(parents=True)
+    if change != "add":
+        registry.touch()
+    baseline = translation_source_snapshot(tmp_path)
+    assert changed_translation_source(tmp_path, baseline=baseline) is None
+
+    if change == "remove":
+        registry.unlink()
+    else:
+        registry.write_text("# Updated translator registry")
+    monkeypatch.setattr(app_logic_module, "changed_translation_source",
+                        lambda: changed_translation_source(tmp_path, baseline=baseline))
+
+    logic = SimpleNamespace(
+        _ui_log=Mock(), _t=lambda key: key, _cleanup_after_task=Mock(),
+        state_manager=_StateManager(), translation_restart_requested=_Signal(),
+    )
+    assert MainAppLogic._start_translation_worker(logic, [], {}) is False
+    assert logic.translation_restart_requested.values == [()]
+    assert not logic.state_manager.translating
+    logic._cleanup_after_task.assert_called_once()
+
+    i18n = I18nManager(locale_dir=str(LOCALE_DIR), fallback_locale="zh_CN", config_language="vi_VN")
+    worker = SimpleNamespace(_t=i18n.translate, _log_warning=_Signal().emit, error=_Signal())
+    worker._translation_source_is_current = lambda: app_logic_module.TranslationWorker._translation_source_is_current(worker)
+    asyncio.run(app_logic_module.TranslationWorker._do_processing(worker))
+
+    assert len(worker.error.values) == 1
+    assert "đóng hẳn MangaT" in worker.error.values[0][0]
+    assert changed_translation_source(tmp_path, baseline=translation_source_snapshot(tmp_path)) is None
 
 
 class _Signal:
@@ -34,6 +72,20 @@ class _StateManager:
 
     def set_status_message(self, message):
         self.status_message = message
+
+
+def test_translation_worker_formats_vietnamese_progress():
+    worker = app_logic_module.TranslationWorker([], {}, "", "")
+    worker.i18n = I18nManager(config_language="vi_VN")
+
+    initial = worker._build_eta_progress_message(0, 5, 0)
+    progress = worker._build_eta_progress_message(2, 3, 60, skipped_count=1, failed_count=1)
+
+    assert "Đang chờ xử lý xong ảnh đầu tiên" in initial
+    assert "Trung bình 30.0 giây/ảnh" in progress
+    assert "Dự kiến còn 1 phút 30 giây" in progress
+    assert "Đã bỏ qua 1 ảnh" in progress
+    assert "Lỗi 1 ảnh" in progress
 
 
 @pytest.mark.parametrize(
@@ -99,6 +151,31 @@ def test_all_existing_outputs_use_dedicated_overwrite_disabled_message(
     assert "01.png" not in message
     assert not state_manager.translating
     assert completed_signal.values == [([], "")]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_background_reader_chapter_suppresses_only_success_notifications(monkeypatch, failed):
+    logic = SimpleNamespace(
+        current_task_id=7,
+        current_worker=object(),
+        saved_files_count=0,
+        completed_output_sources={},
+        _task_failures=["failed page"] if failed else [],
+        _build_task_failure_dialog_message=lambda: "failed page",
+        _ui_log=Mock(),
+        _t=lambda key, **values: key,
+        state_manager=_StateManager(),
+        task_completed=_Signal(),
+        _cleanup_after_task=Mock(),
+    )
+    monkeypatch.setattr(app_logic_module.QTimer, "singleShot", lambda *_args: None)
+    results = [{"success": True, "output_path": "page-01.png"}]
+
+    MainAppLogic.on_task_finished(logic, results, 7, notify_success=False)
+
+    assert not logic.state_manager.translating
+    assert logic.saved_files_count == 1
+    assert logic.task_completed.values == ([(["page-01.png"], "failed page")] if failed else [])
 
 
 @pytest.mark.parametrize("open_editor", [True, False])

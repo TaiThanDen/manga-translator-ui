@@ -18,11 +18,11 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     ScrollArea,
-    SegmentedWidget,
     SimpleCardWidget,
     StrongBodyLabel,
     TitleLabel,
 )
+from ui.widgets.motion_widgets import SegmentedWidget
 from ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 from ui.theme import (
     monospace_font as _monospace_font,

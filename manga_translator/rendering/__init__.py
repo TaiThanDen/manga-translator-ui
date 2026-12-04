@@ -13,7 +13,14 @@ from shapely.geometry import Polygon
 from tqdm import tqdm
 
 from ..config import Config, Renderer
-from ..reader_text import ReaderBalloons
+from ..reader_text import (
+    READER_ART_LETTERING_COLOR,
+    READER_ART_OUTLINE_COLOR,
+    READER_ART_OUTLINE_WIDTH,
+    ReaderBalloons,
+    gray_lettering_has_white_outline,
+    gray_lettering_needs_no_outline,
+)
 
 # 只使用 Qt 离屏渲染器
 from ..utils import (
@@ -2471,6 +2478,17 @@ def _layout_regions_to_font_size(
     return dst_points_list, anchor_modes, debug_img
 
 
+def apply_reader_outline_style(region, source, cleaned):
+    if region.target_lang != 'VIN' or not region.adjust_bg_color or region.default_stroke_width <= 0:
+        return
+    if gray_lettering_needs_no_outline(source, cleaned, region.lines, region.fg_colors):
+        region.default_stroke_width = 0.0
+    elif gray_lettering_has_white_outline(source, cleaned, region.lines, region.fg_colors):
+        region.fg_colors = READER_ART_LETTERING_COLOR
+        region.bg_colors = READER_ART_OUTLINE_COLOR
+        region.default_stroke_width = max(region.default_stroke_width, READER_ART_OUTLINE_WIDTH)
+
+
 async def dispatch(
     img: np.ndarray,
     text_regions: List[TextBlock],
@@ -2512,6 +2530,16 @@ async def dispatch(
 
     text_render.set_font(getattr(config.render, 'font_family', None) or text_render.DEFAULT_FONT_FAMILY)
     text_regions = list(filter(lambda region: _region_render_value(region), text_regions))
+
+    reader_lettering = (
+        config.render.mangat_reader_dialogue_style and not skip_font_scaling
+        and original_img is not None and original_img.shape == img.shape
+    )
+    if reader_lettering and not (
+        config.render.disable_font_border or config.render.font_color_fg or config.render.font_color_bg
+    ):
+        for region in text_regions:
+            apply_reader_outline_style(region, original_img, img)
 
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
         img,
@@ -2556,8 +2584,7 @@ async def dispatch(
             dst_points_list[index] = quad_arr
 
     reader_layers = {}
-    if (config.render.mangat_reader_dialogue_style and not skip_font_scaling
-            and original_img is not None and original_img.shape == img.shape):
+    if reader_lettering:
         reader_layers = _plan_reader_lettering(
             img, original_img, text_regions, dst_points_list, config, bubble_mask, reader_cleanup_mask,
         )

@@ -2,6 +2,7 @@ import asyncio
 
 import cv2
 import numpy as np
+import pytest
 
 from manga_translator import rendering
 from manga_translator.config import Config
@@ -83,6 +84,59 @@ def test_vietnamese_wrap_preserves_words_in_narrow_boxes_without_a_balloon():
     balanced = _insert_br_by_pixel_budget(phrase, 9, 26, True, target_lang='VIN')
     assert balanced.replace('[BR]', ' ') == phrase
     assert _insert_br_by_pixel_budget('THƯỜNG', 4, 26, True, target_lang='VIN') == 'THƯỜNG'
+
+
+@pytest.mark.parametrize(
+    ('style', 'expected_width'),
+    [('plain', 0.0), ('source_outline', 0.07), ('manual_outline', 0.07), ('mixed_background', 0.07)],
+)
+def test_reader_only_drops_automatic_dark_outline_for_plain_gray_ink_on_light_paper(style, expected_width):
+    config = Config()
+    config.render.mangat_reader_dialogue_style = True
+    clean = np.full((120, 260, 3), 255, np.uint8)
+    if style == 'mixed_background':
+        clean[:, 120:] = 170
+    source = clean.copy()
+    if style == 'source_outline':
+        cv2.putText(source, 'THOUGHT', (48, 64), cv2.FONT_HERSHEY_SIMPLEX, .9, (0, 0, 0), 5)
+    cv2.putText(source, 'THOUGHT', (48, 64), cv2.FONT_HERSHEY_SIMPLEX, .9, (136, 136, 136), 2)
+    region = TextBlock([quad(44, 40, 155, 30)], ['THOUGHT'], font_size=24,
+                       translation='Suy nghĩ', target_lang='VIN', direction='h',
+                       fg_color=(136, 136, 136), bg_color=(0, 0, 0), default_stroke_width=.07,
+                       adjust_bg_color=style != 'manual_outline')
+
+    rendered = asyncio.run(rendering.dispatch(clean.copy(), [region], config, original_img=source))
+
+    assert region.to_dict()['stroke_width'] == expected_width
+    assert np.any(rendered != clean)
+    assert bool(np.any(rendered < 125)) == (expected_width > 0)
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_reader_keeps_source_white_outline_over_art(manual):
+    config = Config()
+    config.render.mangat_reader_dialogue_style = True
+    clean = np.full((120, 260, 3), 183, np.uint8)
+    clean[:, 120:] = 212
+    source = clean.copy()
+    glyphs = np.zeros(clean.shape[:2], np.uint8)
+    cv2.putText(glyphs, 'CAPTION', (48, 64), cv2.FONT_HERSHEY_SIMPLEX, .9, 255, 2)
+    source[cv2.dilate(glyphs, np.ones((7, 7), np.uint8)) > 0] = 255
+    source[glyphs > 0] = 128
+    region = TextBlock([quad(44, 40, 145, 30)], ['CAPTION'], font_size=24,
+                       translation='Một câu bất kỳ', target_lang='VIN', direction='h',
+                       fg_color=(128, 128, 128), bg_color=(0, 0, 0),
+                       default_stroke_width=.07, adjust_bg_color=not manual)
+
+    output = asyncio.run(rendering.dispatch(clean.copy(), [region], config, original_img=source))
+
+    if manual:
+        assert region.get_font_colors() == ((128, 128, 128), (0, 0, 0))
+        assert region.default_stroke_width == .07
+    else:
+        assert region.get_font_colors() == ((67, 67, 67), (255, 255, 255))
+        assert region.default_stroke_width == .15
+        assert np.any(np.all(output == 255, axis=2))
 
 
 def test_failed_fit_restores_removed_pixels_and_saves_translation():

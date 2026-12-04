@@ -711,6 +711,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
                     await self._sleep_with_cancel_polling(2)
                     continue
 
+                self._remember_reader_address(ctx, result_text, translations)
                 return translations[:len(texts)]
 
             except APIRotationExhaustedError:

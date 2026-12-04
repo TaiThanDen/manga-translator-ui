@@ -6,6 +6,7 @@ import os
 import time
 import traceback
 import unicodedata
+from itertools import groupby
 from typing import Any, List, Optional
 
 import cv2
@@ -17,7 +18,8 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
-from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
+from .config import Colorizer, Config, Detector, Inpainter, Ocr, Renderer, Translator
+from . import reader_address
 from .reader_text import (
     ReaderBalloons,
     accept_ocr_retries,
@@ -78,6 +80,7 @@ from .rendering.rich_text import has_content, plain_text_of
 from .textline_merge import dispatch as dispatch_textline_merge
 from .translators import (
     dispatch as dispatch_translation,
+    get_configured_translator,
 )
 from .translators import (
     prepare as prepare_translation,
@@ -368,6 +371,8 @@ class MangaTranslator:
         self._cancel_check_callback = None
         self._resource_checkpoint = None
         self._on_cuda_oom = None
+        self._on_page_start = None
+        self._detection_resource_guard = None
 
         params = params or {}
         
@@ -680,6 +685,7 @@ class MangaTranslator:
         if not save_info or not ctx.result:
             return False
         
+        self._notify_file_progress(ctx, 'rendered')
         try:
             overwrite = save_info.get('overwrite', True)
             final_output_path = self._calculate_output_path(ctx.image_name, save_info)
@@ -1898,6 +1904,17 @@ class MangaTranslator:
         return result
 
     async def _run_detection(self, config: Config, ctx: Context):
+        image = ctx.img_rgb
+        if (self._detection_resource_guard is not None and str(self.device).startswith('cuda')
+                and config.detector.detector == Detector.default and image is not None and image.size):
+            self._check_cancelled()
+            with self._detection_resource_guard(config, image.shape):
+                if self.device == 'cpu':
+                    await self._wait_for_resources()
+                return await self._detect_text(config, ctx)
+        return await self._detect_text(config, ctx)
+
+    async def _detect_text(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
         self._check_cancelled()
@@ -3073,6 +3090,9 @@ class MangaTranslator:
                 "translation": translated_text,
                 "original_region_count": self._get_context_region_count(region),
             })
+            note = reader_address.checked_note(getattr(region, 'mangat_address_decision', None), translated_text)
+            if note:
+                entries[-1]['address_decision'] = note
 
         return entries
 
@@ -3640,6 +3660,21 @@ class MangaTranslator:
         """注册单张图片翻译完成回调。"""
         self._file_completed_hooks.append(hook)
 
+    def set_file_progress_callback(self, callback):
+        """Report completed processing milestones for each source image."""
+        self._file_progress_callback = callback
+
+    def _notify_file_progress(self, ctx: Context, stage: str):
+        callback = getattr(self, '_file_progress_callback', None)
+        if not callback or getattr(ctx, 'translation_error', None):
+            return
+        path = getattr(ctx, 'image_name', None)
+        if path:
+            try:
+                callback(path, stage)
+            except Exception as exc:
+                logger.debug(f"File progress callback error (ignored): {exc}")
+
     def _notify_file_completed(self, ctx: Context):
         """在单张图片成功完成处理或命中已有输出跳过时通知已注册的回调（幂等）。"""
         if ctx is None:
@@ -3671,9 +3706,11 @@ class MangaTranslator:
             logger.warning("[Stage] Task cancelled")
             raise asyncio.CancelledError("Task cancelled")
 
-    def set_resource_checkpoint(self, checkpoint, *, on_cuda_oom=None):
+    def set_resource_checkpoint(self, checkpoint, *, on_cuda_oom=None, on_page_start=None, detection_guard=None):
         self._resource_checkpoint = checkpoint
         self._on_cuda_oom = on_cuda_oom
+        self._on_page_start = on_page_start
+        self._detection_resource_guard = detection_guard
 
     async def _wait_for_resources(self):
         if self._resource_checkpoint is not None:
@@ -4471,6 +4508,7 @@ class MangaTranslator:
                         ctx = await self._preprocess_with_resource_fallback(image, config)
                         if hasattr(image, 'name'):
                             ctx.image_name = image.name
+                        self._notify_file_progress(ctx, 'preprocessed')
                         preprocessed_contexts.append((ctx, config))
                     except Exception as e:
                         logger.error(f"Error pre-processing image {i+1} in batch: {e}", exc_info=True)
@@ -4612,6 +4650,9 @@ class MangaTranslator:
         return plan.merge_results(results)
 
     async def _preprocess_with_resource_fallback(self, image: Image.Image, config: Config) -> Context:
+        if self._on_page_start is not None:
+            self._check_cancelled()
+            self._on_page_start()
         try:
             return await self._translate_until_translation(image, config)
         except Exception as error:
@@ -5046,6 +5087,8 @@ class MangaTranslator:
                 
             if not all_texts:
                 # 当前批次没有需要翻译的文本
+                for ctx, _ in batch:
+                    self._notify_file_progress(ctx, 'translated')
                 results.extend(batch)
                 continue
                 
@@ -5295,6 +5338,7 @@ class MangaTranslator:
                 for page_ctx, _ in batch:
                     if page_ctx.text_regions:
                         self.all_page_translations.append(self._build_page_context_entries(page_ctx))
+                    self._notify_file_progress(page_ctx, 'translated')
                 self._prune_context_history()
                 results.extend(batch)
                 
@@ -5345,18 +5389,7 @@ class MangaTranslator:
 
         # 如果是OpenAI翻译器、Gemini翻译器或高质量翻译器，需要处理上下文
         if config.translator.translator in [Translator.openai, Translator.gemini, Translator.openai_hq, Translator.gemini_hq]:
-            if config.translator.translator == Translator.openai:
-                from .translators.openai import OpenAITranslator
-                translator = OpenAITranslator()
-            elif config.translator.translator == Translator.gemini:
-                from .translators.gemini import GeminiTranslator
-                translator = GeminiTranslator()
-            elif config.translator.translator == Translator.openai_hq:
-                from .translators.openai_hq import OpenAIHighQualityTranslator
-                translator = OpenAIHighQualityTranslator()
-            elif config.translator.translator == Translator.gemini_hq:
-                from .translators.gemini_hq import GeminiHighQualityTranslator
-                translator = GeminiHighQualityTranslator()
+            translator = get_configured_translator(config.translator.translator, config)
 
             translator.parse_args(config)
             # 注意：-1 表示无限重试，也是有效值
@@ -5392,7 +5425,8 @@ class MangaTranslator:
             translator.set_prev_context(prev_ctx)
 
             if pages_used > 0:
-                context_count = prev_ctx.count('"translation"')
+                context_count = sum(len(json.loads(turn['assistant'])['translations'])
+                                    for turn in json.loads(prev_ctx or '[]'))
                 logger.info(f"Carrying {pages_used} pages of context, {context_count} sentences as translation reference")
             if skipped > 0:
                 logger.warning(f"Skipped {skipped} pages with no sentences")
@@ -5413,23 +5447,31 @@ class MangaTranslator:
                 )
                 self._check_cancelled()
 
-            # openai_hq、gemini_hq 等需要传递ctx参数
-            if config.translator.translator in [Translator.openai_hq, Translator.gemini_hq]:
-                # 所有需要上下文的翻译器都在这里传递ctx
-                return await translator._translate(
-                    ctx.from_lang,
-                    config.translator.target_lang,
-                    texts,
-                    ctx
+            regions = getattr(ctx, 'text_regions', None) or []
+            ctx.mangat_address_enabled = (config.translator.mangat_page_continuity
+                                          and config.translator.target_lang == 'VIN'
+                                          and [region.text for region in regions] == texts)
+            if ctx.mangat_address_enabled:
+                earlier = done_pages[:page_index] if page_index is not None else done_pages
+                pages = earlier[-self.context_size:] if self.context_size else []
+                ctx.mangat_address_history = reader_address.recent_decisions(pages)
+                ctx.mangat_address_source = texts
+                batch_pages = getattr(ctx, 'high_quality_batch_data', None) or batch_original_texts
+                ctx.mangat_address_page_sizes = ([len(data['original_texts']) for data in batch_pages]
+                                                  if batch_pages else [len(texts)])
+                ctx.mangat_address_reply = {}
+                ctx.mangat_address_review = {}
+                ctx.mangat_parent_title_review = []
+                ctx.mangat_untracked_pronoun_review = {}
+
+            args = (ctx.from_lang, config.translator.target_lang, texts, ctx)
+            translations = await translator._translate(*args)
+            if ctx.mangat_address_enabled and len(translations) == len(regions):
+                translations = await self._review_reader_address(
+                    translator, args, translations, regions,
+                    include_untracked=config.translator.mangat_review_untracked_pronouns,
                 )
-            else:
-                # 普通OpenAI和Gemini需要ctx参数（用于AI断句）
-                return await translator._translate(
-                    ctx.from_lang,
-                    config.translator.target_lang,
-                    texts,
-                    ctx
-                )
+            return translations
 
         else:
             # 使用通用翻译调度器
@@ -5442,6 +5484,53 @@ class MangaTranslator:
                 'cpu' if self._gpu_limited_memory else self.device
             )
     
+    async def _review_reader_address(self, translator, args, translations, regions, *, include_untracked=False):
+        ctx = args[-1]
+        decisions = ctx.mangat_address_reply
+        targets = reader_address.conflicts(decisions, ctx.mangat_address_history)
+        borrowed = reader_address.nearby_parent_titles(args[2], translations, decisions)
+        suspects = {}
+        if include_untracked and getattr(ctx, 'high_quality_batch_data', None):
+            sizes = getattr(ctx, 'mangat_address_page_sizes', None) or [len(args[2])]
+            suspects = reader_address.untracked_pronouns(args[2], translations, decisions, sizes)
+            suspects = {index: dict(detail, draft=translations[index - 1]) for index, detail in suspects.items()
+                        if index not in targets and index not in borrowed}
+        if targets or borrowed or suspects:
+            ctx.mangat_address_review = targets
+            ctx.mangat_parent_title_review = list(borrowed)
+            ctx.mangat_untracked_pronoun_review = suspects
+            ctx.mangat_address_reply = {}
+            try:
+                reviewed = await asyncio.wait_for(translator._translate(*args), timeout=45)
+            except Exception as exc:
+                self._check_cancelled()
+                logger.info('Reader dialogue review unavailable (%s)', type(exc).__name__)
+            else:
+                if len(reviewed) == len(translations):
+                    for index, expected in targets.items():
+                        note = ctx.mangat_address_reply.get(index)
+                        if (note and reader_address.direction(note) == reader_address.direction(expected)
+                                and not reader_address.changed_forms(note, expected)):
+                            translations[index - 1] = reviewed[index - 1]
+                            decisions[index] = note
+                    for index, pattern in borrowed.items():
+                        text = reviewed[index - 1]
+                        if isinstance(text, str) and text.strip() and not re.search(pattern, text.casefold()):
+                            translations[index - 1] = text
+                    for index, text in reader_address.confirmed_pronoun_edits(
+                            suspects, ctx.mangat_address_reply, translations).items():
+                        translations[index - 1] = text
+                        if suspects[index]['reason'] == 'alternate address':
+                            decisions[index] = ctx.mangat_address_reply[index]
+            finally:
+                ctx.mangat_address_review = {}
+                ctx.mangat_parent_title_review = []
+                ctx.mangat_untracked_pronoun_review = {}
+                ctx.mangat_address_reply = decisions
+        for index, note in decisions.items():
+            regions[index - 1].mangat_address_decision = note
+        return translations
+
     def _should_filter_identical_translation(self, config: Config, region) -> bool:
         """Keep identical text when no_text_lang_skip is enabled."""
         if getattr(config.translator, 'no_text_lang_skip', False):
@@ -6044,261 +6133,329 @@ class MangaTranslator:
                 f"batch:{completed}:{completed}:{display_total}:{failed_count}:{current_skipped}"
             )
 
-        batch_slices = slice_batch_indices(
-            images_with_configs,
-            resolved_batch_size,
-            self._resume_context_pages,
-            self._resume_context_order,
+        reader = (save_info or {}).get('reader_resume')
+        adaptive_limit = (save_info or {}).get('reader_batch_limit') if reader is not None else None
+        checkpoints = None
+        if reader is not None and images_with_configs and save_info.get('output_folder'):
+            config = images_with_configs[0][1]
+            if (not config.upscale.upscale_ratio and config.colorizer.colorizer == Colorizer.none
+                    and not config.detector.import_yolo_labels):
+                from pathlib import Path
+                from .utils.reader_checkpoints import ReaderPageCheckpoints, checkpoint_signature
+
+                dict_dir = Path(BASE_PATH) / 'dict'
+                companions = [self.pre_dict, config.translator.high_quality_prompt_path,
+                              *sorted(dict_dir.glob('system_prompt_hq*'))]
+                companions = [Path(BASE_PATH) / p for p in companions if p]
+                try:
+                    signature = checkpoint_signature(config, companions)
+                    checkpoints = ReaderPageCheckpoints(
+                        Path(save_info['output_folder']).parent / '.reader-checkpoints',
+                        signature, reuse=reader.get('reuse', True),
+                    )
+                except (OSError, TypeError, ValueError) as exc:
+                    logger.warning('Reader page checkpoints unavailable: %s', exc)
+
+        max_batch = min(10, resolved_batch_size) if adaptive_limit else resolved_batch_size
+        boundaries = slice_batch_indices(
+            images_with_configs, max_batch, self._resume_context_pages, self._resume_context_order,
         )
-        total_batches = len(batch_slices)
+        priority = None
+        if adaptive_limit and reader.get('priority_page'):
+            target = os.path.abspath(reader['priority_page'])
+            priority = next((i for i, item in enumerate(images_with_configs)
+                             if os.path.abspath(input_path(item)) == target and i > 0), None)
 
-        for batch_num, (batch_start, batch_end) in enumerate(batch_slices, start=1):
-            # 检查是否被取消
-            await asyncio.sleep(0)
-            self._check_cancelled()  # 检查取消标志
+        def batches():
+            if priority is not None:
+                yield priority, priority + 1
+            for start, stop in boundaries:
+                while start < stop:
+                    if start == priority:
+                        start += 1
+                        continue
+                    capacity = (1 if start == 0 else adaptive_limit(max_batch)) if adaptive_limit else max_batch
+                    end = min(stop, start + capacity)
+                    if priority is not None and start < priority < end:
+                        end = priority
+                    yield start, end
+                    start = end
 
+        prefetched = None
+        for batch_num, (batch_start, batch_end) in enumerate(batches(), start=1):
+            self._check_cancelled()
             current_batch_items = images_with_configs[batch_start:batch_end]
-            if current_batch_items:
-                self._append_resume_context_before(input_path(current_batch_items[0]))
-
-            # 计算全局图片编号（考虑前端分批加载的偏移量）
-            global_batch_start = global_offset + batch_start + 1
-            global_batch_end = global_offset + batch_end
-            progress_state = f"batch:{global_batch_start}:{global_batch_end}:{display_total}:0:{skipped_count}"
-            
-            logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
+            self._append_resume_context_before(input_path(current_batch_items[0]))
+            start, end = global_offset + batch_start + 1, global_offset + batch_end
+            if adaptive_limit:
+                logger.info("Adaptive Reader batch %s (images %s-%s)", batch_num, start, end)
+            else:
+                logger.info("Processing rolling batch %s/%s (images %s-%s)", batch_num, len(boundaries), start, end)
 
             await self._wait_for_resources()
-            current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items)
-            if load_error_contexts:
-                results.extend(load_error_contexts)
-                await report_completed_image_progress()
-            if not current_batch_images:
-                await self._report_progress(progress_state)
-                continue
-
-            # 阶段一：预处理当前批次
             preprocessed_contexts = []
-            for i, (image, config) in enumerate(current_batch_images):
-                # 检查是否被取消
-                await asyncio.sleep(0)
-                self._check_cancelled()  # 检查取消标志
+            if prefetched is not None:
+                preprocessed_contexts.extend(prefetched)
+                current_batch_items = current_batch_items[1:]
+                prefetched = None
+            preprocessed_contexts.extend(await self._prepare_hq_pages(current_batch_items, checkpoints))
+
+            next_item = images_with_configs[batch_end:batch_end + 1] if batch_end != priority else []
+
+            async def translate_group(group, *, allow_prefetch=False):
+                nonlocal prefetched
+                if not allow_prefetch:
+                    return await self._translate_hq_group(group, reader=reader is not None)
+                # Only one local image stage may run while the network request is pending.
+                request = asyncio.create_task(self._translate_hq_group(group, reader=True))
+                ahead = None
                 try:
-                    self._set_image_context(config, image)
-                    # ✅ 保存context以便渲染阶段复用，避免生成两个文件夹
-                    from .utils.generic import get_image_md5
-                    image_md5 = get_image_md5(image)
-                    self._save_current_image_context(image_md5)
-                    ctx = await self._preprocess_with_resource_fallback(image, config)
-                    if hasattr(image, 'name'):
-                        ctx.image_name = image.name
-                    preprocessed_contexts.append((ctx, config))
-                except Exception as e:
-                    logger.error(f"Error pre-processing image {i+1} in batch: {e}", exc_info=True)
-                    ctx = self._build_stage_error_context(image, e, config, stage='preprocessing')
-                    preprocessed_contexts.append((ctx, config))
+                    await asyncio.sleep(0)
+                    if not request.done():
+                        ahead = asyncio.create_task(self._prepare_hq_pages(next_item, checkpoints))
+                    return await request
+                finally:
+                    if not request.done():
+                        request.cancel()
+                        await asyncio.gather(request, return_exceptions=True)
+                    if ahead is not None:
+                        if not ahead.done():
+                            ahead.cancel()
+                        cached = await asyncio.gather(ahead, return_exceptions=True)
+                        if isinstance(cached[0], list):
+                            prefetched = cached[0]
 
-            # 阶段二：翻译当前批次
-            batch_data = []
-            global_text_index = 1  # 全局文本编号从1开始（与提示词中的编号一致）
-            for ctx, config in preprocessed_contexts:
-                num_regions = len(ctx.text_regions) if ctx.text_regions else 0
-                # 为当前图片生成全局连续的文本编号
-                text_order = list(range(global_text_index, global_text_index + num_regions))
-                global_text_index += num_regions
-                
-                # 获取超分后的尺寸（用于坐标转换）
-                upscaled_size = None
-                if hasattr(ctx, 'img_rgb') and ctx.img_rgb is not None:
-                    upscaled_size = ctx.img_rgb.shape[:2]  # (height, width)
-                
-                image_data = {
-                    'image': ctx.input,
-                    'text_regions': ctx.text_regions if ctx.text_regions else [],
-                    'original_texts': [region.text for region in ctx.text_regions if region.text is not None] if ctx.text_regions else [],
-                    'text_order': text_order,
-                    'upscaled_size': upscaled_size
-                }
-                batch_data.append(image_data)
-
-            if any(data['original_texts'] for data in batch_data):
+            async def translate_groups(group, *, allow_prefetch=False):
                 try:
-                    sample_config = preprocessed_contexts[0][1] if preprocessed_contexts else None
-                    if sample_config:
-                        # ✅ 创建新的Context用于enhanced_ctx，避免污染第一张图片的context
-                        enhanced_ctx = Context()
-                        # 复制第一张图片的必要属性
-                        if preprocessed_contexts:
-                            first_ctx = preprocessed_contexts[0][0]
-                            if hasattr(first_ctx, 'input'):
-                                enhanced_ctx.input = first_ctx.input
-                            if hasattr(first_ctx, 'img_rgb'):
-                                enhanced_ctx.img_rgb = first_ctx.img_rgb
-                        
-                        enhanced_ctx.high_quality_batch_data = batch_data
-
-                        # ✅ 合并所有页面的text_regions到enhanced_ctx（用于AI断句）
-                        all_regions = []
-                        for ctx, _ in preprocessed_contexts:
-                            if ctx.text_regions:
-                                all_regions.extend(ctx.text_regions)
-                        enhanced_ctx.text_regions = all_regions
-                        logger.debug(f"[HQ Batch] Merged {len(all_regions)} text regions from {len(preprocessed_contexts)} pages")
-
-                        # Centralized prompt loading logic
-                        enhanced_ctx = await self._load_and_prepare_prompts(sample_config, enhanced_ctx)
-                        
-                        all_texts = [text for data in batch_data for text in data['original_texts']]
-                        text_mapping = [(img_idx, region_idx) for img_idx, data in enumerate(batch_data) for region_idx, _ in enumerate(data['original_texts'])]
-                        
-                        logger.info(f"Sending batch data with {len(preprocessed_contexts)} images, {len(all_texts)} text regions to high quality translator")
-                        
-                        # History already contains every completed non-empty page before this batch.
-                        page_index = len(self.all_page_translations)
-                        
-                        # 高质量翻译模式：批量翻译
-                        translated_texts = await self._batch_translate_texts(
-                            all_texts, 
-                            sample_config, 
-                            enhanced_ctx,
-                            page_index=page_index,
-                            batch_index=None,  # 不使用批次内上下文
-                            batch_original_texts=None
-                        )
-                        
-                        for text_idx, (img_idx, region_idx) in enumerate(text_mapping):
-                            if text_idx < len(translated_texts):
-                                ctx, config = preprocessed_contexts[img_idx]
-                                if ctx.text_regions and region_idx < len(ctx.text_regions):
-                                    region = ctx.text_regions[region_idx]
-                                    region.translation = translated_texts[text_idx]
-                                    region.target_lang = config.translator.target_lang
-                                    region._alignment = config.render.alignment
-                                    region._direction = config.render.direction
-                        
-                        for ctx, config in preprocessed_contexts:
-                            if ctx.text_regions:
-                                ctx.text_regions = await self._apply_post_translation_processing(ctx, config)
-                        
-                        # ✅ 立即保存当前批次的翻译结果到all_page_translations，供下一个批次使用上下文
-                        for ctx, config in preprocessed_contexts:
-                            if ctx.text_regions:
-                                # 保存译文和原始区域数量，供历史上下文与 AI 断句复用
-                                page_entries = self._build_page_context_entries(ctx)
-                                self.all_page_translations.append(page_entries)
-                                logger.debug(f"[HQ Batch Context] Saved {len(page_entries)} translations for next batch context")
-                                
-                                # 保存原文（用于并发模式的上下文）
-                                page_original_texts = {i: (r.text_raw if hasattr(r, "text_raw") else r.text)
-                                                      for i, r in enumerate(ctx.text_regions)}
-                                self._original_page_texts.append(page_original_texts)
-                                logger.debug(f"[HQ Batch Context] Saved {len(page_original_texts)} original texts for next batch context")
-                                
-                                # Prune history to prevent memory leak
-                                self._prune_context_history()
-                                
-                except Exception as e:
-                    logger.error(f"Error in high quality batch translation: {e}")
+                    await translate_group(group, allow_prefetch=allow_prefetch)
+                except Exception as exc:
+                    if reader is not None and len(group) > 1 and self._is_reader_batch_service_error(exc):
+                        middle = len(group) // 2
+                        logger.info("Splitting Reader translation batch after a service error: %s + %s pages",
+                                    middle, len(group) - middle)
+                        for half in (group[:middle], group[middle:]):
+                            async for completed in translate_groups(half):
+                                yield completed
+                        return
                     if not self.ignore_errors:
                         raise
-                    for ctx, config in preprocessed_contexts:
-                        self._mark_context_failure(ctx, FileTranslationFailure("translation", e), stage='translation')
-                        ctx.text_regions = []
-            # --- NEW: Handle Generate and Export for High-Quality Mode ---
-            if self.generate_and_export:
-                logger.info("'Generate and Export' mode enabled. Skipping rendering.")
-                for ctx, config in preprocessed_contexts:
+                    logger.error("Error in high quality batch translation: %s", exc)
+                    for ctx, config in group:
+                        if not ctx.translation_error and not ctx.reader_checkpoint_translated:
+                            self._mark_context_failure(ctx, FileTranslationFailure('translation', exc), stage='translation')
+                            ctx.text_regions = []
+                else:
+                    if checkpoints is not None:
+                        for ctx, _ in group:
+                            if not ctx.reader_checkpoint_translated:
+                                checkpoints.save(ctx.reader_checkpoint_path, ctx, translated=True)
+                yield group
+
+            can_prefetch = bool(
+                adaptive_limit and batch_num > 1 and next_item and adaptive_limit(2) == 2
+            )
+            async def completed_groups():
+                # Reintroduce saved translations before sending later pages to the API.
+                chunks = [list(items) for _, items in groupby(
+                    preprocessed_contexts, key=lambda item: bool(item[0].reader_checkpoint_translated),
+                )]
+                for index, chunk in enumerate(chunks):
+                    async for group in translate_groups(chunk, allow_prefetch=can_prefetch and index == len(chunks) - 1):
+                        yield group
+
+            async for group in completed_groups():
+                for ctx, _ in group:
+                    self._notify_file_progress(ctx, 'translated')
+                # --- NEW: Handle Generate and Export for High-Quality Mode ---
+                if self.generate_and_export:
+                    logger.info("'Generate and Export' mode enabled. Skipping rendering.")
+                    for ctx, config in group:
+                        if getattr(ctx, 'translation_error', None):
+                            results.append(ctx)
+                            await report_completed_image_progress()
+                            continue
+                        await self._handle_generate_and_export(ctx, config)
+
+                        # ✅ 标记成功（导出翻译完成）
+                        ctx.success = True
+                        results.append(ctx)
+                        await report_completed_image_progress()
+                
+                    # ✅ 批次完成后立即清理内存
+                    self._cleanup_batch_memory(
+                        current_batch_images=None,
+                        preprocessed_contexts=group,
+                        keep_results=True
+                    )
+                
+                    continue # BUG FIX: Continue to the next batch instead of returning
+
+                # 阶段三：渲染并保存当前批次
+                for ctx, config in group:
+                    # 检查是否被取消
+                    await asyncio.sleep(0)
+                    self._check_cancelled()  # 检查取消标志
                     if getattr(ctx, 'translation_error', None):
                         results.append(ctx)
                         await report_completed_image_progress()
                         continue
-                    await self._handle_generate_and_export(ctx, config)
-
-                    # ✅ 标记成功（导出翻译完成）
-                    ctx.success = True
-                    results.append(ctx)
-                    await report_completed_image_progress()
-                
-                # ✅ 批次完成后立即清理内存
-                self._cleanup_batch_memory(
-                    current_batch_images=current_batch_images,
-                    preprocessed_contexts=preprocessed_contexts,
-                    keep_results=True
-                )
-                await self._report_progress(progress_state)
-                
-                continue # BUG FIX: Continue to the next batch instead of returning
-
-            # 阶段三：渲染并保存当前批次
-            for ctx, config in preprocessed_contexts:
-                # 检查是否被取消
-                await asyncio.sleep(0)
-                self._check_cancelled()  # 检查取消标志
-                if getattr(ctx, 'translation_error', None):
-                    results.append(ctx)
-                    await report_completed_image_progress()
-                    continue
-                try:
-                    if hasattr(ctx, 'input'):
-                        from .utils.generic import get_image_md5
-                        image_md5 = get_image_md5(ctx.input)
-                        if not self._restore_image_context(image_md5):
-                            self._set_image_context(config, ctx.input)
+                    try:
+                        if hasattr(ctx, 'input'):
+                            from .utils.generic import get_image_md5
+                            image_md5 = get_image_md5(ctx.input)
+                            if not self._restore_image_context(image_md5):
+                                self._set_image_context(config, ctx.input)
                     
-                    # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
-                    if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
-                        ctx = await self._complete_translation_pipeline(ctx, config)
+                        # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
+                        if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
+                            ctx = await self._complete_translation_pipeline(ctx, config)
                     
-                    # --- BEGIN SAVE LOGIC ---
-                    if save_info and ctx.result:
-                        try:
-                            self._save_and_cleanup_context(ctx, save_info, config, "HQ")
-                        except Exception as save_err:
-                            logger.error(f"Error saving high-quality result for {os.path.basename(ctx.image_name)}: {save_err}")
-                            import traceback
-                            logger.error(traceback.format_exc())
-                    # --- END SAVE LOGIC ---
+                        # --- BEGIN SAVE LOGIC ---
+                        if save_info and ctx.result:
+                            try:
+                                self._save_and_cleanup_context(ctx, save_info, config, "HQ")
+                            except Exception as save_err:
+                                logger.error(f"Error saving high-quality result for {os.path.basename(ctx.image_name)}: {save_err}")
+                                import traceback
+                                logger.error(traceback.format_exc())
+                        # --- END SAVE LOGIC ---
 
-                    # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                    if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
-                        # 使用循环变量中的config，而不是从ctx中获取
-                        self._save_text_to_file(ctx.image_name, ctx, config)
+                        # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
+                        if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
+                            # 使用循环变量中的config，而不是从ctx中获取
+                            self._save_text_to_file(ctx.image_name, ctx, config)
 
-                    # ✅ 标记成功
-                    if not save_info:
-                        ctx.success = True
-                    # ✅ 清理中间处理图像（保留text_regions等元数据）
-                    self._cleanup_context_memory(ctx, keep_result=True)
+                        # ✅ 标记成功
+                        if not save_info:
+                            ctx.success = True
+                        # ✅ 清理中间处理图像（保留text_regions等元数据）
+                        self._cleanup_context_memory(ctx, keep_result=True)
 
-                    results.append(ctx)
-                    await report_completed_image_progress()
-                except Exception as e:
-                    logger.error(f"Error rendering image: {e}")
-                    if not self.ignore_errors:
-                        raise RuntimeError(f"Rendering failed for {os.path.basename(ctx.image_name) if hasattr(ctx, 'image_name') else 'Unknown'}: {e}") from e
-                    ctx = self._mark_context_failure(ctx, e, stage='rendering')
-                    results.append(ctx)
-                    await report_completed_image_progress()
+                        results.append(ctx)
+                        await report_completed_image_progress()
+                    except Exception as e:
+                        logger.error(f"Error rendering image: {e}")
+                        if not self.ignore_errors:
+                            raise RuntimeError(f"Rendering failed for {os.path.basename(ctx.image_name) if hasattr(ctx, 'image_name') else 'Unknown'}: {e}") from e
+                        ctx = self._mark_context_failure(ctx, e, stage='rendering')
+                        results.append(ctx)
+                        await report_completed_image_progress()
             
-            # ✅ 批次完成后立即清理内存（但保留翻译历史供下一批次使用）
-#             import gc
-            # 1. 清理batch_data中的图像引用
-            for data in batch_data:
-                if 'image' in data:
-                    data['image'] = None
-            batch_data.clear()
-            
-            # 2. 使用统一清理方法
-            self._cleanup_batch_memory(
-                preprocessed_contexts=preprocessed_contexts,
-                keep_results=True
-            )
-            
-            logger.debug(f'[MEMORY] Batch {batch_num} cleanup completed (kept translation history for context)')
-            await self._report_progress(progress_state)
 
-        logger.info(f"High quality translation completed: processed {len(results)} images")
+            if batch_num == 1 and priority is not None:
+                # Keep the early result out of earlier pages' history. Introduce it
+                # through the normal resume cursor only after its source position.
+                page = preprocessed_contexts[0][0]
+                if page.success and page.text_regions:
+                    path = os.path.abspath(input_path(images_with_configs[priority]))
+                    if not self._resume_context_order:
+                        self._resume_context_order = {
+                            os.path.abspath(input_path(item)): index for index, item in enumerate(images_with_configs)
+                        }
+                    entries = self._build_page_context_entries(page)
+                    self._resume_context_pages.append((self._resume_context_order[path], path, entries))
+                    self._resume_context_pages.sort(key=lambda item: item[0])
+                self.all_page_translations.clear()
+                self._original_page_texts.clear()
+                self._resume_context_cursor = 0
+            self._cleanup_batch_memory(preprocessed_contexts=preprocessed_contexts, keep_results=True)
+            await report_completed_image_progress()
+
+        logger.info("High quality translation completed: processed %s images", len(results))
         return results
+
+    @staticmethod
+    def _is_reader_batch_service_error(exc):
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            seen.add(id(exc))
+            if (isinstance(exc, TimeoutError) or getattr(exc, 'status_code', None) in (502, 503, 504)
+                    or re.search(r'\b(?:status|HTTP)\s+(?:502|503|504)\b', str(exc), re.IGNORECASE)):
+                return True
+            exc = exc.__cause__ or exc.__context__
+        return False
+
+    async def _prepare_hq_pages(self, items, checkpoints):
+        if not items:
+            return []
+        images, failures = self._materialize_batch_inputs(items)
+        prepared = [(ctx, ctx.config) for ctx in failures]
+        for image, config in images:
+            await asyncio.sleep(0)
+            self._check_cancelled()
+            try:
+                self._set_image_context(config, image)
+                from .utils.generic import get_image_md5
+
+                self._save_current_image_context(get_image_md5(image))
+                name = getattr(image, 'name', None)
+                path = checkpoints.page_path(name) if checkpoints else None
+                ctx = checkpoints.load(path, image) if checkpoints else None
+                if ctx is None:
+                    ctx = await self._preprocess_with_resource_fallback(image, config)
+                    ctx.reader_checkpoint_path = path
+                    if checkpoints:
+                        checkpoints.save(path, ctx, translated=False)
+                if name:
+                    ctx.image_name = name
+                self._notify_file_progress(ctx, 'preprocessed')
+            except Exception as exc:
+                logger.error("Error pre-processing image %s: %s", getattr(image, 'name', ''), exc, exc_info=True)
+                ctx = self._build_stage_error_context(image, exc, config, stage='preprocessing')
+            prepared.append((ctx, config))
+        return prepared
+
+    async def _translate_hq_group(self, group, *, reader=False):
+        batch_data, mapped = [], []
+        for ctx, config in group:
+            if ctx.translation_error or ctx.reader_checkpoint_translated:
+                continue
+            regions = [region for region in ctx.text_regions or [] if region.text is not None]
+            start = len(mapped) + 1
+            mapped.extend(regions)
+            batch_data.append({
+                'image': ctx.input, 'text_regions': regions,
+                'text_order': list(range(start, start + len(regions))),
+                'upscaled_size': ctx.img_rgb.shape[:2] if ctx.img_rgb is not None else None,
+                'original_texts': [region.text for region in regions],
+            })
+
+        if mapped:
+            first, config = group[0]
+            if reader and sum(bool(data['original_texts']) for data in batch_data) > 1:
+                # A multi-page Reader request gets one attempt per configured endpoint
+                # before the parent workflow can split a transient service failure by page.
+                config = config.model_copy(deep=True)
+                config.cli.attempts = 0
+            enhanced = Context(input=first.input, img_rgb=first.img_rgb, high_quality_batch_data=batch_data,
+                               text_regions=mapped)
+            enhanced = await self._load_and_prepare_prompts(config, enhanced)
+            logger.info("Sending batch data with %s images, %s text regions to high quality translator",
+                        len(batch_data), len(mapped))
+            texts = [region.text for region in mapped]
+            translated = await self._batch_translate_texts(
+                texts, config, enhanced, page_index=len(self.all_page_translations),
+                batch_index=None, batch_original_texts=None,
+            )
+            if reader and (len(translated) != len(mapped)
+                           or any(not isinstance(value, str) or not value.strip() for value in translated)):
+                raise RuntimeError("Reader translator returned an incomplete result")
+            for region, value in zip(mapped, translated):
+                region.translation = value
+                region.target_lang = config.translator.target_lang
+                region._alignment = config.render.alignment
+                region._direction = config.render.direction
+            for ctx, page_config in group:
+                if ctx.text_regions and not ctx.reader_checkpoint_translated and not ctx.translation_error:
+                    ctx.text_regions = await self._apply_post_translation_processing(ctx, page_config)
+
+        for ctx, _ in group:
+            if ctx.text_regions and not ctx.translation_error:
+                self.all_page_translations.append(self._build_page_context_entries(ctx))
+                self._original_page_texts.append({
+                    i: getattr(region, 'text_raw', region.text) for i, region in enumerate(ctx.text_regions)
+                })
+                self._prune_context_history()
 
     def _prepare_resume_context(self, plan: BatchInputPlan) -> None:
         """Install one complete backend batch plan's ordered resume history."""

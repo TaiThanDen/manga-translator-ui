@@ -191,6 +191,19 @@ class HandleTests(NativeCase):
         self.assertEqual([(r["kind"], r["item"], r["role"], r["state"]) for r in rows],
                          [("chapter", EN, "reference", "pending")])
 
+    def test_chapter_total_can_arrive_before_import_and_ignores_invalid_updates(self):
+        message = {"kind": "chapter-total", "id": EN, "total": 21}
+        result, launch = self.run_handle(frame(message))
+        self.assertEqual(result, {"ok": True})
+        launch.assert_not_called()
+        for total in (True, -1, "21", 100001):
+            with self.subTest(total=total), self.assertRaises(ValueError):
+                self.run_handle(frame({**message, "total": total}))
+        with store.database() as db:
+            self.assertEqual(tuple(db.execute("SELECT work,total FROM mangadex_chapter_totals").fetchone()),
+                             (EN, 21))
+        self.assertEqual(self.inbox(), [])
+
     def test_pair_success_and_duplicate(self):
         message = {"kind": "pair", "id": EN, "role": "translate", "metadata": {"reference": VI}}
         self.run_handle(frame(message))
@@ -292,6 +305,30 @@ class StatusAndDuplicateTests(NativeCase):
     def send(self, payload, **kwargs):
         return self.run_handle(frame(payload), **kwargs)
 
+    def save_chapter(self, item):
+        page = self.tmp / (item + ".png")
+        page.touch()
+        with store.database() as db:
+            db.execute("INSERT OR IGNORE INTO works(id,title) VALUES(?,?)", (EN, "Ga Đêm"))
+            db.execute("INSERT INTO chapters(id,work,pages) VALUES(?,?,?)",
+                       (item, EN, json.dumps([str(page)])))
+        return page
+
+    def test_targeted_status_reports_saved_pages_and_keeps_old_job_visible(self):
+        self.put("processing")
+        with store.database() as db:
+            db.execute("INSERT INTO inbox_progress SELECT id,2,3 FROM inbox")
+        for index in range(native.STATUS_LIMIT + 1):
+            self.put("pending", item="%08d-0000-0000-0000-000000000000" % index)
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        job = result["jobs"][0]
+        self.assertEqual((job["item"], job["state"], job["completed"], job["total"]),
+                         (EN, "processing", 2, 3))
+        with store.database() as db:
+            db.execute("UPDATE inbox SET state='pending' WHERE item=?", (EN,))
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertNotIn("total", result["jobs"][0])
+
     def test_status_is_read_only_and_does_not_launch(self):
         self.put("failed", "MangaDex đang giới hạn yêu cầu. Thử lại sau.")
         self.put("done", "", item=VI)
@@ -355,10 +392,24 @@ class StatusAndDuplicateTests(NativeCase):
 
     def test_done_is_not_requeued_without_force(self):
         self.put("done")
+        self.save_chapter(EN)
         result, launch = self.send({"kind": "chapter", "id": EN, "role": "translate"})
         self.assertEqual(result, {"ok": True, "duplicate": "done"})
         launch.assert_not_called()
         self.assertEqual(self.inbox()[0]["state"], "done")
+
+    def test_missing_saved_page_clears_completion_and_allows_reimport(self):
+        self.put("done")
+        page = self.save_chapter(EN)
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertEqual(result["jobs"][0]["state"], "done")
+        page.unlink()
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertEqual(result["jobs"][0]["state"], "failed")
+        result, launch = self.send({"kind": "chapter", "id": EN, "role": "translate"})
+        self.assertEqual(result, {"ok": True})
+        launch.assert_called_once()
+        self.assertEqual(self.inbox()[0]["state"], "pending")
 
     def test_force_requeues_done(self):
         self.put("done")
@@ -380,6 +431,7 @@ class StatusAndDuplicateTests(NativeCase):
 
     def test_batch_counts_duplicates_and_launches_once(self):
         self.put("done", item=VI)
+        self.save_chapter(VI)
         result, launch = self.send({"kind": "batch", "ids": [EN, VI, ID3, EN], "role": "translate"})
         self.assertEqual(result, {"ok": True, "queued": 2, "duplicate": 1})
         launch.assert_called_once()

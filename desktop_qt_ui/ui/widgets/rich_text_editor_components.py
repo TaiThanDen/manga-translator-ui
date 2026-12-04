@@ -22,13 +22,10 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     CaptionLabel,
-    CheckBox,
-    DoubleSpinBox,
     LineEdit,
     PushButton,
     ScrollArea,
     SimpleCardWidget,
-    SpinBox,
     TextEdit,
     TogglePushButton,
     ToolButton,
@@ -38,6 +35,7 @@ from qfluentwidgets import (
 from qfluentwidgets import (
     FluentIcon as FIF,
 )
+from ui.widgets.motion_widgets import SwitchButton, DoubleSpinBox, SpinBox
 
 from editor.rich_text_editing import StyledTextSegment
 from services import get_config_service, get_i18n_manager
@@ -497,7 +495,7 @@ class RubyEditBar(QWidget):
         self.input.installEventFilter(self)
         self.apply_button = PushButton(self)
         self.apply_button.setMinimumSize(48, 28)
-        self.inherit_check = CheckBox(self)
+        self.inherit_check = SwitchButton(self)
         self.inherit_check.setChecked(bool(inherit))
         self.inherit_check.setMinimumWidth(64)
         layout.addWidget(self.input, 1)
@@ -513,14 +511,14 @@ class RubyEditBar(QWidget):
             lambda: self.editing_finished.emit(self.input.text())
         )
         self.input.textChanged.connect(self.text_changed)
-        self.inherit_check.toggled.connect(self.inherit_changed.emit)
+        self.inherit_check.checkedChanged.connect(self.inherit_changed.emit)
         self.refresh_ui_texts()
 
     def refresh_ui_texts(self) -> None:
         self.input.setPlaceholderText(_tr("Ruby text"))
         self.apply_button.setText(_tr("Apply"))
         self.apply_button.setAccessibleName(_tr("Apply"))
-        self.inherit_check.setText(_tr("Inherit"))
+        self.inherit_check.setLabel(_tr("Inherit"))
         self.inherit_check.setToolTip(_tr("Apply body style to ruby text"))
         self.inherit_check.setAccessibleName(_tr("Apply body style to ruby text"))
 

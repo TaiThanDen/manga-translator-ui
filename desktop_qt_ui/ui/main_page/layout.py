@@ -20,6 +20,7 @@ _PROMPT_EXTENSIONS = (".yaml", ".yml", ".json", ".txt")
 
 def _set_prompt_status(self, translation_key: str, **kwargs):
     if hasattr(self, "prompt_status_label"):
+        self._prompt_status_message = (translation_key, kwargs)
         self.prompt_status_label.setText(self._t(translation_key, **kwargs))
 
 
@@ -187,20 +188,21 @@ def refresh_prompt_manager(self):
                 is_current=(prompt == selected_filename),
                 tooltip_text=self._t("Current prompt: {filename}", filename=prompt),
             )
+            if prompt == selected_filename:
+                item.setText(f"{prompt} · {self._t('Prompt in use')}")
             self.prompt_list_widget.addItem(item)
     finally:
         self.prompt_list_widget.blockSignals(False)
 
-    if preferred_filename:
-        matching_item = _find_asset_item(self.prompt_list_widget, preferred_filename)
-        if matching_item:
-            self.prompt_list_widget.setCurrentItem(matching_item)
-    else:
-        self.prompt_list_widget.clearSelection()
+    matching_item = _find_asset_item(self.prompt_list_widget, preferred_filename)
+    if matching_item is not None:
+        self.prompt_list_widget.setCurrentItem(matching_item)
+    elif self.prompt_list_widget.count():
+        self.prompt_list_widget.setCurrentRow(0)
 
     self._prompt_manager_signature = signature
-    if not self.prompt_list_widget.currentItem() and hasattr(self, "prompt_preview_panel"):
-        self.prompt_preview_panel.clear()
+    if not self.prompt_list_widget.currentItem():
+        self._on_prompt_selection_changed(None, None)
     _set_prompt_status(self, "Found {count} prompt files.", count=len(prompt_files))
 
 
@@ -221,6 +223,8 @@ def on_prompt_selection_changed(self, current, previous):
     """Prompt 列表选中变化时加载预览。"""
     if not hasattr(self, "prompt_preview_panel"):
         return
+    for action in (self.prompt_copy_button, self.prompt_rename_button, self.prompt_delete_button):
+        action.setEnabled(current is not None)
     if not current:
         self.prompt_preview_panel.clear()
         return
@@ -387,6 +391,8 @@ def copy_selected_prompt(self):
     self._refresh_prompt_manager()
     _select_prompt_item(self, target_filename)
     _set_prompt_status(self, "Copied: {filename}", filename=target_filename)
+    from ui.widgets.motion_feedback import copy_confirmation
+    copy_confirmation(self.prompt_menu_button)
 
 
 def rename_selected_prompt(self):

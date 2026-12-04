@@ -8,23 +8,40 @@
       "title": "General",
       "marked": false,
       "items": [
-        "cli.verbose",
-        "cli.ignore_errors",
+        {
+          "kind": "divider",
+          "title": "Performance"
+        },
         "cli.use_gpu",
         "cli.disable_onnx_gpu",
+        "app.unload_models_after_translation",
+        {
+          "kind": "divider",
+          "title": "Batch processing"
+        },
+        "cli.batch_size",
+        "cli.reader_adaptive_batch",
+        "cli.batch_concurrent",
+        {
+          "kind": "divider",
+          "title": "Output files"
+        },
         "cli.format",
         "cli.overwrite",
         "cli.skip_no_text",
         "cli.save_text",
         "cli.save_quality",
-        "cli.attempts",
-        "cli.batch_size",
-        "cli.batch_concurrent",
-        "use_custom_api_params",
         "cli.save_to_source_dir",
         "cli.export_editable_psd",
         "cli.psd_script_only",
-        "app.unload_models_after_translation"
+        {
+          "kind": "divider",
+          "title": "Errors and diagnostics"
+        },
+        "cli.attempts",
+        "cli.ignore_errors",
+        "cli.verbose",
+        "use_custom_api_params"
       ]
     },
     {
@@ -35,6 +52,30 @@
         "cli.resource_cpu_percent",
         "cli.resource_ram_percent",
         "cli.resource_vram_percent"
+      ]
+    },
+    {
+      "id": "tab_custom_7",
+      "title": "Detection",
+      "marked": false,
+      "items": [
+        "detector.detector",
+        "detector.import_yolo_labels",
+        "detector.use_yolo_obb",
+        "detector.use_sfx_filter",
+        "detector.sfx_filter_include_bubble_text",
+        "detector.min_box_area_ratio",
+        {
+          "kind": "divider",
+          "title": "Advanced"
+        },
+        "detector.detection_size",
+        "detector.det_rearrange_min_effective_short_side",
+        "detector.text_threshold",
+        "detector.box_threshold",
+        "detector.unclip_ratio",
+        "detector.yolo_obb_conf",
+        "detector.yolo_obb_overlap_threshold"
       ]
     },
     {
@@ -63,30 +104,6 @@
         "ocr.merge_gamma",
         "ocr.merge_sigma",
         "ocr.merge_edge_ratio_threshold"
-      ]
-    },
-    {
-      "id": "tab_custom_7",
-      "title": "Detection",
-      "marked": false,
-      "items": [
-        "detector.detector",
-        "detector.import_yolo_labels",
-        "detector.use_yolo_obb",
-        "detector.use_sfx_filter",
-        "detector.sfx_filter_include_bubble_text",
-        "detector.min_box_area_ratio",
-        {
-          "kind": "divider",
-          "title": "Advanced"
-        },
-        "detector.detection_size",
-        "detector.det_rearrange_min_effective_short_side",
-        "detector.text_threshold",
-        "detector.box_threshold",
-        "detector.unclip_ratio",
-        "detector.yolo_obb_conf",
-        "detector.yolo_obb_overlap_threshold"
       ]
     },
     {

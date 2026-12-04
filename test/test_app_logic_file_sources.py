@@ -6,6 +6,8 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "desktop_qt_ui"))
@@ -13,6 +15,7 @@ sys.path.insert(0, str(ROOT / "desktop_qt_ui"))
 import desktop_qt_ui.app_logic as app_logic_module
 from desktop_qt_ui.app_logic import MainAppLogic
 from desktop_qt_ui.ui.main_page import runtime as main_view_runtime
+from services.i18n_service import I18nManager
 
 
 class _Signal:
@@ -142,7 +145,11 @@ def test_parent_source_collapses_children_and_readding_excluded_descendant(monke
     assert logic.excluded_subfolders == set()
 
 
-def test_stopping_state_remains_until_worker_and_cleanup_finish(monkeypatch):
+@pytest.mark.parametrize(("locale", "stopping", "stopped"), [
+    ("zh_CN", "停止中...", "任务已停止"),
+    ("vi_VN", "Đang dừng...", "Đã dừng tác vụ"),
+])
+def test_stopping_state_remains_until_worker_and_cleanup_finish(monkeypatch, locale, stopping, stopped):
     class State:
         def __init__(self):
             self.translating = True
@@ -191,6 +198,7 @@ def test_stopping_state_remains_until_worker_and_cleanup_finish(monkeypatch):
         _cleanup_future=None,
         _shutdown_started=False,
         _ui_log=lambda *_args: None,
+        _t=I18nManager(config_language=locale).translate,
     )
 
     def start_cleanup():
@@ -212,7 +220,7 @@ def test_stopping_state_remains_until_worker_and_cleanup_finish(monkeypatch):
     assert worker.stopped
     assert logic._stop_requested
     assert state.translating
-    assert state.status == "正在停止..."
+    assert state.status == stopping
     assert main_view.stopping
 
     delayed_button = SimpleNamespace(
@@ -232,7 +240,7 @@ def test_stopping_state_remains_until_worker_and_cleanup_finish(monkeypatch):
 
     assert not logic._stop_requested
     assert not state.translating
-    assert state.status == "任务已停止"
+    assert state.status == stopped
     assert main_view.reset
 
 
@@ -263,3 +271,73 @@ def test_shutdown_waits_for_worker_before_qt_teardown():
     assert calls == ["worker.stop", ("executor.shutdown", True, True)]
     assert logic._shutdown_started
     assert logic.current_worker is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "target", "provider", "scene_prompt"),
+    [
+        ("Normal Translation", "VIN", "openai", False),
+        ("Free Translation", "VIN", "gemini_hq", True),
+        ("Free Translation", "ENG", "gemini_hq", None),
+        ("Free Translation", "VIN", "google", None),
+        ("Export Original Text", "VIN", "openai", False),
+    ],
+)
+def test_file_translation_workflow_reaches_task_config(
+    tmp_path, monkeypatch, mode, target, provider, scene_prompt
+):
+    from PyQt6.QtWidgets import QMessageBox
+
+    from core.config_models import AppSettings
+    from manga_translator.config import TranslatorConfig
+
+    config = AppSettings(
+        app={"last_output_path": str(tmp_path)},
+        translator={"target_lang": target, "translator": provider},
+        cli={"free_translation": True},
+    )
+    saved_configs = []
+    active_index = [0]
+    config_service = SimpleNamespace(
+        get_config=lambda: config,
+        set_config=lambda _: None,
+        save_config_file=lambda: saved_configs.append(config.model_dump_json()),
+    )
+    view = SimpleNamespace(
+        config_service=config_service,
+        update_start_button_text=lambda: None,
+        workflow_mode_combo=SimpleNamespace(
+            currentIndex=lambda: active_index[0],
+            blockSignals=lambda _: None,
+            setCurrentIndex=lambda index: active_index.__setitem__(0, index),
+        ),
+    )
+    mode_index = next(
+        index for index, (_, label) in enumerate(main_view_runtime.WORKFLOW_MODES) if label == mode
+    )
+    main_view_runtime.on_workflow_mode_changed(view, mode_index)
+    config = AppSettings.model_validate_json(saved_configs[0])
+    main_view_runtime.sync_workflow_mode_from_config(view)
+    assert active_index == [mode_index]
+    assert config.cli.template is (mode == "Export Original Text")
+    assert config.cli.free_translation is (mode == "Free Translation")
+
+    scans = []
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    logic = _logic()
+    logic.config_service = config_service
+    logic.source_files = [str(tmp_path / "page.png")]
+    logic._scan_future = logic._translate_future = logic._cleanup_future = None
+    logic._validate_runtime_api_requirements = lambda _: True
+    logic._t = lambda key: key
+    logic.start_file_scanning = scans.append
+
+    MainAppLogic.start_backend_task(logic)
+    if scene_prompt is None:
+        assert not scans
+        assert warnings[0][1] == "Free Translation"
+    else:
+        assert not warnings
+        translator = TranslatorConfig(**scans[0]["translator"])
+        assert translator.mangat_scene_translation is scene_prompt

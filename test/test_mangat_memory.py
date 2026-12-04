@@ -16,6 +16,7 @@ from desktop_qt_ui import mangat_store as store
 class MemoryTest(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"MANGAT_LIBRARY_SETTINGS_DIR": str(self.temp / "settings")}))
         self.enterContext(patch.object(store, "ROOT", self.temp))
 
     def seed(self):
@@ -128,7 +129,7 @@ class MemoryTest(unittest.TestCase):
         with store.database() as db:
             db.execute("INSERT INTO chapter_memory_jobs(revision,chapter,target,paths) VALUES (?,?,?,?)",
                        (revision, "en8", "VIN", json.dumps(["a.png"])))
-        view = SimpleNamespace(continuation_job=None, memory_revision=None,
+        view = SimpleNamespace(continuation_job=None, continuous_run=None, memory_revision=None,
                                status=MagicMock(), start_continuation_job=MagicMock(return_value=True))
         view.finish_memory_job = lambda state: Library.finish_memory_job(view, state)
 

@@ -66,6 +66,8 @@ from services.state_manager import AppStateKey
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.font_list import fonts_directory
 from utils.resource_guard import ResourceGuard
+from desktop_qt_ui.mangat_memory import SUPPORTED as MANGAT_TRANSLATION_PROVIDERS
+from desktop_qt_ui.utils.translation_source import changed_translation_source
 
 
 @dataclass
@@ -124,8 +126,10 @@ class MainAppLogic(QObject):
     output_path_updated = pyqtSignal(str)
     task_completed = pyqtSignal(list, str)
     file_translated = pyqtSignal(dict)
+    file_translation_progress = pyqtSignal(str, str)
     error_dialog_requested = pyqtSignal(str)
     warning_dialog_requested = pyqtSignal(str)
+    translation_restart_requested = pyqtSignal()
     render_setting_changed = pyqtSignal()
     file_sources_changed = pyqtSignal()
 
@@ -267,7 +271,7 @@ class MainAppLogic(QObject):
             None,
         )
         if callable(api_candidate_validator):
-            return bool(api_candidate_validator())
+            return bool(api_candidate_validator(config))
 
         env_vars = self._collect_runtime_env_values()
         missing = self.config_service.get_missing_runtime_api_requirements(config, env_vars)
@@ -595,9 +599,9 @@ class MainAppLogic(QObject):
                     model=model.strip(),
                     messages=[{"role": "user", "content": "test"}],
                 )
-                return True, f"连接成功，模型 {model.strip()} 可用"
+                return True, self._t("Connection successful. Model {model} is available.", model=model.strip())
             await client.models.list()
-            return True, "连接成功"
+            return True, self._t("API connection test successful!")
         finally:
             await client.close()
 
@@ -641,7 +645,7 @@ class MainAppLogic(QObject):
                     }
                 ],
             )
-            return True, f"连接成功，OCR 模型 {model_name} 可用"
+            return True, self._t("Connection successful. OCR model {model} is available.", model=model_name)
         finally:
             await client.close()
 
@@ -691,7 +695,7 @@ class MainAppLogic(QObject):
                     provider_name="OpenAI API Test",
                     logger=self.logger,
                 )
-                return True, f"连接成功，图像模型 {model_name} 可用"
+                return True, self._t("Connection successful. Image model {model} is available.", model=model_name)
             finally:
                 await client.close()
         except ImportError:
@@ -709,7 +713,7 @@ class MainAppLogic(QObject):
                     prompt="Generate a simple test image.",
                     size="1024x1024",
                 )
-                return True, f"连接成功，图像模型 {model_name} 可用"
+                return True, self._t("Connection successful. Image model {model} is available.", model=model_name)
             finally:
                 await client.close()
 
@@ -729,9 +733,9 @@ class MainAppLogic(QObject):
             try:
                 if model and model.strip():
                     await client.models.generate_content(model=model.strip(), contents="test")
-                    return True, f"连接成功，模型 {model.strip()} 可用"
+                    return True, self._t("Connection successful. Model {model} is available.", model=model.strip())
                 await client.models.list()
-                return True, "连接成功"
+                return True, self._t("API connection test successful!")
             finally:
                 await client.close()
         except ImportError:
@@ -748,9 +752,9 @@ class MainAppLogic(QObject):
                 ) if http_options_kwargs else genai.Client(api_key=api_key)
                 if model and model.strip():
                     client.models.generate_content(model=model.strip(), contents="test")
-                    return True, f"连接成功，模型 {model.strip()} 可用"
+                    return True, self._t("Connection successful. Model {model} is available.", model=model.strip())
                 list(client.models.list())
-                return True, "连接成功"
+                return True, self._t("API connection test successful!")
 
             return await asyncio.get_running_loop().run_in_executor(None, sync_test)
 
@@ -780,7 +784,7 @@ class MainAppLogic(QObject):
             )
             try:
                 await client.models.generate_content(model=model_name, contents=contents)
-                return True, f"连接成功，OCR 模型 {model_name} 可用"
+                return True, self._t("Connection successful. OCR model {model} is available.", model=model_name)
             finally:
                 await client.close()
         except ImportError:
@@ -796,7 +800,7 @@ class MainAppLogic(QObject):
                     http_options=types.HttpOptions(**http_options_kwargs),
                 ) if http_options_kwargs else genai.Client(api_key=api_key)
                 client.models.generate_content(model=model_name, contents=contents)
-                return True, f"连接成功，OCR 模型 {model_name} 可用"
+                return True, self._t("Connection successful. OCR model {model} is available.", model=model_name)
 
             return await asyncio.get_running_loop().run_in_executor(None, sync_test)
 
@@ -838,7 +842,7 @@ class MainAppLogic(QObject):
                 response = await client.models.generate_content(**request_kwargs)
                 if not self._extract_gemini_image_bytes(response):
                     raise RuntimeError(self._t("api_test_error_gemini_no_image"))
-                return True, f"连接成功，图像模型 {model_name} 可用"
+                return True, self._t("Connection successful. Image model {model} is available.", model=model_name)
             finally:
                 await client.close()
         except ImportError:
@@ -866,7 +870,7 @@ class MainAppLogic(QObject):
                 )
                 if not self._extract_gemini_image_bytes(response):
                     raise RuntimeError(self._t("api_test_error_gemini_no_image"))
-                return True, f"连接成功，图像模型 {model_name} 可用"
+                return True, self._t("Connection successful. Image model {model} is available.", model=model_name)
 
             return await asyncio.get_running_loop().run_in_executor(None, sync_test)
 
@@ -909,7 +913,7 @@ class MainAppLogic(QObject):
                                 model=model,
                                 messages=[{"role": "user", "content": "test"}]
                             )
-                            return True, f"连接成功，模型 {model} 可用"
+                            return True, self._t("Connection successful. Model {model} is available.", model=model)
                         except Exception as e:
                             return False, self._t(
                                 "api_test_error_model_unavailable",
@@ -918,7 +922,7 @@ class MainAppLogic(QObject):
                             )
                     else:
                         await client.models.list()
-                        return True, "连接成功"
+                        return True, self._t("API connection test successful!")
                 finally:
                     await client.close()
             
@@ -968,7 +972,7 @@ class MainAppLogic(QObject):
                     model_ids = [m.id for m in models_response.data]
                     model_ids.sort(reverse=True)  # 新模型在前
                     
-                    return True, model_ids, "获取成功"
+                    return True, model_ids, self._t("Model list loaded.")
                 finally:
                     await client.close()
             
@@ -989,7 +993,7 @@ class MainAppLogic(QObject):
                     try:
                         models_response = await client.models.list()
                         model_ids = [m.id for m in models_response]
-                        return True, model_ids, "获取成功"
+                        return True, model_ids, self._t("Model list loaded.")
                     finally:
                         await client.close()
                 except ImportError:
@@ -1018,7 +1022,7 @@ class MainAppLogic(QObject):
                         ) if http_options_kwargs else genai.Client(api_key=api_key)
                         models = list(client.models.list())
                         model_names = [m.name.replace("models/", "") for m in models]
-                        return True, model_names, "获取成功"
+                        return True, model_names, self._t("Model list loaded.")
 
                     return await loop.run_in_executor(None, sync_get_models)
             
@@ -1035,7 +1039,7 @@ class MainAppLogic(QObject):
                 try:
                     models_response = await client.models.list()
                     model_ids = [m.id for m in models_response.data]
-                    return True, model_ids, "获取成功"
+                    return True, model_ids, self._t("Model list loaded.")
                 finally:
                     await client.close()
             
@@ -1150,16 +1154,16 @@ class MainAppLogic(QObject):
                 "mangajanai": "MangaJaNai"
             },
             "renderer": {
-                "default": "Default",
-                "openai_renderer": "OpenAI Renderer",
-                "gemini_renderer": "Gemini Renderer",
+                "default": self._t("Local Qt renderer"),
+                "openai_renderer": self._t("OpenAI Renderer"),
+                "gemini_renderer": self._t("Gemini Renderer"),
                 "none": self._t("translator_none"),
             },
             "colorizer": {
                 "none": self._t("translator_none"),
-                "mc2": "Manga Colorization v2",
-                "openai_colorizer": "OpenAI Colorizer",
-                "gemini_colorizer": "Gemini Colorizer",
+                "mc2": self._t("Manga Colorization v2"),
+                "openai_colorizer": self._t("OpenAI Colorizer"),
+                "gemini_colorizer": self._t("Gemini Colorizer"),
             },
             "layout_mode": {
                 'smart_scaling': self._t("layout_mode_smart_scaling"),
@@ -1332,6 +1336,7 @@ class MainAppLogic(QObject):
                     "template": self._t("label_template"),
                     "save_quality": self._t("label_save_quality"),
                     "batch_size": self._t("label_batch_size"),
+                    "reader_adaptive_batch": self._t("label_reader_adaptive_batch"),
                     "batch_concurrent": self._t("label_batch_concurrent"),
                     "generate_and_export": self._t("label_generate_and_export"),
                     "export_editable_psd": self._t("label_export_editable_psd"),
@@ -1447,7 +1452,7 @@ class MainAppLogic(QObject):
                 None,
                 self._t("Export Config"),
                 "manga_translator_config.json",
-                "JSON Files (*.json)"
+                self._t("JSON Files (*.json)"),
             )
             
             if not file_path:
@@ -1502,7 +1507,7 @@ class MainAppLogic(QObject):
                 None,
                 self._t("Import Config"),
                 "",
-                "JSON Files (*.json)"
+                self._t("JSON Files (*.json)"),
             )
             
             if not file_path:
@@ -1762,7 +1767,7 @@ class MainAppLogic(QObject):
     def start_file_scanning(self, task_config: dict):
         """启动后台文件扫描任务"""
         self.state_manager.set_translating(True)
-        self.state_manager.set_status_message("正在准备文件...")
+        self.state_manager.set_status_message(self._t("Preparing files..."))
 
         self._scan_request_id += 1
         request_id = self._scan_request_id
@@ -1784,7 +1789,7 @@ class MainAppLogic(QObject):
 
         def run_after_config_flush():
             if not self.config_service.flush_pending_writes():
-                scanner_worker._emit_error("配置或 API Key 保存失败，任务未启动")
+                scanner_worker._emit_error(self._t("Task configuration save failed"))
                 return
             scanner_worker.run()
 
@@ -1793,7 +1798,7 @@ class MainAppLogic(QObject):
         except RuntimeError as exc:
             self.current_worker = None
             self.state_manager.set_translating(False)
-            self.state_manager.set_status_message("任务启动失败")
+            self.state_manager.set_status_message(self._t("Task could not start"))
             self._ui_log(f"Failed to start file scan: {exc}", "ERROR")
             return
 
@@ -1826,7 +1831,7 @@ class MainAppLogic(QObject):
         if not resolved_files:
             self._ui_log("No valid image files found; task aborted", "WARNING")
             self.state_manager.set_translating(False)
-            self.state_manager.set_status_message("就绪")
+            self.state_manager.set_status_message(self._t("Ready"))
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(
                 None,
@@ -1846,12 +1851,23 @@ class MainAppLogic(QObject):
         self._ui_log(f"Error scanning files: {error_msg}", "ERROR")
         self.current_worker = None
         self.state_manager.set_translating(False)
-        self.state_manager.set_status_message("扫描失败")
+        title = self._t("File scan failed")
+        self.state_manager.set_status_message(title)
         from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.critical(None, "扫描失败", f"扫描文件时出错:\n{error_msg}")
+        QMessageBox.critical(None, title, self._t("file_scan_error_details", error=error_msg))
 
-    def _start_translation_worker(self, files_to_process, task_config, *, source_map=None):
+    def _start_translation_worker(self, files_to_process, task_config, *, source_map=None, page_progress=False,
+                                  notify_success=True):
         """启动翻译工作线程（内部方法，由扫描完成后调用）"""
+        changed_source = changed_translation_source()
+        if changed_source is not None:
+            self._ui_log(f"Translation worker skipped after source update: {changed_source}", "WARNING")
+            self.state_manager.set_translating(False)
+            self.state_manager.set_status_message(self._t("translation_restart_title"))
+            self._cleanup_after_task()
+            self.translation_restart_requested.emit()
+            return False
+
         self.saved_files_count = 0
         self.completed_output_sources.clear()
         self._last_progress_log_at = 0.0
@@ -1868,7 +1884,7 @@ class MainAppLogic(QObject):
             output_folder=task_config.get("app", {}).get("last_output_path", ""),
             root_dir=self.config_service.root_dir,
             file_to_folder_map=self.file_to_folder_map.copy() if source_map is None else source_map,
-            finished_callback=lambda results: self.on_task_finished(results, task_id),
+            finished_callback=lambda results: self.on_task_finished(results, task_id, notify_success=notify_success),
             error_callback=lambda error: self.on_task_error(error, task_id),
             progress_callback=lambda current, total, message: self.on_task_progress(
                 current, total, message, task_id
@@ -1876,6 +1892,9 @@ class MainAppLogic(QObject):
             file_completed_callback=lambda info: self.on_file_completed(
                 info, task_id
             ),
+            file_progress_callback=(
+                lambda path, stage: self.on_file_translation_progress(path, stage, task_id)
+            ) if page_progress else None,
             resource_callback=lambda message: self.on_task_resource_status(message, task_id),
         )
         
@@ -1886,23 +1905,24 @@ class MainAppLogic(QObject):
         except RuntimeError as exc:
             self.current_worker = None
             self.state_manager.set_translating(False)
-            self.state_manager.set_status_message("任务启动失败")
+            self.state_manager.set_status_message(self._t("Task could not start"))
             self._ui_log(f"Failed to start translation task: {exc}", "ERROR")
             return False
 
         self._ui_log(f"Translation task started (task ID: {task_id})")
         self.state_manager.set_translating(True)
-        self.state_manager.set_status_message("正在翻译...")
+        self.state_manager.set_status_message(self._t("Translating..."))
 
     def start_library_translation(self, paths, output, language, context, *, reference=False,
-                                  scene_translation=False, rag_work=""):
+                                  scene_translation=False, rag_work="", reuse_checkpoints=True, priority_page=None,
+                                  notify_success=True):
         from PyQt6.QtWidgets import QMessageBox
 
         if self.state_manager.is_translating() or any(
             future is not None and not future.done()
             for future in (self._scan_future, self._translate_future, self._cleanup_future)
         ):
-            QMessageBox.information(self.main_view, "MangaT", "Một tác vụ đang chạy. Hãy thử lại khi hoàn tất.")
+            QMessageBox.information(self.main_view, "MangaT", self._t("Another task is running. Try again when it finishes."))
             return False
         if not paths or not all(os.path.isfile(path) for path in paths):
             return False
@@ -1911,7 +1931,7 @@ class MainAppLogic(QObject):
         if not reference and not self._validate_runtime_api_requirements(config):
             return False
         if not self.config_service.flush_pending_writes():
-            QMessageBox.warning(self.main_view, "MangaT", "Không lưu được cài đặt dịch.")
+            QMessageBox.warning(self.main_view, "MangaT", self._t("Could not save translation settings."))
             return False
         os.makedirs(output, exist_ok=True)
         task = config.model_dump()
@@ -1921,24 +1941,31 @@ class MainAppLogic(QObject):
             if config.render.mangat_reader_font_family:
                 task["render"]["font_family"] = config.render.mangat_reader_font_family
         page_continuity = (not reference and language == "VIN"
-                           and config.translator.translator in {"gemini", "gemini_hq", "openai", "openai_hq"})
+                           and config.translator.translator in MANGAT_TRANSLATION_PROVIDERS)
         task["translator"].update(target_lang=language, mangat_context=context, extract_glossary=False,
                                   mangat_page_continuity=page_continuity,
                                   mangat_scene_translation=scene_translation and page_continuity,
                                   mangat_rag_work=rag_work if scene_translation and page_continuity else "")
         if reference:
             task["translator"]["translator"] = "none"
+        else:
+            task["reader_resume"] = {"reuse": reuse_checkpoints, "priority_page": priority_page}
+            if task['cli'].get('resource_protection', True) and task['cli'].get('reader_adaptive_batch'):
+                task['cli']['batch_concurrent'] = False
         task["cli"].update(
             template=reference, load_text=False, translate_json_only=False,
             generate_and_export=False, colorize_only=False, upscale_only=False,
             inpaint_only=False, save_to_source_dir=False, replace_translation=False,
             export_from_local_json=False, export_editable_psd=False, psd_script_only=False,
+            free_translation=False,
             save_text=True, overwrite=False, format="png",
         )
         if page_continuity:
             task["cli"]["context_size"] = max(2, task["cli"]["context_size"])
         self._stop_requested = False
-        return self._start_translation_worker(paths, task, source_map={}) is not False
+        return self._start_translation_worker(
+            paths, task, source_map={}, page_progress=not reference, notify_success=notify_success,
+        ) is not False
 
     def start_backend_task(self):
         """
@@ -1992,6 +2019,19 @@ class MainAppLogic(QObject):
             )
             return
 
+        if config.cli.free_translation and (
+            config.translator.target_lang != "VIN"
+            or config.translator.translator not in MANGAT_TRANSLATION_PROVIDERS
+        ):
+            from PyQt6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(
+                None,
+                self._t("Free Translation"),
+                self._t("Select Vietnamese as the target language and Gemini or OpenAI as the translator."),
+            )
+            return
+
         # 按当前所选功能精确校验 API Keys
         try:
             if not self._validate_runtime_api_requirements(config):
@@ -2008,9 +2048,11 @@ class MainAppLogic(QObject):
             return
 
         # 启动后台文件扫描
-        self.start_file_scanning(config.model_dump())
+        task_config = config.model_dump()
+        task_config["translator"]["mangat_scene_translation"] = config.cli.free_translation
+        self.start_file_scanning(task_config)
 
-    def on_task_finished(self, results, task_id):
+    def on_task_finished(self, results, task_id, *, notify_success=True):
         """处理后端已经保存完成的任务结果。"""
         # 检查任务ID是否匹配，防止已停止的任务更新状态
         if task_id != self.current_task_id:
@@ -2078,27 +2120,32 @@ class MainAppLogic(QObject):
                 )
                 self.warning_dialog_requested.emit(all_skipped_message)
             elif failed_count > 0:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件，失败 {failed_count} 个文件。")
+                self.state_manager.set_status_message(
+                    self._t("task_completed_with_failures", saved=self.saved_files_count, failed=failed_count)
+                )
             elif skipped_count > 0:
                 self.state_manager.set_status_message(
-                    f"任务完成，成功处理 {self.saved_files_count} 个文件，已跳过 {skipped_count} 个文件。"
+                    self._t("task_completed_with_skips", saved=self.saved_files_count, skipped=skipped_count)
                 )
             else:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件。")
+                self.state_manager.set_status_message(
+                    self._t("task_completed_status", saved=self.saved_files_count)
+                )
             
             # 重置主视图的进度条
             if hasattr(self, 'main_view') and self.main_view:
                 self.main_view.reset_progress()
             
             # 播放系统提示音
-            try:
-                from PyQt6.QtWidgets import QApplication
-                QApplication.beep()
-            except Exception:
-                pass
-            
-            failure_details = self._build_task_failure_dialog_message() if failed_count else ""
-            self.task_completed.emit(list(saved_files), failure_details)
+            if notify_success or failed_count:
+                try:
+                    from PyQt6.QtWidgets import QApplication
+                    QApplication.beep()
+                except Exception:
+                    pass
+
+                failure_details = self._build_task_failure_dialog_message() if failed_count else ""
+                self.task_completed.emit(list(saved_files), failure_details)
         except Exception as e:
             self._ui_log(f"Fatal error updating task completion state or emitting signals: {e}", "ERROR")
             import traceback
@@ -2145,7 +2192,7 @@ class MainAppLogic(QObject):
             return
         
         self.state_manager.set_translating(False)
-        self.state_manager.set_status_message("任务失败")
+        self.state_manager.set_status_message(self._t("Task failed"))
         
         # 重置主视图的进度条
         if hasattr(self, 'main_view') and self.main_view:
@@ -2185,6 +2232,10 @@ class MainAppLogic(QObject):
             )
         self.file_translated.emit(dict(info))
 
+    def on_file_translation_progress(self, path, stage, task_id):
+        if task_id == self.current_task_id and not self._shutdown_started:
+            self.file_translation_progress.emit(path, stage)
+
     def on_task_resource_status(self, message: str, task_id: int):
         if task_id == self.current_task_id and not self._shutdown_started:
             self.resource_status_message = message
@@ -2194,7 +2245,7 @@ class MainAppLogic(QObject):
         """停止翻译任务"""
         if self.current_worker and hasattr(self.current_worker, 'stop'):
             self._stop_requested = True
-            self.state_manager.set_status_message("正在停止...")
+            self.state_manager.set_status_message(self._t("Stopping..."))
             if hasattr(self, 'main_view') and self.main_view:
                 self.main_view.set_stopping_state()
             
@@ -2230,7 +2281,7 @@ class MainAppLogic(QObject):
         """后台任务真正结束后恢复 UI。"""
         self._stop_requested = False
         self.state_manager.set_translating(False)
-        self.state_manager.set_status_message("任务已停止")
+        self.state_manager.set_status_message(self._t("Task stopped"))
         if hasattr(self, 'main_view') and self.main_view:
             self.main_view.reset_progress()
         self.current_worker = None
@@ -2277,7 +2328,7 @@ class MainAppLogic(QObject):
                 self.state_manager.set_state(AppStateKey.CONFIG_PATH, default_config_path)
 
             self.state_manager.set_app_ready(True)
-            self.state_manager.set_status_message("就绪")
+            self.state_manager.set_status_message(self._t("Ready"))
             self._ui_log("Application initialization completed")
             return True
         except Exception as e:
@@ -2368,10 +2419,12 @@ class TranslationWorker(QObject):
     error = pyqtSignal(str)
     progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(dict)
+    file_progress = pyqtSignal(str, str)
     resource_status = pyqtSignal(str)
 
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None):
         super().__init__()
+        self.report_file_progress = False
         self.files = files
         self.config_dict = config_dict
         self.output_folder = output_folder
@@ -2447,16 +2500,15 @@ class TranslationWorker(QObject):
             lines.append(f"- {remaining} more images failed; see the per-image logs above for details")
         return "\n".join(lines)
 
-    @staticmethod
-    def _format_eta_duration(seconds: float) -> str:
+    def _format_eta_duration(self, seconds: float) -> str:
         total_seconds = max(0, int(round(seconds)))
         hours, remainder = divmod(total_seconds, 3600)
         minutes, secs = divmod(remainder, 60)
         if hours > 0:
-            return f"{hours}小时{minutes}分"
+            return self._t("eta_hours_minutes", hours=hours, minutes=minutes)
         if minutes > 0:
-            return f"{minutes}分{secs}秒"
-        return f"{secs}秒"
+            return self._t("eta_minutes_seconds", minutes=minutes, seconds=secs)
+        return self._t("eta_seconds", seconds=secs)
 
     def _build_eta_progress_message(
         self,
@@ -2465,27 +2517,21 @@ class TranslationWorker(QObject):
         elapsed_seconds: float,
         skipped_count: int = 0,
         failed_count: int = 0,
-        detail: str = "",
     ) -> str:
-        parts = [detail] if detail else []
-        if completed_count <= 0:
-            if skipped_count > 0:
-                parts.append(f"已跳过 {skipped_count} 张")
-            if failed_count > 0:
-                parts.append(f"已失败 {failed_count} 张")
-            if remaining_count <= 0:
-                parts.append("无需处理")
-                return " | ".join(parts)
-            parts.append("等待首张完成后估算剩余时间")
-            return " | ".join(parts)
-
-        average_seconds = elapsed_seconds / max(completed_count, 1)
-        parts.append(f"均速 {average_seconds:.1f} 秒/张")
-        parts.append(f"预计剩余 {self._format_eta_duration(average_seconds * max(remaining_count, 0))}")
+        parts = [self._t("Processing...")]
+        if completed_count > 0:
+            average_seconds = elapsed_seconds / completed_count
+            parts.append(self._t("eta_average_per_image", seconds=average_seconds))
+            remaining = self._format_eta_duration(average_seconds * remaining_count)
+            parts.append(self._t("eta_remaining", duration=remaining))
         if skipped_count > 0:
-            parts.append(f"已跳过 {skipped_count} 张")
+            parts.append(self._t("eta_skipped_images", count=skipped_count))
         if failed_count > 0:
-            parts.append(f"已失败 {failed_count} 张")
+            parts.append(self._t("eta_failed_images", count=failed_count))
+        if completed_count <= 0:
+            parts.append(self._t(
+                "No images to process" if remaining_count <= 0 else "Waiting to estimate remaining time"
+            ))
         return " | ".join(parts)
     
     def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
@@ -2852,7 +2898,18 @@ class TranslationWorker(QObject):
 
         return friendly_msg
 
+    def _translation_source_is_current(self):
+        changed_source = changed_translation_source()
+        if changed_source is None:
+            return True
+        self._log_warning(f"Translation worker skipped after source update: {changed_source}")
+        self.error.emit(self._t("translation_source_restart_required"))
+        return False
+
     async def _do_processing(self):
+        if not self._translation_source_is_current():
+            return
+
         manga_logger = logging.getLogger('manga_translator')
         
         # 根据 verbose 配置设置日志级别
@@ -2885,6 +2942,8 @@ class TranslationWorker(QObject):
                 guard = ResourceGuard(cli)
                 guard.start()
                 await guard.wait_for_capacity(notify_resource)
+                if not self._translation_source_is_current():
+                    return
 
             from manga_translator.config import (
                 ColorizerConfig,
@@ -2913,19 +2972,42 @@ class TranslationWorker(QObject):
             if font_family:
                 translator_params['font_family'] = font_family
             translator = MangaTranslator(params=translator_params)
+            if self.report_file_progress:
+                def report_file_progress(path, stage):
+                    if self._is_running:
+                        self.file_progress.emit(os.fspath(path), stage)
+
+                translator.set_file_progress_callback(report_file_progress)
             if guard:
                 from desktop_qt_ui.utils.memory_cleanup import release_idle_image_models
+                from manga_translator.detection import detector_cache
+
+                def switch_device(device):
+                    release_idle_image_models()
+                    translator.device = device
 
                 def switch_to_cpu():
-                    release_idle_image_models()
-                    translator.device = 'cpu'
+                    switch_device('cpu')
 
                 async def wait_for_resources():
                     await guard.wait_for_capacity(notify_resource, reclaim=release_idle_image_models,
                                                   use_cpu=switch_to_cpu)
 
+                def protect_detection(config, shape):
+                    detector = detector_cache.get(config.detector.detector)
+                    return guard.protect_detection(
+                        shape, config.detector.detection_size,
+                        cold=detector is None or not detector.is_loaded(),
+                        auxiliary=config.detector.use_yolo_obb or translator._should_prime_bubble_cache(config),
+                        notify=notify_resource, use_cpu=switch_to_cpu,
+                        reclaim=lambda: release_idle_image_models(keep_detectors=True),
+                    )
+
                 translator.set_resource_checkpoint(
-                    wait_for_resources, on_cuda_oom=lambda: guard.fallback_to_cpu(notify_resource, switch_to_cpu),
+                    wait_for_resources,
+                    on_cuda_oom=lambda: guard.fallback_to_cpu(notify_resource, switch_to_cpu),
+                    on_page_start=lambda: guard.resume_cuda_for_next_page(notify_resource, lambda: switch_device('cuda')),
+                    detection_guard=protect_detection,
                 )
                 translator.set_cancel_check_callback(lambda: not self._is_running)
             self._log_info("--- Translator initialization completed")
@@ -2935,11 +3017,10 @@ class TranslationWorker(QObject):
             progress_context = {
                 "skipped_count": 0,
                 "processing_started_at": None,
-                "detail": "处理中",
                 "failed_count": 0,
             }
 
-            def emit_eta_progress(current: int, total: int, detail: str | None = None):
+            def emit_eta_progress(current: int, total: int):
                 total = max(int(total or 0), 0)
                 current = max(0, min(int(current or 0), total)) if total > 0 else 0
                 elapsed_seconds = 0.0
@@ -2953,7 +3034,6 @@ class TranslationWorker(QObject):
                     elapsed_seconds=elapsed_seconds,
                     skipped_count=progress_context["skipped_count"],
                     failed_count=progress_context["failed_count"],
-                    detail=detail if detail is not None else progress_context["detail"],
                 )
                 progress_signal.emit(current, total, message)
             
@@ -3089,6 +3169,10 @@ class TranslationWorker(QObject):
                 'input_folders': input_folders,
                 'save_to_source_dir': self.config_dict.get('cli', {}).get('save_to_source_dir', False)
             }
+            if is_hq and 'reader_resume' in self.config_dict:
+                save_info['reader_resume'] = self.config_dict['reader_resume']
+                if guard and cli.get('reader_adaptive_batch', False):
+                    save_info['reader_batch_limit'] = guard.reader_batch_limit
 
             
             # 确定翻译流程模式
@@ -3126,8 +3210,11 @@ class TranslationWorker(QObject):
                  
                 # TXT导入JSON的预处理已经统一到翻译器入口（manga_translator.py），这里不再需要
 
+            elif cli_config.get('free_translation', False):
+                workflow_mode = 'Free Translation'
+                workflow_tip = 'Tip: Translates dialogue scene by scene for Vietnamese with Gemini or OpenAI.'
+
             total_images = len(self.files)
-            progress_context["detail"] = "处理中"
             progress_context["failed_count"] = 0
             self._log_info(f"--- Starting batch processing ({'high-quality mode' if is_hq else 'batch mode'})")
             self._log_info(
@@ -3138,7 +3225,7 @@ class TranslationWorker(QObject):
             if workflow_tip:
                 self._log_info(workflow_tip)
             self._log_info('🚀 Starting translation...')
-            emit_eta_progress(0, total_images, "处理中")
+            emit_eta_progress(0, total_images)
             if total_images > 0:
                 progress_context["processing_started_at"] = time.perf_counter()
                 images_with_configs = [(file_path, config) for file_path in self.files]
@@ -3329,6 +3416,7 @@ class WorkerSignals(QObject):
     progress = pyqtSignal(str)
     translation_progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(object)
+    file_progress = pyqtSignal(str, str)
     resource_status = pyqtSignal(str)
 
 
@@ -3553,7 +3641,7 @@ class TranslationRunnable(QRunnable):
     
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
-                 file_completed_callback=None, resource_callback=None):
+                 file_completed_callback=None, resource_callback=None, file_progress_callback=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
@@ -3565,6 +3653,7 @@ class TranslationRunnable(QRunnable):
         
         self.progress_callback = progress_callback # Keep reference just in case
         self.file_completed_callback = file_completed_callback
+        self.file_progress_callback = file_progress_callback
         self._is_running = True
         self._current_task = None
         self._loop = None
@@ -3585,6 +3674,8 @@ class TranslationRunnable(QRunnable):
             self.signals.translation_progress.connect(progress_callback, type=Qt.ConnectionType.QueuedConnection)
         if file_completed_callback:
             self.signals.file_completed.connect(file_completed_callback, type=Qt.ConnectionType.QueuedConnection)
+        if file_progress_callback:
+            self.signals.file_progress.connect(file_progress_callback, type=Qt.ConnectionType.QueuedConnection)
         if resource_callback:
             self.signals.resource_status.connect(resource_callback, type=Qt.ConnectionType.QueuedConnection)
     
@@ -3659,6 +3750,9 @@ class TranslationRunnable(QRunnable):
                 self._emit_file_completed,
                 type=Qt.ConnectionType.DirectConnection,
             )
+            if self.file_progress_callback:
+                worker.report_file_progress = True
+                worker.file_progress.connect(self.signals.file_progress.emit, type=Qt.ConnectionType.DirectConnection)
             worker.error.connect(on_worker_error)
             worker.finished.connect(on_worker_finished)
             worker.resource_status.connect(self.signals.resource_status.emit, type=Qt.ConnectionType.DirectConnection)

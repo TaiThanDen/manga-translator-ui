@@ -1,5 +1,6 @@
 import _bootstrap  # noqa: F401
 
+import ast
 import json
 from pathlib import Path
 from string import Formatter
@@ -7,8 +8,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLabel
+
 from desktop_qt_ui.ui import mangat_i18n
 from services.i18n_service import I18nManager
+from ui.qt_localization import VietnameseQtTranslator
 
 LOCALE = Path(mangat_i18n.LOCALE_DIR) / "vi_VN.json"
 
@@ -36,6 +41,23 @@ class I18nTests(unittest.TestCase):
                 self.assertTrue(vietnamese[key].strip())
                 self.assertEqual(format_fields(vietnamese[key]), format_fields(text))
 
+    def test_desktop_translation_calls_have_vietnamese_entries(self):
+        missing = []
+        desktop = LOCALE.parent.parent
+        vietnamese = mangat_i18n.load()
+        for source in desktop.rglob("*.py"):
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                name = getattr(call.func, "attr", getattr(call.func, "id", ""))
+                if name not in {"_t", "_tr", "translate_ui"}:
+                    continue
+                key = call.args[0]
+                if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value not in vietnamese:
+                    missing.append(f"{source.relative_to(desktop)}:{call.lineno}: {key.value}")
+        self.assertEqual(missing, [])
+
     def test_desktop_language_switch_and_auto_detection(self):
         manager = I18nManager(config_language="en_US")
         self.assertEqual(manager.get_available_locales()["vi_VN"].name, "Tiếng Việt")
@@ -58,6 +80,25 @@ class I18nTests(unittest.TestCase):
                 )
             manager = I18nManager(locale_dir=tmp, config_language="vi_VN")
             self.assertEqual(manager.translate("example"), "English label")
+
+    def test_qt_dialog_controls_and_missing_source_are_translated_correctly(self):
+        app = QApplication.instance() or QApplication([])
+        translator = VietnameseQtTranslator(mangat_i18n.load())
+        self.assertTrue(app.installTranslator(translator))
+        self.addCleanup(app.removeTranslator, translator)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.assertEqual(buttons.button(QDialogButtonBox.StandardButton.Cancel).text(), "Hủy")
+        dialog = QFileDialog(options=QFileDialog.Option.DontUseNativeDialog)
+        self.assertIn("Tên tệp:", {label.text().replace("&", "") for label in dialog.findChildren(QLabel)})
+        self.assertEqual(QCoreApplication.translate("QFileDialog", "Unmapped text"), "Unmapped text")
+
+    def test_reader_displays_language_names_without_changing_codes(self):
+        self.assertEqual(mangat_i18n.language_name("en"), "Tiếng Anh")
+        self.assertEqual(mangat_i18n.language_name("zh-hk"), "Tiếng Trung phồn thể")
+        self.assertEqual(mangat_i18n.language_name("JPN"), "Tiếng Nhật")
+        self.assertEqual(mangat_i18n.language_name("CNR"), "Tiếng Montenegro")
+        self.assertEqual(mangat_i18n.language_name("custom-value"), "custom-value")
 
     def test_known_key_with_values(self):
         text = mangat_i18n.tr("local.imported", title="A", count=3)

@@ -1,9 +1,11 @@
 import json
 import os
+import re
 
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QIntValidator
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -15,17 +17,15 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     FluentIcon as FIF,
-    HorizontalSeparator,
-    SimpleCardWidget,
     StrongBodyLabel,
     IconWidget,
-    themeColor,
 )
 from qfluentwidgets import LineEdit as FluentLineEdit
 from qfluentwidgets import PushButton as QPushButton
 
 from services.preset_service import DEFAULT_PRESET_NAME
 from ui.main_page.pages.env_page import reveal_api_content
+from ui.main_page.pages.settings_page import SETTINGS_MUTED_COLORS
 from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
@@ -262,7 +262,8 @@ def _drop_cached_settings_widget_refs(view):
     for attr in _CACHED_SETTINGS_WIDGET_ATTRS:
         if hasattr(view, attr):
             delattr(view, attr)
-    view._highlighted_rows = []
+    if hasattr(view, "settings_page"):
+        view.settings_page.clear_setting_selection()
 
 
 def _clear_layout_widgets(layout, *, restore_stretch: bool = False):
@@ -323,6 +324,7 @@ def _refresh_env_api_groups(self, *, force: bool = False):
 
     active_api_groups = _selected_api_group_keys(self.controller.config_service.get_config())
     current_env_values = self.controller.config_service.load_env_vars()
+    self.api_connections_page.refresh(current_env_values)
     structure_signature = _env_group_structure_signature(active_api_groups, current_env_values)
     value_signature = json.dumps(
         {
@@ -627,6 +629,7 @@ def _settings_structure_signature(self, config: dict) -> str | None:
         return json.dumps(
             {
                 "rows": rows,
+                "language": config.get("app", {}).get("ui_language"),
                 "tab_layout": getattr(self, "settings_tab_layout", None),
                 "reclassify": bool(getattr(self, "_settings_tabs_use_reclassify", False)),
             },
@@ -725,10 +728,10 @@ def set_parameters(self, config: dict):
     self._settings_build_seq = getattr(self, "_settings_build_seq", 0) + 1
     build_seq = self._settings_build_seq
 
+    _drop_cached_settings_widget_refs(self)
     # Clear existing widgets immediately（补回底部 stretch，保持 spacer 约定）
     for panel in self.tab_frames.values():
         _clear_layout_widgets(panel.layout(), restore_stretch=True)
-    _drop_cached_settings_widget_refs(self)
 
     if getattr(self, "_settings_tabs_use_reclassify", False):
         _populate_settings_by_reclassify_layout(self, config)
@@ -756,30 +759,15 @@ def _resolve_config_value(config: dict, full_key: str):
     return True, current
 
 
-def _add_settings_divider(self, parent_layout, title: str, is_sub: bool = False):
+def _add_settings_divider(self, parent_layout, title_key: str):
     row = QWidget()
     row_layout = QHBoxLayout(row)
-
-    if is_sub:
-        row_layout.setContentsMargins(16, 8, 8, 4)
-        row_layout.setSpacing(8)
-
-        dot_label = CaptionLabel("◆")
-        dot_label.setFixedWidth(14)
-
-        title_label = BodyLabel(title)
-
-        row_layout.addWidget(dot_label)
-        row_layout.addWidget(title_label)
-        row_layout.addWidget(HorizontalSeparator(), 1)
-    else:
-        row_layout.setContentsMargins(4, 18, 4, 6)
-        row_layout.setSpacing(10)
-
-        title_label = StrongBodyLabel(title.upper())
-        row_layout.addWidget(title_label)
-        row_layout.addWidget(HorizontalSeparator(), 1)
-
+    top = 0 if parent_layout.count() == 1 else 15
+    row_layout.setContentsMargins(2, top, 2, 6)
+    title_label = StrongBodyLabel(self._t(title_key))
+    title_label.setObjectName("settingsGroupTitle")
+    title_label.setProperty("settingsTitleKey", title_key)
+    row_layout.addWidget(title_label, 1)
     _append_settings_row(parent_layout, row)
 
 
@@ -809,15 +797,10 @@ def _populate_settings_by_reclassify_layout(self, config: dict):
         if panel_layout is None:
             continue
 
-        has_primary_divider = False
         for item in tab.get("items", []):
             if isinstance(item, dict) and str(item.get("kind", "")).lower() == "divider":
                 title_key = str(item.get("title", "")).strip() or "Group"
-                title = self._t(title_key)
-                is_sub = title_key == "Advanced" and has_primary_divider
-                _add_settings_divider(self, panel_layout, title, is_sub=is_sub)
-                if not is_sub:
-                    has_primary_divider = True
+                _add_settings_divider(self, panel_layout, title_key)
                 continue
 
             full_key = str(item or "").strip()
@@ -1326,6 +1309,7 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
         
         elif isinstance(value, (int, float)):
             widget = QLineEdit(str(value))
+            widget.setMaximumWidth(106)
             if full_key == "inpainter.blur_radius":
                 widget.setValidator(IntRangeValidator(0, 200, widget, default_val=0))
                 widget.setPlaceholderText("0~200")
@@ -1351,11 +1335,11 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
                 widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_numeric_input_changed(w.text(), k, int))
             elif key == 'ocr_vl_custom_prompt':
                 widget.setMinimumWidth(320)
-                widget.setPlaceholderText("OCR: Extract all Arabic text.")
+                widget.setPlaceholderText(self._t("OCR: Extract all Arabic text."))
                 widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_setting_changed(w.text(), k, None))
             elif key == 'ai_ocr_custom_prompt':
                 widget.setMinimumWidth(320)
-                widget.setPlaceholderText("Read the text and return only the recognized text.")
+                widget.setPlaceholderText(self._t("Read the text and return only the recognized text."))
                 widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_setting_changed(w.text(), k, None))
 
         elif (isinstance(value, str) or value is None) and (options or display_map):
@@ -1389,9 +1373,9 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             if full_key in {"ocr.ocr_vl_custom_prompt", "ocr.ai_ocr_custom_prompt"}:
                 widget.setMinimumWidth(320)
                 if full_key == "ocr.ocr_vl_custom_prompt":
-                    widget.setPlaceholderText("OCR: Extract all Arabic text.")
+                    widget.setPlaceholderText(self._t("OCR: Extract all Arabic text."))
                 else:
-                    widget.setPlaceholderText("Read the text and return only the recognized text.")
+                    widget.setPlaceholderText(self._t("Read the text and return only the recognized text."))
             widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_setting_changed(w.text(), k, None))
         if widget is not None:
             row = _ClickableRow(self, full_key, label_text, widget)
@@ -1403,40 +1387,72 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
     return added_rows
 
 
-class _ClickableRow(SimpleCardWidget):
-    """Fluent setting row that keeps the existing description-panel behavior."""
+def _setting_summary(view, full_key: str) -> str:
+    key = "summary_" + full_key.replace(".", "_")
+    summary = view._t(key)
+    if summary != key:
+        return summary
+    description = _get_setting_description(view, full_key).strip()
+    first_line = description.partition("\n")[0]
+    sentence = re.split(r"(?<=[.!?])\s+|(?<=[。！？])", first_line, maxsplit=1)[0]
+    if len(sentence) > 145:
+        cutoff = sentence.rfind(" ", 0, 141)
+        sentence = sentence[:cutoff if cutoff > 100 else 141].rstrip() + "…"
+    return sentence
+
+
+class _ClickableRow(QFrame):
+    """One setting with an inline summary and a separate full description."""
 
     def __init__(self, view, full_key: str, title: str, widget: QWidget | list[QWidget] | tuple[QWidget, ...]):
-        super().__init__()
+        super().__init__(objectName="settingsOptionRow")
         self._view = view
         self._full_key = full_key
         self._title = str(title or "").rstrip(":：")
         self._widgets = list(widget) if isinstance(widget, (list, tuple)) else [widget]
-        self._selected = False
         self._event_filter_targets: list[QWidget] = []
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
-        row_layout = QHBoxLayout(self)
-        row_layout.setContentsMargins(12, 8, 12, 8)
-        row_layout.setSpacing(14)
+        self._row_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._row_layout.setContentsMargins(13, 9, 13, 9)
+        self._row_layout.setSpacing(9)
+        copy = QWidget(self)
+        copy_layout = QVBoxLayout(copy)
+        copy_layout.setContentsMargins(0, 0, 0, 0)
+        copy_layout.setSpacing(2)
+        self._title_label = StrongBodyLabel()
+        self._summary_label = CaptionLabel()
+        self._summary_label.setTextColor(*SETTINGS_MUTED_COLORS)
+        for label in (self._title_label, self._summary_label):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            copy_layout.addWidget(label)
+            self._install_row_event_filter(label)
+        self._row_layout.addWidget(copy, 1)
 
-        self._title_label = BodyLabel(f"{self._title}:")
-        self._title_label.setMinimumWidth(120)
-        row_layout.addWidget(self._title_label)
-
-        for index, control in enumerate(self._widgets):
-            if not isinstance(control, ToggleSwitch):
-                control.setSizePolicy(QSizePolicy.Policy.Expanding if index == 0 else QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            row_layout.addWidget(control, 1 if len(self._widgets) == 1 or index == 0 else 0)
-
-        if len(self._widgets) > 1 or any(isinstance(control, ToggleSwitch) for control in self._widgets):
-            row_layout.addStretch(1)
+        self._controls = QWidget(self)
+        controls_layout = QHBoxLayout(self._controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(8)
 
         for control in self._widgets:
+            if isinstance(control, QComboBox):
+                control.setMaximumWidth(280)
+            elif isinstance(control, (QLineEdit, FontComboBox)) and control.maximumWidth() > 330:
+                control.setMaximumWidth(max(330, control.minimumWidth()))
+            controls_layout.addWidget(control)
             self._install_child_event_filter(control)
-        self._install_row_event_filter(self._title_label)
+        self._row_layout.addWidget(self._controls, alignment=Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+        self.setText(title)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        needed = self._controls.sizeHint().width() + 230
+        direction = QBoxLayout.Direction.LeftToRight if event.size().width() >= needed else QBoxLayout.Direction.TopToBottom
+        if self._row_layout.direction() != direction:
+            self._row_layout.setDirection(direction)
 
     def _install_child_event_filter(self, widget):
         self._install_row_event_filter(widget)
@@ -1463,42 +1479,20 @@ class _ClickableRow(SimpleCardWidget):
         return False  # 不消费事件，让子控件正常工作
 
     def _activate(self):
-        """激活此行：更新描述面板和当前行标记。"""
-        desc = _get_setting_description(self._view, self._full_key)
-        if hasattr(self._view, '_show_setting_description'):
-            self._view._show_setting_description(self._full_key, self._title, desc)
-
-        for old in getattr(self._view, "_highlighted_rows", []):
-            try:
-                old._set_selected(False)
-            except (AttributeError, RuntimeError):
-                pass
-        self._set_selected(True)
-        self._view._highlighted_rows = [self]
+        self._view.settings_page.select_setting(
+            self, self._full_key, self._title, _get_setting_description(self._view, self._full_key)
+        )
 
     def setText(self, text: str):
         self._title = str(text or "").rstrip(":：")
-        self._title_label.setText(f"{self._title}:")
-
-    def _set_selected(self, selected: bool):
-        self._selected = selected
-        self.update()
+        self._title_label.setText(self._title)
+        summary = _setting_summary(self._view, self._full_key)
+        self._summary_label.setText(summary)
+        self._summary_label.setVisible(bool(summary))
+        self._widgets[0].setAccessibleName(self._title)
+        self._widgets[0].setAccessibleDescription(summary)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._activate()
         super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self._selected:
-            return
-
-        from PyQt6.QtGui import QPainter
-
-        accent = themeColor().toRgb()
-        accent.setAlpha(220)
-
-        painter = QPainter(self)
-        painter.fillRect(0, 7, 3, max(1, self.height() - 14), accent)
-        painter.end()

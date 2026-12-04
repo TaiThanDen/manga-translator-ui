@@ -7,7 +7,10 @@ from typing import Any, Dict, List
 
 # import openai
 from ..api_request_params import merge_openai_chat_request_params
-from ..api_key_rotation import APIRotationExhaustedError, run_with_api_candidates
+from ..api_key_rotation import (
+    APIRotationExhaustedError, is_permanent_api_unavailable_error, is_rate_limit_cooldown_error,
+    run_with_api_candidates,
+)
 from ..runtime_api_resolver import resolve_runtime_api_config
 from ..utils.dotenv_utils import load_app_dotenv
 from ..utils.curl_cffi_transport import OPENAI_CURL_HEADERS
@@ -374,6 +377,8 @@ class OpenAITranslator(CommonTranslator):
                             self._finish_stream_inline()
                         except Exception as stream_error:
                             self._finish_stream_inline()
+                            if is_rate_limit_cooldown_error(stream_error) or is_permanent_api_unavailable_error(stream_error):
+                                raise
                             streamed_text = None
                             streamed_finish_reason = None
                             self.logger.warning(f"Streaming request unavailable; fell back to a non-streaming request: {stream_error}")
@@ -527,6 +532,7 @@ class OpenAITranslator(CommonTranslator):
                         await self._sleep_with_cancel_polling(2)
                         continue
 
+                    self._remember_reader_address(ctx, result_text, translations)
                     return translations[:len(texts)]
                 
                 # 如果不成功，则记录原因并准备重试
