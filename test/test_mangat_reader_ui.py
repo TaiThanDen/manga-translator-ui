@@ -39,7 +39,7 @@ class ReaderUITests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
+        root = Path(temporary.name).resolve()
         settings = QSettings(str(root / "reader.ini"), QSettings.Format.IniFormat)
         settings.setValue("progress", "light")
         settings.setValue("chapterBoundary", "stay")

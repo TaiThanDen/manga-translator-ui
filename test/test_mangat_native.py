@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -31,11 +32,6 @@ class FakeStdin:
         self.buffer = io.BytesIO(data)
 
 
-class FakeStdout:
-    def __init__(self):
-        self.buffer = io.BytesIO()
-
-
 def frame(payload):
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     return struct.pack("=I", len(body)) + body
@@ -45,7 +41,7 @@ class NativeCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = Path(tmp.name).resolve()
         runtime = self.tmp / "runtime"
         (runtime / "mangat_extension").mkdir(parents=True)
         (runtime / "mangat_extension/manifest.json").write_text(
@@ -111,7 +107,7 @@ class CachedCoverTests(NativeCase):
         self.assertTrue(result["ok"])
         launch.assert_called_once()
         self.assertEqual(self.inbox()[0]["item"], VI)
-        with sqlite3.connect(store.ROOT / store.DB_NAME) as previous:
+        with closing(sqlite3.connect(store.ROOT / store.DB_NAME)) as previous:
             self.assertEqual(previous.execute("SELECT COUNT(*) FROM inbox").fetchone()[0], 0)
         destination.rename(self.tmp / "disconnected")
         with self.assertRaises(store.LibraryUnavailable):
@@ -468,11 +464,16 @@ class FailureTests(unittest.TestCase):
 
 class MainTests(NativeCase):
     def run_main(self, side_effect=None, result=None):
-        out = FakeStdout()
-        with mock.patch.object(native.sys, "stdout", out), \
-                mock.patch.object(native, "handle", side_effect=side_effect, return_value=result):
+        with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdin,
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout,
+            mock.patch.object(native.sys, "stdin", stdin),
+            mock.patch.object(native.sys, "stdout", stdout),
+            mock.patch.object(native, "handle", side_effect=side_effect, return_value=result),
+        ):
             code = native.main(["mangat_native.py", self.origin])
-        raw = out.buffer.getvalue()
+            stdout.buffer.seek(0)
+            raw = stdout.buffer.read()
         length, = struct.unpack("=I", raw[:4])
         self.assertEqual(length, len(raw) - 4)
         return code, json.loads(raw[4:])

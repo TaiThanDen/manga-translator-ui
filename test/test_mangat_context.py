@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -38,7 +39,7 @@ class ContextSourceTests(TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.active = self.root / "active"
         self.linked = self.root / "linked"
         self.enterContext(patch.dict("os.environ", {"MANGAT_LIBRARY_SETTINGS_DIR": str(self.root / "settings")}))
@@ -95,7 +96,7 @@ class ContextSourceTests(TestCase):
 
     def test_legacy_memory_and_relative_configuration(self):
         path = self.linked / "library.sqlite3"
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("ALTER TABLE memory DROP COLUMN origin")
         config = self.root / "context-sources.local.json"
         config.write_text(json.dumps({"work": "linked/library.sqlite3"}), encoding="utf-8")
