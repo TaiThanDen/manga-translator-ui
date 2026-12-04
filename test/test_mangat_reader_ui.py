@@ -1461,11 +1461,22 @@ class ReaderUITests(unittest.TestCase):
     def test_pending_strip_page_is_obscured_as_soon_as_it_scrolls_into_view(self):
         reader = self.reader
         reader.mode.setCurrentIndex(reader.mode.findData("vertical"))
-        QTest.qWait(80)
         self.start_chapter_translation()
         strip = reader.strip
-        visible = reader.strip_translation.effects
-        page = next(index for index in sorted(strip.loaded) if ("1", index) not in visible)
+        viewport = strip.viewport()
+        for _ in range(100):
+            effects = reader.strip_translation.effects
+            below_viewport = [
+                index for index in sorted(strip.loaded)
+                if ("1", index) not in effects
+                and strip.labels[index].mapTo(viewport, QPoint()).y() >= viewport.height()
+            ]
+            if effects and below_viewport:
+                break
+            QTest.qWait(20)
+        else:
+            self.fail("Expected a visible overlay and a preloaded page below the viewport")
+        page = below_viewport[0]
         self.assertIn(page, strip.labels[page].obscured_pages)
         strip.verticalScrollBar().setValue(strip.labels[page].y() - 8)
         self.assertIn(("1", page), reader.strip_translation.effects)
