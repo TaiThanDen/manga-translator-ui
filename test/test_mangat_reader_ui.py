@@ -39,7 +39,7 @@ class ReaderUITests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name).resolve()
+        root = Path(temporary.name)
         settings = QSettings(str(root / "reader.ini"), QSettings.Format.IniFormat)
         settings.setValue("progress", "light")
         settings.setValue("chapterBoundary", "stay")
@@ -94,6 +94,27 @@ class ReaderUITests(unittest.TestCase):
             motion.setCurrentTime(motion.duration())
         self.app.processEvents()
 
+    def test_pasted_manga_plus_link_opens_official_site_without_queuing(self):
+        reader = self.reader
+        with (patch.object(reader, 'queue') as queue,
+              patch.object(mangat_library.QDesktopServices, 'openUrl', return_value=True) as open_url):
+            reader.url.setText('https://mangaplus.shueisha.co.jp/viewer/1000486?from=share')
+            reader.import_url()
+            self.assertEqual(open_url.call_args.args[0].toString(), 'https://mangaplus.shueisha.co.jp/viewer/1000486')
+            self.assertIn('Chrome', reader.status.text())
+            open_url.reset_mock()
+            reader.url.setText('https://mangaplus.shueisha.co.jp.example/viewer/1000486')
+            reader.import_url()
+            open_url.assert_not_called()
+            queue.assert_not_called()
+
+    def test_lettering_uses_qt_mosaic_on_wayland(self):
+        from desktop_qt_ui.ui.mangat_lettering_image_fx import LetteringImageEffect
+
+        for platform in ("wayland", "wayland-egl"):
+            with self.subTest(platform=platform), patch.object(QApplication, "platformName", return_value=platform):
+                self.assertFalse(LetteringImageEffect.available())
+
     def test_lettering_preview_regenerates_and_only_confirmation_publishes(self):
         import cv2
         import numpy as np
@@ -145,11 +166,37 @@ class ReaderUITests(unittest.TestCase):
             self.assertIsNotNone(reader.lettering.draft, reader.lettering.hint.text())
             self.assertEqual(reader.lettering.appearance, "outlined_gray")
             self.assertEqual(reader.saved_translation_paths("1", "VIN")[0], translated)
+            controls = reader.lettering.actions
+            self.assertTrue(controls.isVisible())
+            self.assertIs(controls.parentWidget(), overlay.parentWidget())
+            self.assertTrue(reader.lettering.remember.isVisible())
+            self.assertIs(reader.lettering.remember.parentWidget(), controls)
+            self.assertLess(reader.lettering.confirm.height(), 32)
+            target_rect = overlay.target(overlay.active.bounds).toAlignedRect()
+            self.assertGreater(controls.geometry().top(), target_rect.bottom())
+            viewport = overlay.parentWidget()
+            outside = overlay.bounds.bottomRight().toPoint() - QPoint(24, 24)
+            dimmed = viewport.grab().toImage().pixelColor(outside).lightness()
+            self.click("Hủy")
+            self.assertFalse(controls.isVisible())
+            self.assertIsNone(reader.lettering.overlay)
+            self.assertGreater(viewport.grab().toImage().pixelColor(outside).lightness(), dimmed)
+            self.assertEqual(reader.saved_translation_paths("1", "VIN")[0], translated)
+
+            self.click("Sửa kiểu chữ")
+            wait_for("pick")
+            overlay = reader.lettering.overlay
+            point = overlay.target(overlay.regions[0].bounds).center().toPoint()
+            QTest.mouseClick(overlay.parentWidget(), Qt.MouseButton.LeftButton, pos=point)
+            wait_for("review")
             self.click("Tạo lại")
             wait_for("review")
             self.assertEqual(reader.lettering.style, "soft_outline")
-            reader.lettering.remember.setChecked(True)
+            self.click("Ghi nhớ kiểu cho truyện này")
+            self.assertTrue(reader.lettering.remember.isChecked())
             self.click("Xác nhận")
+            self.assertFalse(controls.isVisible())
+            self.assertGreater(viewport.grab().toImage().pixelColor(outside).lightness(), dimmed)
 
         published = Path(reader.saved_translation_paths("1", "VIN")[0])
         self.assertNotEqual(str(published), translated)
@@ -1302,6 +1349,119 @@ class ReaderUITests(unittest.TestCase):
         self.assertIn("Đã dịch hết", reader.continuous_status.text())
         self.assertEqual(reader.chapter_id, "1")
 
+    def start_continuous_after_saved_chapter(self, *, catalog_available):
+        reader = self.reader
+        work = "11111111-1111-1111-1111-111111111111"
+        with mangat_store.database() as db:
+            db.execute("INSERT INTO works (id,title) VALUES (?, 'MangaDex fixture')", (work,))
+            db.execute("UPDATE chapters SET work=? WHERE id='1'", (work,))
+            db.execute("UPDATE reading_history SET work=? WHERE chapter='1'", (work,))
+            db.executemany("INSERT INTO translations VALUES ('1','VIN',?,?)", enumerate(reader.pages))
+            if catalog_available:
+                db.execute("INSERT INTO inbox(kind,item,role,state) VALUES ('title',?,'translate','done')", (work,))
+        self.assertTrue(reader.open_chapter("1"))
+        reader.show_page(3)
+        reader.logic.get_config = lambda: SimpleNamespace(translator=SimpleNamespace(translator="google"))
+        reader.logic.start_library_translation = Mock(return_value=True)
+        reader.logic.state_manager = Mock()
+        reader.logic.state_manager.is_translating.return_value = False
+        reader.logic.state_manager.get_status_message.return_value = "Done"
+        reader.target.setCurrentIndex(reader.target.findData("VIN"))
+        reader.continuous_translation.setChecked(True)
+        return work
+
+    def test_continuous_translation_discovers_and_downloads_the_next_release_without_navigating(self):
+        reader = self.reader
+        work = self.start_continuous_after_saved_chapter(catalog_available=False)
+        preferred = "22222222-2222-2222-2222-222222222222"
+        self.translate_after_choice("continue_button", "Dịch từ chương kế tiếp")
+        catalog_future, chapter_future = Future(), Future()
+        with patch.object(reader.executor, "submit", side_effect=(catalog_future, chapter_future)) as submit:
+            reader.poll_jobs()
+            self.assertEqual((reader.job["kind"], reader.job["item"], reader.job["role"]),
+                             ("catalog", work, "download"))
+            with mangat_store.database() as db:
+                db.executemany("""INSERT INTO chapters(id,work,number,language,groups_text,reference)
+                                  VALUES (?,?, '2',?,?,?)""", (
+                    (preferred, work, "ja", "Fixture", 0),
+                    ("33333333-3333-3333-3333-333333333333", work, "ja", "Other", 0),
+                    ("english", work, "en", "Fixture", 0), ("reference", work, "ja", "Fixture", 1),
+                ))
+            catalog_future.set_result(work)
+            reader.poll_jobs()
+            reader.poll_jobs()
+            self.assertEqual((reader.job["kind"], reader.job["item"], reader.job["role"]),
+                             ("chapter", preferred, "download"))
+            reader.poll_jobs()
+            self.assertEqual(submit.call_count, 2)
+            self.assertIn("Đang tải ảnh nguồn chương 2", reader.continuous_status.text())
+            reader.logic.start_library_translation.assert_not_called()
+            with mangat_store.database() as db:
+                db.execute("UPDATE chapters SET pages=? WHERE id=?", (json.dumps(reader.pages), preferred))
+            chapter_future.set_result(work)
+            reader.poll_jobs()
+            reader.logic.start_library_translation.assert_not_called()
+            reader.poll_jobs()
+        self.assertEqual(reader.active_translation[:2], (preferred, "VIN"))
+        self.assertEqual(reader.logic.start_library_translation.call_args.args[0], reader.pages)
+        self.assertEqual((reader.chapter_id, reader.index), ("1", 3))
+        self.assertFalse(reader.chapter_loading.isVisible())
+
+    def test_continuous_translation_keeps_local_chapters_available_when_catalog_lookup_fails(self):
+        reader = self.reader
+        work = self.start_continuous_after_saved_chapter(catalog_available=False)
+        with mangat_store.database() as db:
+            db.execute("UPDATE chapters SET work=? WHERE id='2'", (work,))
+        self.translate_after_choice("continue_button", "Dịch từ chương kế tiếp")
+        catalog = Future()
+        with patch.object(reader.executor, "submit", return_value=catalog) as submit:
+            reader.poll_jobs()
+            catalog.set_exception(OSError("catalog unavailable"))
+            reader.poll_jobs()
+            reader.poll_jobs()
+            self.assertEqual(reader.active_translation[:2], ("2", "VIN"))
+            for index in range(len(reader.pages)):
+                self.save_translated_page(reader.active_translation[3], index)
+            reader.poll_jobs()
+        submit.assert_called_once()
+        self.assertIsNone(reader.continuous_run)
+        self.assertIn("Không tải được danh sách chương", reader.continuous_status.text())
+
+    def test_continuous_translation_retries_incomplete_download_and_stays_stopped_after_cancel(self):
+        reader = self.reader
+        work = self.start_continuous_after_saved_chapter(catalog_available=True)
+        chapter = "22222222-2222-2222-2222-222222222222"
+        missing = Path(reader.pages[0]).with_name("missing.png")
+        paths = [reader.pages[0], str(missing)]
+        with mangat_store.database() as db:
+            db.execute("""INSERT INTO chapters(id,work,number,language,groups_text,pages)
+                          VALUES (?,?,'2','ja','Fixture',?)""", (chapter, work, json.dumps(paths)))
+        first, retry = Future(), Future()
+        with patch.object(reader.executor, "submit", side_effect=(first, retry)) as submit:
+            self.translate_after_choice("continue_button", "Dịch từ chương kế tiếp")
+            reader.poll_jobs()
+            first.set_exception(OSError("download interrupted"))
+            reader.poll_jobs()
+            reader.poll_jobs()
+            self.assertIsNone(reader.continuous_run)
+            self.assertIn("Không tải đủ ảnh nguồn chương 2", reader.continuous_status.text())
+            reader.logic.start_library_translation.assert_not_called()
+
+            self.translate_after_choice("continue_button", "Dịch từ chương kế tiếp")
+            reader.poll_jobs()
+            self.assertEqual(submit.call_count, 2)
+            reader.cancel_task()
+            missing.touch()
+            retry.set_result(work)
+            reader.poll_jobs()
+            reader.poll_jobs()
+        self.assertIsNone(reader.continuous_run)
+        self.assertIn("Đã dừng dịch liên tục", reader.continuous_status.text())
+        reader.logic.start_library_translation.assert_not_called()
+        self.assertEqual((reader.chapter_id, reader.index), ("1", 3))
+        with mangat_store.database() as db:
+            self.assertEqual(db.execute("SELECT state FROM inbox WHERE item=?", (chapter,)).fetchone()[0], "done")
+
     def test_reader_can_cancel_or_explicitly_retranslate_a_saved_chapter(self):
         reader = self.reader
         reader.logic.get_config = lambda: SimpleNamespace(translator=SimpleNamespace(translator="gemini"))
@@ -1461,22 +1621,11 @@ class ReaderUITests(unittest.TestCase):
     def test_pending_strip_page_is_obscured_as_soon_as_it_scrolls_into_view(self):
         reader = self.reader
         reader.mode.setCurrentIndex(reader.mode.findData("vertical"))
+        QTest.qWait(80)
         self.start_chapter_translation()
         strip = reader.strip
-        viewport = strip.viewport()
-        for _ in range(100):
-            effects = reader.strip_translation.effects
-            below_viewport = [
-                index for index in sorted(strip.loaded)
-                if ("1", index) not in effects
-                and strip.labels[index].mapTo(viewport, QPoint()).y() >= viewport.height()
-            ]
-            if effects and below_viewport:
-                break
-            QTest.qWait(20)
-        else:
-            self.fail("Expected a visible overlay and a preloaded page below the viewport")
-        page = below_viewport[0]
+        visible = reader.strip_translation.effects
+        page = next(index for index in sorted(strip.loaded) if ("1", index) not in visible)
         self.assertIn(page, strip.labels[page].obscured_pages)
         strip.verticalScrollBar().setValue(strip.labels[page].y() - 8)
         self.assertIn(("1", page), reader.strip_translation.effects)

@@ -17,6 +17,69 @@ def quad(x, y, w, h):
     return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
 
 
+def dialogue_region(index, source, placed, text, size=16):
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    center = np.asarray(placed)
+    return lettering._region(index, dict(
+        translation=text, translation_pre_layout=text, texts=["source"],
+        lines=[quad(*source).tolist()], center=center.tolist(), angle=0,
+        render_box_rect_local=[-52, -17, 52, 17], font_size=size,
+        fg_colors=(20, 20, 20), stroke_width=0, target_lang="VIN", direction="h",
+    ), 520, 340)
+
+
+def test_reader_dialogue_repairs_source_residue_and_moves_translation_to_source_balloon():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    paper = np.full((340, 520, 3), 45, np.uint8)
+    cv2.ellipse(paper, (142, 173), (106, 94), 0, 0, 360, (248, 248, 248), -1)
+    cv2.ellipse(paper, (376, 173), (112, 102), 0, 0, 360, (248, 248, 248), -1)
+    clean = paper.copy()
+    cv2.putText(clean, "NOTE", (337, 166), cv2.FONT_HERSHEY_SIMPLEX, .7, (12, 12, 12), 2)
+    region = dialogue_region(0, (329, 141, 85, 30), (141, 144), "CHÚ Ý NGAY!")
+    neighbor = dialogue_region(1, (91, 186, 89, 28), (141, 202), "IM LẶNG", 30)
+    translated = clean.copy()
+    for block in (region, neighbor):
+        rendering.render(translated, lettering._text_block(block), block.points, False, 1, False, Config())
+    page = lettering.LetteringPage(clean.copy(), clean, translated, (region, neighbor), {})
+    preview = lettering.preview_dialogue(page, region, "black_plain", (20, 20, 20))
+    assert preview.data["translation"] == "CHÚ Ý NGAY!"
+    assert preview.data["font_size"] > region.data["font_size"]
+    assert np.asarray(preview.data["reader_repair_points"]).mean(0)[0] > 300
+    assert preview.cleaned is not None
+    x, y, right, bottom = preview.bounds
+    fixed = clean.copy()
+    fixed[y:bottom, x:right] = preview.cleaned
+    assert np.all(fixed[141:170, 330:410] >= 240)
+    assert np.array_equal(fixed[paper[:, :, 0] == 45], paper[paper[:, :, 0] == 45])
+    edited = translated.copy()
+    edited[y:bottom, x:right] = preview.pixels
+    assert np.array_equal(edited[183:220, :230], translated[183:220, :230])
+    assert np.array_equal(edited[130:155, 105:182], paper[130:155, 105:182])
+
+
+def test_reader_dialogue_groups_adjacent_fragments_and_asks_when_ownership_is_unclear():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((340, 520, 3), 30, np.uint8)
+    cv2.ellipse(clean, (180, 150), (133, 101), 0, 0, 360, (250, 250, 250), -1)
+    first = dialogue_region(0, (130, 125, 95, 22), (175, 100), "ĐỪNG ĐI")
+    second = dialogue_region(1, (131, 152, 94, 22), (180, 200), "MỘT MÌNH.")
+    page = lettering.LetteringPage(clean, clean, clean.copy(), (first, second), {})
+    merged = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20))
+    assert merged.merged == (0,)
+    assert merged.data["translation"] == "ĐỪNG ĐI MỘT MÌNH."
+    separate = dialogue_region(0, (130, 125, 95, 22), (175, 100), "ĐỪNG ĐI.")
+    page.regions = (separate, second)
+    with pytest.raises(lettering.DialogueNeedsInput) as error:
+        lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20))
+    assert error.value.action == "target"
+    chosen = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20), destination=(180, 190))
+    assert not chosen.merged
+    assert chosen.data["translation"] == "MỘT MÌNH."
+
+
 @pytest.mark.parametrize(("shear", "stroke", "appearance", "style"), [
     (0., 11, "bold", "black_bold"),
     (.32, 11, "bold_italic", "black_bold_italic"),

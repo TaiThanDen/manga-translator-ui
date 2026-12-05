@@ -24,8 +24,8 @@ def field(message, key, limit):
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
-def rendered_source(request):
-    value = field(request, "source", 1600)
+def rendered_source(request, key="source"):
+    value = field(request, key, 1600)
     if not value or re.search(r"[\x00-\x20\x7f\\]", value):
         raise ValueError("Địa chỉ trang đọc không hợp lệ.")
     parts = urlsplit(value)
@@ -39,9 +39,16 @@ def receive(request, read, reply):
     from PIL import Image
 
     mode = request.get("mode", "mangadex")
+    series_url = ""
     if mode == "rendered":
         source_url = rendered_source(request)
         edition_key = source_url + "\n" + field(request, "chapter", 40)
+        if request.get("seriesSource"):
+            series_url = rendered_source(request, "seriesSource")
+            chapter_site, series_site = urlsplit(source_url), urlsplit(series_url)
+            if (chapter_site.scheme, chapter_site.netloc.lower()) != (series_site.scheme, series_site.netloc.lower()):
+                raise ValueError("Danh sách chương phải nằm trên cùng website với chương.")
+            edition_key += "\nseries:" + series_url
     elif mode == "mangadex":
         edition_key = store.identifier(request.get("id"))
         source_url = f"https://mangadex.org/chapter/{edition_key}"
@@ -124,11 +131,12 @@ def receive(request, read, reply):
             if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not destination.is_dir():
                 raise
         pages = [str(destination / name) for name in names]
-        return register_capture(request, edition_key, source_url, identity, pages, numbers)
+        return register_capture(request, edition_key, source_url, identity, pages, numbers, series_url)
 
 
-def register_capture(request, edition_key, source_url, identity, pages, numbers):
-    edition = hashlib.sha256(edition_key.encode()).hexdigest()[:20]
+def register_capture(request, edition_key, source_url, identity, pages, numbers, series_url=""):
+    work_key = "series:" + series_url if series_url else edition_key
+    edition = hashlib.sha256(work_key.encode()).hexdigest()[:20]
     work = "local-work-tab-" + edition
     chapter = "local-tab-" + identity[:24]
     name = field(request, "title", 400) or urlsplit(source_url).hostname
@@ -146,16 +154,16 @@ def register_capture(request, edition_key, source_url, identity, pages, numbers)
         db.execute(
             "INSERT INTO works(id,title,original_lang,description) VALUES(?,?,NULL,?) "
             "ON CONFLICT(id) DO UPDATE SET updated=CURRENT_TIMESTAMP",
-            (work, name + " · Ảnh từ tab", source_url),
+            (work, name + " · Ảnh từ tab", series_url or source_url),
         )
         db.execute(
             "INSERT OR IGNORE INTO chapters(id,work,number,title,language,groups_text,pages) "
             "VALUES(?,?,?,?,?,?,?)",
             (chapter, work, number, title, language, field(request, "group", 300), json.dumps(pages)),
         )
+        conflict = "DO NOTHING" if request.get("batchCapture") is True else "DO UPDATE SET state='pending', error=''"
         db.execute(
             "INSERT INTO inbox(kind,item,role,metadata) VALUES('browser',?,'translate',NULL) "
-            "ON CONFLICT(kind,item,role) DO UPDATE SET state='pending', error=''",
-            (chapter,),
+            "ON CONFLICT(kind,item,role) " + conflict, (chapter,)
         )
     return {"ok": True, "pages": len(pages)}

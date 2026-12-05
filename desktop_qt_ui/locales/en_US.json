@@ -218,12 +218,7 @@
   "Support the Project": "Support the Project",
   "Support Project Subtitle": "If this project helps you, consider supporting its continued development.",
   "Sponsor": "Sponsor",
-  "Sponsor Message": "Thank you for supporting the project. Choose a local payment code below, or use Ko-fi for international support.",
-  "WeChat Sponsor": "WeChat",
-  "Alipay Sponsor": "Alipay",
-  "International Sponsor": "International support",
-  "International Sponsor Hint": "Can't use WeChat or Alipay? Support the project directly through Ko-fi.",
-  "Open Ko-fi": "Open Ko-fi",
+  "Sponsor Message": "Scan with your banking app for VietQR, or with OKX for the OKX code.",
   "GitHub Repository": "GitHub Repository",
   "Project Documentation": "Project Documentation",
   "GitHub Commit Hash: {hash}": "GitHub Commit: {hash}",
@@ -1719,5 +1714,13 @@
   "Manga Colorization v2": "Manga Colorization v2",
   "OpenAI Colorizer": "OpenAI Colorizer",
   "Gemini Colorizer": "Gemini Colorizer",
-  "示例：竖排小字压行距": "Example: tighten line spacing for small vertical text"
+  "示例：竖排小字压行距": "Example: tighten line spacing for small vertical text",
+  "Embedding": "Embedding",
+  "OpenAI-compatible embeddings": "OpenAI-compatible embeddings",
+  "Cloudflare Account ID": "Cloudflare Account ID",
+  "Embedding connection help": "This connection sends selected dialogue to the embedding provider. Use {model} with the current local index.",
+  "Test embedding connection": "Test embedding connection",
+  "Check embedding connection settings": "Check the account ID, API key or API URL for the selected provider.",
+  "Embedding connection saved": "Embedding connection saved.",
+  "Embedding connection did not return valid vectors": "The embedding connection did not return valid vectors."
 }

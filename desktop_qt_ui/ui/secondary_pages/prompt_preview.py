@@ -7,7 +7,7 @@ import logging
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -324,6 +324,11 @@ class PromptPreviewPanel(CardWidget):
         global _current_t
         _current_t = self._t
         self._current_path: Optional[str] = None
+        self._pending_path: Optional[str] = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(35)
+        self._preview_timer.timeout.connect(self.flush_pending_preview)
         self._setup_ui()
 
     # ─── UI 搭建 ───────────────────────────────────────
@@ -379,8 +384,9 @@ class PromptPreviewPanel(CardWidget):
     def apply_theme(self):
         """主题切换后重建本面板的局部样式。"""
         self._apply_preview_surface()
-        if self._current_path:
-            self.load_file(self._current_path)
+        target_path = self._pending_path or self._current_path
+        if target_path:
+            self.load_file(target_path)
 
     def refresh_ui_texts(self):
         """语言切换后刷新固定文案，并按当前文件重绘内容。"""
@@ -388,8 +394,9 @@ class PromptPreviewPanel(CardWidget):
         _current_t = self._t
         self._edit_btn.setText(self._t("Edit"))
         self.apply_button.setText(self._t("Apply"))
-        if self._current_path:
-            self.load_file(self._current_path)
+        target_path = self._pending_path or self._current_path
+        if target_path:
+            self.load_file(target_path)
         else:
             self.clear()
 
@@ -401,9 +408,27 @@ class PromptPreviewPanel(CardWidget):
             if w:
                 w.deleteLater()
 
+    def schedule_load_file(self, file_path: str) -> None:
+        """Defer rapid selection changes while keeping the displayed preview consistent."""
+        if self._current_path is None or not os.path.isfile(file_path):
+            self.load_file(file_path)
+            return
+        self._pending_path = file_path
+        self._preview_timer.start()
+
+    def flush_pending_preview(self) -> bool:
+        if self._pending_path is not None:
+            self.load_file(self._pending_path)
+        return self._current_path is not None
+
+    def _cancel_pending_preview(self) -> None:
+        self._preview_timer.stop()
+        self._pending_path = None
+
     # ─── 外部调用：加载文件 ─────────────────────────────
     def load_file(self, file_path: str):
         """加载 prompt 文件并展示预览。"""
+        self._cancel_pending_preview()
         self._current_path = file_path
         self._clear_content()
         if not file_path or not os.path.isfile(file_path):
@@ -426,6 +451,7 @@ class PromptPreviewPanel(CardWidget):
             self._render_raw(file_path)
 
     def clear(self):
+        self._cancel_pending_preview()
         self._current_path = None
         self._clear_content()
         self._edit_btn.setEnabled(False)
@@ -576,6 +602,7 @@ class PromptPreviewPanel(CardWidget):
 
     # ─── 编辑按钮 ──────────────────────────────────────
     def _on_edit_clicked(self):
+        self.flush_pending_preview()
         if self._current_path:
             self.edit_requested.emit(self._current_path)
 

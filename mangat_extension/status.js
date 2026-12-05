@@ -1,11 +1,12 @@
 'use strict';
 const $ = s => document.querySelector(s);
-const state = {settings: {...MT.DEFAULTS}, page: null, info: null, snapshot: null, tabId: null, readerCatalog: null,
+const state = {settings: {...MT.DEFAULTS}, desktopAppearance: null, page: null, info: null, snapshot: null, tabId: null, readerCatalog: null,
   work: null, workRequest: null, langs: null,
   languagesLoading: false, feed: [], feedComplete: false, loadedLang: '', loadingFeed: false,
   totalRequest: null, chapterTotal: null, picked: [], submittingBatch: false,
-  loadingCuuCatalog: false, cuuCatalog: null, jobs: null, failures: 0, busy: false, timer: 0,
-  download: null, submittingDownload: false, pollAgain: false};
+  loadingWebCatalog: false, webCatalog: null, webChapters: [], webPicked: [], webBatch: null,
+  requestingWebBatch: false, jobs: null, failures: 0, busy: false, timer: 0,
+  download: null, submittingDownload: false, capturingTab: false, pollAgain: false};
 const BATCH = 50;
 const READER_RELEASES = 'reader-releases';
 const COOLDOWN_MS = 30000;
@@ -36,10 +37,11 @@ function languageName(code) {
     return code;
   }
 }
-function say(text, tone) {
+function say(text, tone, context = '') {
   const n = $('#status');
   n.textContent = text;
   n.dataset.tone = tone || '';
+  n.dataset.context = context;
 }
 function hint(text, button) {
   const n = $('#fix');
@@ -58,7 +60,15 @@ function fail(e) {
   hint(d.fix);
   if (e && /^host-/.test(e.code) && e.code !== 'host-refused') setConn(false, 'Mất kết nối');
 }
-const applyTheme = () => { document.documentElement.dataset.theme = state.settings.theme; };
+function applyTheme() {
+  const root = document.documentElement;
+  const preference = state.settings.theme;
+  const appearance = preference === 'app' ? state.desktopAppearance : null;
+  root.dataset.theme = appearance?.mode ?? (['light', 'dark'].includes(preference) ? preference : 'auto');
+  root.toggleAttribute('data-desktop-accent', !!appearance);
+  if (appearance) root.style.setProperty('--desktop-accent', appearance.accent);
+  else root.style.removeProperty('--desktop-accent');
+}
 
 // ---- popup navigation ----------------------------------------------------
 function showTab(tab) {
@@ -71,7 +81,7 @@ function showTab(tab) {
   $('#content').scrollTop = 0;
   syncSeriesFooter();
   if (tab.id === 'seriesTab') {
-    if (state.snapshot?.cuuManga) loadCuuCatalog();
+    if (!state.page) loadWebCatalog();
     else loadLanguages();
   }
 }
@@ -222,6 +232,12 @@ function showPageNotice(text) {
 
 async function showWebReader(target) {
   const data = await MTReader.inspect(state.tabId, target).catch(() => null);
+  renderWebReader(target, data);
+  showWebChapters(state.snapshot);
+  if (!$('#seriesBox').hidden) loadWebCatalog();
+}
+
+function renderWebReader(target, data) {
   const snapshot = {...target, ...data, pages: data?.pages || []};
   state.snapshot = snapshot;
   const title = snapshot.title || target.name;
@@ -242,50 +258,221 @@ async function showWebReader(target) {
     } catch { /* malformed cover data from page */ }
   }
   $('#pageInfo').replaceChildren(cover, details);
-  addRenderedImport(target, snapshot);
-  if (!snapshot.pages.length && !snapshot.overLimit) {
+  $('#actions').replaceChildren();
+  if (snapshot.pageGaps) $('#actions').append(el('p', {className: 'hint',
+    textContent: 'Có số trang bị thiếu trong danh sách nhận diện.'}));
+  if (snapshot.scanLimited) $('#actions').append(el('p', {className: 'hint',
+    textContent: 'Đã hết thời gian quét. Có thể vẫn còn trang chưa nhận diện.'}));
+  addRenderedImport(target, snapshot, null, !target.cuu && !target.mangaPlus);
+  if (snapshot.readerNotice) {
+    details.append(el('p', {className: 'hint', textContent: snapshot.readerNotice}));
+  } else if (!snapshot.pages.length && !snapshot.overLimit && snapshot.mangaPlus !== 'title') {
     details.append(el('p', {className: 'hint',
       textContent: data ? 'Chưa nhận diện được ảnh trang truyện.' : 'Chưa đọc được nội dung tab.'}));
   }
-  showWebChapters(snapshot);
-  if (!$('#seriesBox').hidden && snapshot.cuuManga) loadCuuCatalog();
+  if (!target.cuu && !target.mangaPlus && snapshot.chapterPage && !snapshot.overLimit) {
+    const scan = el('button', {type: 'button', className: 'text-button', textContent: 'Quét thêm trang'});
+    scan.addEventListener('click', async () => {
+      $('#actions').querySelectorAll('button').forEach(button => { button.disabled = true; });
+      say('Đang cuộn tab để tìm thêm trang…', '', 'current');
+      try {
+        const next = await MTReader.inspect(state.tabId, target, null, 'scan');
+        if (!next) throw new Error('Tab đã chuyển trang. Hãy mở lại popup.');
+        if (next.pages.length < snapshot.pages.length && !next.overLimit) {
+          throw new Error('Trang đọc đã ẩn một số ảnh trong lúc cuộn. Số ảnh nhận diện có thể chưa đủ.');
+        }
+        say('Đã quét tab · ' + (next.overLimit ? 'vượt quá 100 ảnh' : next.pages.length + ' ảnh nhận diện được') + '.', '', 'current');
+        renderWebReader(target, next);
+        if (!state.webCatalog && !state.loadingWebCatalog) {
+          showWebChapters(state.snapshot);
+          if (!$('#seriesBox').hidden) loadWebCatalog();
+        }
+      } catch (error) {
+        say(error.message || 'Không quét được tab.', 'warn', 'current');
+        $('#actions').querySelectorAll('button').forEach(button => { button.disabled = false; });
+      }
+    });
+    const scanHint = snapshot.pages.length ? 'Trang tải động có thể còn ảnh.' : 'Tìm ảnh chưa xuất hiện trong tab.';
+    $('#actions').append(el('div', {className: 'scan-tools'},
+      el('p', {className: 'hint', textContent: scanHint}), scan));
+  }
 }
 
 function showWebChapters(snapshot, note) {
-  const fromApi = state.cuuCatalog !== null;
-  const chapters = state.cuuCatalog ?? snapshot.chapters ?? [];
-  const summary = fromApi ? chapters.length + ' chương · Cứu Truyện' :
-    chapters.some(chapter => !chapter.navigation) ? 'Các chương trên trang' :
+  $('#webSeriesHeading').hidden = !snapshot?.title;
+  $('#webSeriesSite').textContent = snapshot?.name || '';
+  $('#webSeriesTitle').textContent = snapshot?.title || '';
+  const fromCatalog = state.webCatalog !== null;
+  const chapters = state.webCatalog ?? snapshot?.chapters ?? [];
+  const summary = chapters.length && snapshot?.mangaPlus ? chapters.length + ' mục chương trên MANGA Plus' :
+    fromCatalog ? chapters.length + ' chương từ danh sách của truyện' :
+    chapters.some(chapter => !chapter.navigation) ? chapters.length + ' liên kết chương trên trang' :
     chapters.length ? 'Điều hướng chương' : 'Chưa thấy danh sách chương.';
   $('#seriesUnavailable').textContent = note ? summary + ' · ' + note : summary;
   const links = chapters.map(chapter => el('li', {},
-    el('a', {href: chapter.url, textContent: chapter.text, target: '_blank', rel: 'noopener noreferrer'})));
-  if (!fromApi && snapshot.catalogUrl) {
-    links.unshift(el('li', {}, el('a', {href: snapshot.catalogUrl, textContent: 'Mở danh sách chương của truyện',
-      target: '_blank', rel: 'noopener noreferrer'})));
+    chapter.action ? mangaPlusChapter(snapshot, chapter) : chapterLink(chapter.url, chapter.text, chapter.current)));
+  if ((!fromCatalog || snapshot?.mangaPlus) && snapshot?.catalogUrl) {
+    links.unshift(el('li', {}, chapterLink(snapshot.catalogUrl, 'Mở danh sách chương của truyện')));
   }
   const list = $('#readerChapters');
-  list.classList.toggle('series-chapters', fromApi);
-  list.hidden = !links.length;
+  list.classList.toggle('long-list', links.length > 8);
+  $('#webChapterList').hidden = !links.length;
+  if (!chapters.some(chapter => !chapter.navigation)) $('#webChapterList').open = !!links.length;
   list.replaceChildren(...links);
+  state.webChapters = MTReader.chapterRange(snapshot, chapters, !fromCatalog);
+  const canBatch = state.webChapters.length > 1;
+  $('#seriesTab').textContent = canBatch ? 'Tải nhiều chương' : 'Danh sách chương';
+  $('#webRange').hidden = !canBatch;
+  const options = state.webChapters.map(row => ({
+    value: row.action || row.url, label: row.action && row.text !== row.action ? row.action + ' · ' + row.text : row.text
+  }));
+  setRangeOptions('#webFrom', '#webTo', options);
+  recomputeWebRange();
 }
 
-async function loadCuuCatalog() {
+function mangaPlusChapter(snapshot, chapter) {
+  const control = el('button', {type: 'button', disabled: !!chapter.current},
+    el('span', {textContent: chapter.text}));
+  if (chapter.current) control.append(el('span', {className: 'current-chapter', textContent: 'Đang đọc'}));
+  else control.append(icon('open'));
+  control.addEventListener('click', async () => {
+    control.disabled = true;
+    try {
+      const result = await MTMangaPlus.inspect(state.tabId, snapshot, 'open', chapter.action);
+      if (result?.opened) window.close();
+      else throw new Error();
+    } catch {
+      say('Không mở được chương. Hãy kiểm tra chương trên trang MANGA Plus.', 'warn');
+      control.disabled = false;
+    }
+  });
+  return control;
+}
+
+function chapterLink(href, title, current = false) {
+  const link = el('a', {href, target: '_blank', rel: 'noopener noreferrer'},
+    el('span', {textContent: title}));
+  if (current) {
+    link.setAttribute('aria-current', 'page');
+    link.append(el('span', {className: 'current-chapter', textContent: 'Đang đọc'}));
+  }
+  link.append(icon('open'));
+  return link;
+}
+
+async function loadWebCatalog() {
   const snapshot = state.snapshot;
-  if (!snapshot?.cuuManga || state.loadingCuuCatalog || state.cuuCatalog !== null) return;
-  state.loadingCuuCatalog = true;
-  showWebChapters(snapshot, 'Đang lấy danh sách từ Cứu Truyện…');
+  if (!(snapshot?.cuuManga || snapshot?.mangaPlusMenu || (snapshot?.catalogUrl && !snapshot.mangaPlus)) ||
+      state.loadingWebCatalog || state.webCatalog !== null) return;
+  state.loadingWebCatalog = true;
+  showWebChapters(snapshot, 'Đang lấy danh sách chương…');
   try {
-    state.cuuCatalog = await MTReader.loadCatalog(state.tabId, snapshot);
+    state.webCatalog = await MTReader.loadCatalog(state.tabId, snapshot);
     showWebChapters(snapshot);
   } catch (error) {
     const status = /^HTTP \d{3}$/.test(error.message) ? ' (' + error.message + ')' : '';
-    showWebChapters(snapshot, 'Không lấy được danh sách từ Cứu Truyện' + status + '.');
+    showWebChapters(state.snapshot, 'Không lấy được danh sách của truyện' + status + '.');
     $('#seriesUnavailable').append(' ', el('button', {type: 'button', className: 'text-button',
-      textContent: 'Thử lại', onclick: loadCuuCatalog}));
+      textContent: 'Thử lại', onclick: loadWebCatalog}));
   } finally {
-    state.loadingCuuCatalog = false;
+    state.loadingWebCatalog = false;
+    recomputeWebRange();
   }
+}
+
+function recomputeWebRange() {
+  const from = $('#webFrom').selectedIndex - 1;
+  const to = $('#webTo').selectedIndex - 1;
+  const first = Math.max(0, from);
+  const last = to < 0 ? state.webChapters.length - 1 : to;
+  const size = Math.max(0, last - first + 1);
+  state.webPicked = state.webChapters.slice(first, first + Math.min(size, state.settings.limit));
+  const count = state.webPicked.length;
+  const skipped = size - count;
+  $('#webRangeSummary').textContent = size
+    ? 'Đã chọn ' + count + ' chương' + (skipped ? ' · ' + skipped + ' chương vượt giới hạn mỗi lần tải' : '')
+    : 'Chọn chương kết thúc từ chương bắt đầu trở đi.';
+  const locked = state.loadingWebCatalog || state.requestingWebBatch || state.webBatch?.state === 'running';
+  $('#webFrom').disabled = $('#webTo').disabled = !!locked;
+  if (!state.page) {
+    $('#sStart').disabled = !!locked || !count;
+    $('#sStartLabel').textContent = count ? 'Tải ' + count + ' chương' : 'Tải chương đã chọn';
+  }
+  syncSeriesFooter();
+}
+
+for (const id of ['#webFrom', '#webTo']) $(id).addEventListener('change', recomputeWebRange);
+
+async function webBatchRequest(kind, payload = {}, origins = []) {
+  state.requestingWebBatch = true;
+  recomputeWebRange();
+  $('#webBatchPause').disabled = $('#webBatchRetry').disabled = true;
+  try {
+    if (origins.length && !await chrome.permissions.request({origins})) {
+      throw new Error('Chrome chưa cấp quyền đọc website hoặc máy chủ ảnh.');
+    }
+    const reply = await chrome.runtime.sendMessage({kind, ...payload});
+    if (!reply?.ok) throw new Error(reply?.error || 'Không gửi được lượt tải.');
+    say('');
+    await refreshWebBatch();
+  } catch (error) {
+    say(error.message, 'warn');
+  } finally {
+    state.requestingWebBatch = false;
+    renderWebBatch(state.webBatch);
+    recomputeWebRange();
+  }
+}
+
+function startWebBatch() {
+  if ($('#sStart').disabled || !state.webPicked.length || !state.snapshot) return;
+  const snapshot = state.snapshot;
+  const origins = new Set([MTReader.hostPattern(snapshot.url)]);
+  const siteOrigin = new URL(snapshot.url).origin;
+  for (const page of snapshot.pages) {
+    if (!page.url?.startsWith('https://')) continue;
+    const address = new URL(page.url);
+    if (address.origin !== siteOrigin) origins.add(MTReader.hostPattern(address.href));
+  }
+  const seriesSource = snapshot.catalogUrl || (snapshot.mangaPlus === 'title' ? snapshot.source :
+    snapshot.cuuManga && new URL('/mangas/' + snapshot.cuuManga, snapshot.url).href);
+  return webBatchRequest('web-batch-start', {source: snapshot.url, seriesSource, title: snapshot.title,
+    chapters: state.webPicked}, [...origins]);
+}
+
+$('#webBatchPause').addEventListener('click', () => webBatchRequest('web-batch-pause'));
+$('#webBatchRetry').addEventListener('click', () => webBatchRequest('web-batch-retry', {}, state.webBatch?.origins || []));
+
+function renderWebBatch(batch) {
+  const running = batch?.state === 'running';
+  const currentOrigin = state.snapshot?.url && new URL(state.snapshot.url).origin;
+  $('#webBatchStatus').hidden = !(batch && (running || batch.origin === currentOrigin || batch.counts.failed || batch.counts.pending));
+  if ($('#webBatchStatus').hidden) return;
+  const {done, failed, pending} = batch.counts;
+  const label = batch.pausing ? 'Sẽ dừng sau chương này' :
+    running ? 'Đang tải' : batch.state === 'paused' ? 'Đã tạm dừng' : 'Hoàn tất lượt tải';
+  const summary = label + ' · ' + done + '/' + batch.total + ' chương đã nhập' + (failed ? ' · ' + failed + ' lỗi' : '');
+  if ($('#webBatchSummary').textContent !== summary) $('#webBatchSummary').textContent = summary;
+  const bar = $('#webBatchBar');
+  bar.max = batch.total;
+  bar.value = done + failed;
+  const progress = batch.progress;
+  $('#webBatchDetail').textContent = [batch.title, batch.problem || (progress &&
+    [progress.chapter, progress.page && progress.page + '/' + progress.total + ' ảnh'].filter(Boolean).join(' · '))]
+    .filter(Boolean).join(' · ');
+  const errors = $('#webBatchErrors');
+  errors.hidden = !batch.failures.length;
+  errors.replaceChildren(...batch.failures.map(row => el('li', {textContent: row.chapter + ' · ' + row.error})));
+  $('#webBatchPause').hidden = !running || batch.pausing;
+  $('#webBatchRetry').hidden = running || !pending && !failed;
+  $('#webBatchPause').disabled = $('#webBatchRetry').disabled = state.requestingWebBatch;
+}
+
+async function refreshWebBatch() {
+  const batch = await chrome.runtime.sendMessage({kind: 'web-batch-status'}).catch(() => null);
+  state.webBatch = batch?.counts ? batch : null;
+  renderWebBatch(state.webBatch);
+  recomputeWebRange();
 }
 
 function workTitle() {
@@ -385,37 +572,65 @@ function renderPage(notice) {
     add('Thêm truyện vào thư viện', 'bookmark', 'translate', 'truyện', true);
   }
   const canList = !!(i?.mangaId || readerFeed().length || state.snapshot?.catalogUrl);
+  $('#seriesTab').textContent = canList ? 'Tải nhiều chương' : 'Danh sách chương';
   $('#seriesControls').hidden = !canList;
-  $('#seriesUnavailable').hidden = canList;
+  $('#webSeries').hidden = canList;
   $('#seriesUnavailable').textContent = 'Chưa lấy được danh sách chương.';
   if (state.jobs) renderJobs(state.jobs);
 }
 
-function addTabImport(snapshot, readImage) {
+function addTabImport(snapshot, readImage, webImages = false) {
   const count = snapshot?.pages.length;
-  if (count) {
+  if (count || snapshot?.mangaPlusReady) {
     const button = el('button', {type: 'button', className: 'full-button ' + (readImage ? 'primary' : 'secondary')},
-      icon('download'), 'Nhập ' + count + ' ảnh từ tab');
-    button.addEventListener('click', () => importFromTab(button, snapshot, readImage));
-    $('#actions').append(button, el('p', {className: 'hint', textContent: 'Ảnh đã hiển thị trên trang đang mở.'}));
+      icon('download'), snapshot.mangaPlusReady ? 'Nhập chương từ tab' : 'Nhập ' + count + ' ảnh từ tab');
+    button.addEventListener('click', () => importFromTab(button, snapshot, readImage, webImages));
+    $('#actions').append(button);
+    if (!webImages && !snapshot.mangaPlusReady) {
+      $('#actions').append(el('p', {className: 'hint', textContent: 'Ảnh đã hiển thị trên trang đang mở.'}));
+    }
   } else if (snapshot?.overLimit) {
     $('#actions').append(el('p', {className: 'hint', textContent: 'Mỗi lần nhập từ tab hỗ trợ tối đa 100 ảnh.'}));
   }
 }
 
-function addRenderedImport(target, snapshot, info) {
+function addRenderedImport(target, snapshot, info, webImages = false) {
   const readImage = async page => {
     const result = await MTReader.inspect(state.tabId, target, page);
     if (!result?.data) throw Error(result?.error || 'Trang đã thay đổi hoặc không đọc được ảnh.');
     return result.data;
   };
   addTabImport({...target, ...snapshot, title: info?.title || snapshot.title,
-    chapter: info?.chapter || snapshot.chapter}, readImage);
+    chapter: info?.chapter || snapshot.chapter}, readImage, webImages);
 }
 
-async function importFromTab(button, snapshot, readImage) {
-  button.disabled = true;
+async function importFromTab(button, snapshot, readImage, webImages) {
+  if (state.capturingTab) return;
+  state.capturingTab = true;
+  clearTimeout(state.timer);
+  const buttons = webImages ? $('#actions').querySelectorAll('button') : [button];
+  buttons.forEach(action => { action.disabled = true; });
+  let readerPosition = null;
   try {
+    if (snapshot.mangaPlus) {
+      readerPosition = await MTMangaPlus.inspect(state.tabId, snapshot, 'position');
+      if (!readerPosition) throw new Error('Hãy mở chương MANGA Plus ở chế độ cuộn dọc rồi thử lại.');
+      say('Đang cuộn và kiểm tra các khung trong trình đọc MANGA Plus…');
+      const prepared = await MTMangaPlus.inspect(state.tabId, snapshot, 'prepare');
+      if (!prepared?.pages?.length) throw new Error(prepared?.error || 'Chưa nhận diện đủ ảnh chương MANGA Plus.');
+      snapshot = {...snapshot, pages: prepared.pages};
+    }
+    let remoteOrigins = new Set();
+    if (webImages) {
+      const tabOrigin = new URL(snapshot.source).origin;
+      const cdnPages = snapshot.pages.filter(page => page.url?.startsWith('https://') &&
+        new URL(page.url).origin !== tabOrigin && !new URL(page.url).port);
+      if (cdnPages.length && await MTTab.requestImages(cdnPages)) {
+        remoteOrigins = new Set(cdnPages.map(page => new URL(page.url).origin));
+      }
+      const tab = await chrome.tabs.get(state.tabId);
+      if (tab.url !== snapshot.url) throw new Error('Tab đã chuyển chương. Hãy mở lại popup trên chương muốn nhập.');
+    }
     if (!readImage) {
       if (!await MTTab.requestImages(snapshot.pages)) {
         say('Chrome chưa cấp quyền tải ảnh từ máy chủ của trang này.', 'warn');
@@ -430,13 +645,17 @@ async function importFromTab(button, snapshot, readImage) {
     }
     hint('');
     const result = await MTTab.sendImages(snapshot, state.info, (pageNumber, total) =>
-      say('Đang gửi ảnh ' + pageNumber + '/' + total + ' sang MangaT…'), readImage);
+      say('Đang gửi ảnh ' + pageNumber + '/' + total + ' sang MangaT…'), readImage, remoteOrigins);
     say('Đã nhập ' + result.pages + ' ảnh từ tab vào thư viện MangaT.', 'ok');
-    pollNow();
   } catch (error) {
     say(error.message || 'Không thể gửi ảnh từ tab sang MangaT.', 'bad');
   } finally {
-    button.disabled = false;
+    if (readerPosition) {
+      await MTMangaPlus.inspect(state.tabId, snapshot, 'restore', readerPosition.top).catch(() => {});
+    }
+    buttons.forEach(action => { action.disabled = false; });
+    state.capturingTab = false;
+    pollNow();
   }
 }
 
@@ -528,7 +747,8 @@ async function loadLanguages(refresh = false) {
 $('#sLangRetry').addEventListener('click', () => loadLanguages(true));
 
 function syncSeriesFooter() {
-  $('#seriesFooter').hidden = !state.loadedLang || $('#seriesBox').hidden || !$('#settingsBox').hidden;
+  const canChoose = state.page ? !!state.loadedLang : !$('#webRange').hidden;
+  $('#seriesFooter').hidden = !canChoose || $('#seriesBox').hidden || !$('#settingsBox').hidden;
 }
 
 function syncSeriesControls() {
@@ -546,7 +766,7 @@ function syncSeriesControls() {
   $('#sSummary').hidden = !hasFeed && state.chapterTotal === null;
   $('#sSkipped').hidden = !hasFeed || !$('#sSkipped').textContent;
   $('#sSource').hidden = !fromReader;
-  $('#sChapters').hidden = !hasFeed || !state.picked.length;
+  $('#sPreview').hidden = !hasFeed || !state.picked.length;
   $('#sLoad').textContent = hasFeed ? 'Tải lại danh sách' : 'Tải danh sách chương';
   syncSeriesFooter();
 }
@@ -556,6 +776,7 @@ function resetSeriesFeed() {
   state.feedComplete = false;
   state.loadedLang = '';
   $('#sGroup').replaceChildren(el('option', {value: '', textContent: 'Tất cả nhóm'}));
+  setRangeOptions('#sFrom', '#sTo', []);
 }
 
 function showSeriesFeed(feed, lang, complete = false) {
@@ -567,6 +788,7 @@ function showSeriesFeed(feed, lang, complete = false) {
   $('#sGroup').replaceChildren(el('option', {value: '', textContent: 'Tất cả nhóm'}),
     ...groups.map(g => el('option', {value: g, textContent: g})));
   if (groups.includes(group)) $('#sGroup').value = group;
+  updateMangaDexRange();
   if (state.jobs) renderJobs(state.jobs);
 }
 
@@ -613,8 +835,21 @@ function bound(id) {
   const n = v === '' ? null : Number(v);
   return n !== null && Number.isFinite(n) ? n : null;
 }
+
+function setRangeOptions(from, to, options) {
+  for (const [selector, label] of [[from, 'Đầu danh sách'], [to, 'Cuối danh sách']]) {
+    const select = $(selector);
+    const previous = select.value;
+    select.replaceChildren(el('option', {value: '', textContent: label}),
+      ...options.map(row => el('option', {value: row.value, textContent: row.label})));
+    if (options.some(row => row.value === previous)) select.value = previous;
+  }
+}
+
 function recompute() {
-  const r = MT.selectSeries(state.feed, {from: bound('#sFrom'), to: bound('#sTo'), group: $('#sGroup').value, limit: state.settings.limit});
+  const from = bound('#sFrom');
+  const to = bound('#sTo');
+  const r = MT.selectSeries(state.feed, {from, to, group: $('#sGroup').value, limit: state.settings.limit});
   state.picked = r.picked;
   const pages = r.picked.reduce((a, c) => a + Math.max(0, c.pages), 0);
   const s = r.skipped;
@@ -629,20 +864,29 @@ function recompute() {
   const whole = state.chapterTotal === null ? '' : 'Cả bộ trên MangaDex: ' + state.chapterTotal + ' chương';
   const picked = state.loadedLang
     ? 'Đã chọn tải ' + r.picked.length + ' chương' + (knownPages ? ' (' + pages + ' trang)' : '') : '';
-  $('#sSummary').textContent = [whole, edition, picked].filter(Boolean).join(' · ');
+  $('#sSummary').textContent = from !== null && to !== null && from > to
+    ? 'Chọn chương kết thúc từ chương bắt đầu trở đi.' : [whole, edition, picked].filter(Boolean).join(' · ');
   $('#sSkipped').textContent = skip ? 'Bỏ qua — ' + skip + '.' : '';
   $('#sSource').textContent = 'Lấy từ tab MangaDex, theo bản phát hành đang đọc.';
-  const chapters = $('#sChapters');
-  chapters.replaceChildren(...r.picked.map(chapter => el('li', {}, el('a', {
-    href: 'https://mangadex.org/chapter/' + encodeURIComponent(chapter.id), target: '_blank',
-    rel: 'noopener noreferrer', textContent: 'Chương ' + chapter.chapter
-  }))));
-  $('#sStartLabel').textContent = r.picked.length ? 'Bắt đầu (' + r.picked.length + ' chương)' : 'Bắt đầu';
+  $('#sChapters').replaceChildren(...r.picked.map(chapter => el('li', {}, chapterLink(
+    'https://mangadex.org/chapter/' + encodeURIComponent(chapter.id), 'Chương ' + chapter.chapter))));
+  $('#sPreviewLabel').textContent = 'Chương đã chọn (' + r.picked.length + ')';
+  $('#sStartLabel').textContent = r.picked.length ? 'Tải ' + r.picked.length + ' chương' : 'Tải chương đã chọn';
   syncSeriesControls();
 }
-for (const id of ['#sFrom', '#sTo', '#sGroup']) $(id).addEventListener('input', recompute);
+
+function updateMangaDexRange() {
+  const {picked} = MT.selectSeries(state.feed, {group: $('#sGroup').value, limit: state.feed.length});
+  const options = picked.map(row => ({value: String(row.n), label: 'Chương ' + row.chapter}));
+  setRangeOptions('#sFrom', '#sTo', options);
+  recompute();
+}
+
+for (const id of ['#sFrom', '#sTo']) $(id).addEventListener('change', recompute);
+$('#sGroup').addEventListener('change', updateMangaDexRange);
 
 $('#sStart').addEventListener('click', async () => {
+  if (!state.page) return startWebBatch();
   const ids = state.picked.map(x => x.id);
   if (!ids.length || state.submittingBatch || state.loadingFeed) return;
   syncChapterTotal();
@@ -717,6 +961,19 @@ function cooling(id) {
 
 function renderJobs(jobs) {
   state.jobs = jobs;
+  const counts = {processing: 0, pending: 0, failed: 0, done: 0};
+  for (const job of jobs) {
+    if (Object.hasOwn(counts, job.state)) counts[job.state]++;
+  }
+  const summary = [
+    counts.processing ? counts.processing + ' đang tải' : '',
+    counts.pending ? counts.pending + ' chờ' : '',
+    counts.failed ? counts.failed + ' lỗi' : ''
+  ].filter(Boolean).join(' · ') || (counts.done ? counts.done + ' đã xong' : 'Trống');
+  const label = $('#queueSummary');
+  if (label.textContent !== summary) label.textContent = summary;
+  label.dataset.tone = counts.failed ? 'bad' : counts.processing || counts.pending ? 'active' : '';
+  if (!$('#queueBox').open) return;
   const list = jobs.slice().sort((a, b) => (RANK[a.state] ?? 4) - (RANK[b.state] ?? 4) || b.id - a.id).slice(0, 20);
   $('#jobsEmpty').textContent = 'Chưa có việc nào.';
   $('#jobsEmpty').hidden = list.length > 0;
@@ -760,6 +1017,10 @@ function renderJobs(jobs) {
   nextRetry?.focus({preventScroll: true});
 }
 
+$('#queueBox').addEventListener('toggle', () => {
+  if ($('#queueBox').open && state.jobs) renderJobs(state.jobs);
+});
+
 function retry(j) {
   if (cooling(j.id)) return;
   localStorage.setItem('mt-retry-' + j.id, String(Date.now()));
@@ -770,13 +1031,19 @@ function retry(j) {
 }
 
 async function refreshQueue() {
+  if (state.capturingTab) return;
   state.busy = true;
   let delay = 4000;
+  const web = refreshWebBatch().catch(() => {});
   const chapter = downloadItem();
   const tracked = state.download;
   const submitting = state.submittingDownload;
   try {
     const r = await MT.sendNative({kind: 'status', chapter});
+    const appearance = r.appearance;
+    state.desktopAppearance = ['light', 'dark'].includes(appearance?.mode) &&
+      typeof appearance.accent === 'string' && /^#[0-9a-f]{6}$/i.test(appearance.accent) ? appearance : null;
+    applyTheme();
     const jobs = r.jobs || [];
     renderJobs(jobs);
     if (!submitting && tracked === state.download && chapter === downloadItem()) renderDownload(jobs);
@@ -784,17 +1051,23 @@ async function refreshQueue() {
     state.failures = 0;
     delay = jobs.some(j => j.state === 'pending' || j.state === 'processing') ? 1000 : 12000;
   } catch (e) {
+    if (state.capturingTab) return;
     state.failures++;
     setConn(false, 'Mất kết nối');
-    if (!state.jobs) $('#jobsEmpty').textContent = 'Chưa lấy được hàng đợi.';
+    if (!state.jobs) {
+      $('#queueSummary').textContent = 'Chưa lấy được';
+      $('#jobsEmpty').textContent = 'Chưa lấy được hàng đợi.';
+    }
     if (state.failures === 1) fail(e);
     delay = Math.min(60000, 4000 * 2 ** state.failures);
   } finally {
+    await web;
+    if (state.webBatch?.state === 'running') delay = Math.min(delay, 1000);
     state.busy = false;
     clearTimeout(state.timer);
     if (state.pollAgain) delay = 0;
     state.pollAgain = false;
-    state.timer = setTimeout(refreshQueue, delay);
+    if (!state.capturingTab) state.timer = setTimeout(refreshQueue, delay);
   }
 }
 function pollNow() {
@@ -817,6 +1090,7 @@ $('#settings').addEventListener('change', async () => {
   fillSettings();
   applyTheme();
   if (state.loadedLang) recompute();
+  if (!state.page) recomputeWebRange();
   try { await MT.saveSettings(state.settings); } catch (e) { say('Không lưu được cài đặt.', 'bad'); }
 });
 $('#settings').addEventListener('submit', event => event.preventDefault());
@@ -828,9 +1102,10 @@ const WHY = {
   storage: ['Lưu cài đặt của extension trên máy này.', 'Store extension settings on this computer.'],
   activeTab: ['Đọc địa chỉ tab hiện tại, chỉ khi bạn bấm biểu tượng MangaT.', 'Read the current tab address, only when you click the MangaT icon.'],
   'https://api.mangadex.org/*': ['Hỏi API công khai của MangaDex về tên truyện và danh sách chương (không dùng cookie).', 'Query the public MangaDex API for titles and chapter lists (no cookies).'],
-  'https://uploads.mangadex.org/*': ['Tải những ảnh MangaDex đã nhận diện khi bạn chọn nhập ảnh từ tab.', 'Fetch detected MangaDex images when you choose to import them.'],
-  'https://*.mangadex.network/*': ['Tải ảnh đã nhận diện từ máy chủ ảnh MangaDex được chọn.', 'Fetch detected images from the selected MangaDex image host.'],
-  scripting: ['Đọc thông tin và ảnh truyện trong tab khi mở popup.', 'Read reader information and loaded images in the current tab when opening the popup.']
+  'https://*/*': ['Chỉ yêu cầu quyền cho website đang tải và máy chủ ảnh HTTPS đã nhận diện.', 'Request access to the selected reader site and detected HTTPS image hosts.'],
+  'http://*/*': ['Chỉ yêu cầu quyền cho website HTTP khi bạn chọn tải nhiều chương.', 'Request access to an HTTP reader site only when you start a chapter batch.'],
+  scripting: ['Đọc thông tin và ảnh truyện trong tab đọc.', 'Read reader information and images in the reader tab.'],
+  alarms: ['Tiếp tục lượt tải chương khi Chrome đánh thức tiện ích.', 'Continue the chapter batch when Chrome wakes the extension.']
 };
 const isOrigin = p => p.includes('://');
 const scope = p => isOrigin(p) ? {origins: [p]} : {permissions: [p]};
@@ -865,7 +1140,7 @@ function renderPermissions() {
   const box = $('#perms');
   box.replaceChildren(el('p', {className: 'hint', textContent: 'Bắt buộc / Required'}), ...required.map(n => permRow(n, false)),
     el('p', {className: 'hint', textContent: 'Tùy chọn / Optional'}),
-    ...(optional.length ? optional.map(n => permRow(n, true))
+    ...(optional.length ? optional.map(n => permRow(n, !['https://*/*', 'http://*/*'].includes(n)))
       : [el('p', {textContent: 'Hiện không có quyền tùy chọn nào. / No optional permissions are declared.'})]));
 }
 

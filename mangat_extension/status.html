@@ -36,6 +36,12 @@
     <symbol id="icon-back" viewBox="0 0 24 24">
       <path d="m15 6-6 6 6 6"/>
     </symbol>
+    <symbol id="icon-queue" viewBox="0 0 24 24">
+      <path d="M9 5h12 M9 12h12 M9 19h12 M3 5h1 M3 12h1 M3 19h1"/>
+    </symbol>
+    <symbol id="icon-open" viewBox="0 0 24 24">
+      <path d="M13 4h7v7 M20 4l-9 9 M10 5H5v14h14v-5"/>
+    </symbol>
   </svg>
 
   <header class="topbar">
@@ -48,7 +54,7 @@
 
   <div id="tabs" class="tabs" role="tablist" aria-label="Thao tác MangaT">
     <button id="currentTab" type="button" role="tab" aria-controls="currentPanel" aria-selected="true">Trang hiện tại</button>
-    <button id="seriesTab" type="button" role="tab" aria-controls="seriesBox" aria-selected="false" tabindex="-1">Tải nhiều chương</button>
+    <button id="seriesTab" type="button" role="tab" aria-controls="seriesBox" aria-selected="false" tabindex="-1">Danh sách chương</button>
   </div>
 
   <div class="messages">
@@ -88,51 +94,103 @@
       </section>
 
       <section id="seriesBox" role="tabpanel" aria-labelledby="seriesTab" hidden>
-        <p id="seriesUnavailable" class="hint">Đang nhận diện trang…</p>
-        <ul id="readerChapters" class="reader-chapters" hidden></ul>
+        <div id="webSeries" class="series-card">
+          <div id="webSeriesHeading" class="series-heading" hidden>
+            <p id="webSeriesSite" class="eyebrow"></p>
+            <h2 id="webSeriesTitle"></h2>
+          </div>
+          <p id="seriesUnavailable" class="hint">Đang nhận diện trang…</p>
+          <div id="webRange" class="web-range" hidden>
+            <h3>Phạm vi tải</h3>
+            <div class="two">
+              <div>
+                <label for="webFrom">Từ chương</label>
+                <select id="webFrom"></select>
+              </div>
+              <div>
+                <label for="webTo">Đến chương</label>
+                <select id="webTo"></select>
+              </div>
+            </div>
+            <p id="webRangeSummary" class="hint series-skipped" aria-live="polite"></p>
+          </div>
+          <details id="webChapterList" class="disclosure series-preview" hidden>
+            <summary>
+              <svg class="icon" aria-hidden="true"><use href="#icon-file"/></svg>
+              <span>Danh sách chương trên trang</span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+            </summary>
+            <ul id="readerChapters" class="reader-chapters" aria-label="Danh sách chương trên trang"></ul>
+          </details>
+        </div>
         <div id="seriesControls" hidden>
           <div class="series-heading">
             <p class="eyebrow">MangaDex</p>
             <h2 id="seriesTitle"></h2>
           </div>
-          <div class="two">
-            <div>
-              <label for="sLang">Ngôn ngữ chương</label>
-              <select id="sLang" disabled><option value="">Đang tải…</option></select>
-            </div>
-            <div>
-              <label for="sGroup">Nhóm dịch</label>
-              <select id="sGroup" disabled><option value="">Tất cả nhóm</option></select>
-            </div>
-          </div>
-          <div id="sResult" hidden>
+          <div class="series-card">
+            <h3>Phạm vi tải</h3>
             <div class="two">
               <div>
+                <label for="sLang">Ngôn ngữ</label>
+                <select id="sLang" disabled><option value="">Đang tải…</option></select>
+              </div>
+              <div>
+                <label for="sGroup">Nhóm dịch</label>
+                <select id="sGroup" disabled><option value="">Tất cả nhóm</option></select>
+              </div>
+            </div>
+            <div id="sResult" class="two" hidden>
+              <div>
                 <label for="sFrom">Từ chương</label>
-                <input id="sFrom" inputmode="decimal">
+                <select id="sFrom"></select>
               </div>
               <div>
                 <label for="sTo">Đến chương</label>
-                <input id="sTo" inputmode="decimal">
+                <select id="sTo"></select>
               </div>
             </div>
+            <div class="row series-tools">
+              <p id="sSummary" class="hint" aria-live="polite" hidden></p>
+              <button id="sLoad" class="secondary" type="button" disabled>Tải danh sách chương</button>
+              <button id="sLangRetry" class="text-button" type="button" hidden>Thử lấy lại ngôn ngữ</button>
+            </div>
+            <p id="sSkipped" class="hint series-skipped" hidden></p>
+            <p id="sSource" class="hint series-skipped" hidden></p>
           </div>
-          <div class="row series-tools">
-            <p id="sSummary" class="hint" aria-live="polite" hidden></p>
-            <button id="sLoad" class="text-button" type="button" disabled>Tải danh sách chương</button>
-            <button id="sLangRetry" class="text-button" type="button" hidden>Thử lấy lại ngôn ngữ</button>
-          </div>
-          <p id="sSkipped" class="hint series-skipped" hidden></p>
-          <p id="sSource" class="hint series-skipped" hidden></p>
-          <ol id="sChapters" class="reader-chapters series-chapters" aria-label="Chương trong khoảng đã chọn" hidden></ol>
+          <details id="sPreview" class="disclosure series-preview" hidden>
+            <summary>
+              <svg class="icon" aria-hidden="true"><use href="#icon-file"/></svg>
+              <span id="sPreviewLabel">Chương đã chọn</span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+            </summary>
+            <ol id="sChapters" class="reader-chapters" aria-label="Chương trong khoảng đã chọn"></ol>
+          </details>
         </div>
       </section>
 
-      <section class="queue" aria-labelledby="queueHeading">
-        <h2 id="queueHeading">Hàng đợi</h2>
-        <ul id="jobs" aria-live="polite"></ul>
-        <p id="jobsEmpty" class="hint">Đang lấy hàng đợi…</p>
+      <section id="webBatchStatus" class="series-card web-batch-status" aria-labelledby="webBatchHeading" hidden>
+        <h3 id="webBatchHeading">Tải chương từ website</h3>
+        <p id="webBatchSummary" aria-live="polite"></p>
+        <progress id="webBatchBar" class="download-bar" aria-label="Tiến độ tải nhiều chương"></progress>
+        <p id="webBatchDetail" class="hint series-skipped"></p>
+        <ul id="webBatchErrors" class="hint series-skipped" hidden></ul>
+        <div class="row series-tools">
+          <button id="webBatchPause" class="text-button" type="button" hidden>Dừng sau chương này</button>
+          <button id="webBatchRetry" class="secondary" type="button" hidden>Tải phần còn lại</button>
+        </div>
       </section>
+
+      <details id="queueBox" class="disclosure queue">
+        <summary>
+          <svg class="icon" aria-hidden="true"><use href="#icon-queue"/></svg>
+          <span>Hàng đợi</span>
+          <span id="queueSummary" class="queue-summary">Đang kiểm tra…</span>
+          <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+        </summary>
+        <ul id="jobs"></ul>
+        <p id="jobsEmpty" class="hint">Đang lấy hàng đợi…</p>
+      </details>
     </div>
 
     <section id="settingsBox" class="settings" aria-labelledby="settingsHeading" hidden>
@@ -145,7 +203,8 @@
       <form id="settings">
         <label for="cTheme">Giao diện</label>
         <select id="cTheme">
-          <option value="auto">Theo hệ thống</option>
+          <option value="app">Theo MangaT</option>
+          <option value="system">Theo hệ thống</option>
           <option value="light">Sáng</option>
           <option value="dark">Tối</option>
         </select>
@@ -170,12 +229,13 @@
   <footer id="seriesFooter" class="series-footer" hidden>
     <button id="sStart" class="primary full-button" type="button" disabled>
       <svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg>
-      <span id="sStartLabel">Bắt đầu</span>
+      <span id="sStartLabel">Tải chương đã chọn</span>
     </button>
   </footer>
 
   <script src="common.js"></script>
   <script src="mangadex_tab.js"></script>
+  <script src="mangaplus_tab.js"></script>
   <script src="reader_tab.js"></script>
   <script src="status.js"></script>
 </body>

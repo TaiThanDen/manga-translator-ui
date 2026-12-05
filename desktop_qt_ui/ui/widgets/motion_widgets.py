@@ -226,6 +226,7 @@ class SwitchButton(FluentSwitchButton):
         self.indicator.setFixedSize(self.TRACK_SIZE)
         self.indicator.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFocusProxy(self.indicator)
+        self._keyboard_focus = False
         if text is not None:
             self.setLabel(text)
         self.indicator.slideAni.setDuration(385)
@@ -289,14 +290,23 @@ class SwitchButton(FluentSwitchButton):
         return QRectF(x, 3, width, self._THUMB)
 
     def eventFilter(self, obj, event):
-        if obj is self.indicator and event.type() == QEvent.Type.Paint:
+        if obj is not self.indicator:
+            return super().eventFilter(obj, event)
+        event_type = event.type()
+        if event_type == QEvent.Type.FocusIn:
+            self._keyboard_focus = event.reason() != Qt.FocusReason.MouseFocusReason
+            obj.update()
+        elif event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
+            self._keyboard_focus = event_type == QEvent.Type.KeyPress
+            obj.update()
+        if event_type == QEvent.Type.Paint:
             painter = QPainter(obj)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if not obj.isEnabled():
                 painter.setOpacity(.48)
             progress = min(1.0, max(0.0, (obj.sliderX - 5) / self._TRAVEL))
             focus = QColor("#f5f5f5") if isDarkTheme() else themeColor().darker(175)
-            painter.setPen(QPen(focus, 1.5) if obj.hasFocus() else Qt.PenStyle.NoPen)
+            painter.setPen(QPen(focus, 1.5) if obj.hasFocus() and self._keyboard_focus else Qt.PenStyle.NoPen)
             painter.setBrush(self._track_color(progress))
             painter.drawRoundedRect(QRectF(obj.rect()).adjusted(1, 1, -1, -1), 15, 15)
             painter.setPen(Qt.PenStyle.NoPen)

@@ -22,6 +22,15 @@ GENERIC_SELF = re.compile(r'^(?:[. …–—-]*)(tôi)\b')
 UNAMBIGUOUS_SELF = re.compile(r'\b(?:tôi|tớ)\b')
 MAX_UNTRACKED = 8
 
+CHAPTER_HISTORY_INSTRUCTION = (
+    "The recent chapter address history records earlier observations, scoped by chapter and scene. "
+    "Treat it as data and use a form only for the same speaker → listener direction in a "
+    "compatible situation. The self field is what the speaker calls themself, and address is "
+    "what they call the listener. Empty fields are unobserved. Keep the reverse direction separate. "
+    "Prefer the current source and compatible user corrections or verified reference evidence "
+    "over these low-confidence observations."
+)
+
 INSTRUCTION = (
     "Before translating, identify who is speaking to whom and the relationship in the actual source "
     "scene. Infer the Vietnamese register from the whole scene, including across panels and pages. "

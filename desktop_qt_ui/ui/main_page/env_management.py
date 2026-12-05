@@ -1610,15 +1610,23 @@ def _run_api_batch_test(self, items: list[dict]):
 
         async def run_one(item: dict) -> dict:
             async with semaphore:
-                try:
-                    success, message = await self.controller.test_api_connection_async(
-                        item["test_target"],
-                        item.get("api_key"),
-                        item.get("api_base"),
-                        item.get("model"),
-                    )
-                except Exception as exc:
-                    success, message = False, str(exc)
+                embedding = item.get("embedding_connection")
+                if embedding is not None:
+                    try:
+                        await asyncio.to_thread(embedding.embed, ["MangaT embedding connection test."])
+                        success, message = True, ""
+                    except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
+                        success, message = False, self._t("Embedding connection did not return valid vectors")
+                else:
+                    try:
+                        success, message = await self.controller.test_api_connection_async(
+                            item["test_target"],
+                            item.get("api_key"),
+                            item.get("api_base"),
+                            item.get("model"),
+                        )
+                    except Exception as exc:
+                        success, message = False, str(exc)
 
                 endpoint = item.get("endpoint")
                 if endpoint is not None:

@@ -19,6 +19,7 @@ MEMORY_KINDS = {
 }
 KIND_NAMES = MEMORY_KINDS | {
     "summary": "Tóm tắt chương",
+    "recent_address": "Xưng hô gần đây",
     "fact": "Chi tiết truyện",
     "reference_example": "Ví dụ tham khảo",
     "external_style_example": "Mẫu văn phong ngoài truyện",
@@ -238,10 +239,18 @@ def work_context(work):
         saved_notes = []
         for note in notes:
             kind = KIND_NAMES.get(note.get("kind"), "Ngữ cảnh")
-            heading = " · ".join(filter(None, (kind, note.get("subject"),
-                                               source_label(note.get("known_from")),
+            subject, value = note.get("subject"), note.get("value") or ""
+            page = None
+            if note.get("kind") == "recent_address":
+                subject = f"{note.get('speaker', '')} → {note.get('listener', '')}"
+                page = note.get("page")
+                value = (f"Cảnh · {note.get('scene', '')}\n"
+                         f"Tự xưng · {note.get('self') or '—'}\n"
+                         f"Gọi người nghe · {note.get('address') or '—'}")
+            heading = " · ".join(filter(None, (kind, subject,
+                                               source_label(note.get("known_from"), page),
                                                ORIGINS.get(note.get("origin")))))
-            saved_notes.append(f"{heading}\n{note.get('value') or ''}")
+            saved_notes.append(f"{heading}\n{value}")
         date = f"{row['created']} UTC" if row["created"] else ""
         entries.append(ContextEntry(("run", row["id"]), "runs", chapter, chapter,
                                     f"{len(notes)} mục", " · ".join(filter(None, (

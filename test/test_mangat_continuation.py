@@ -34,6 +34,102 @@ class ContinuationTest(unittest.TestCase):
         notes = continuation.continuation_context("en8", "VIN")
         self.assertEqual([row["known_from"] for row in notes], ["7", "6", "4", "3"])
 
+    def test_recent_address_uses_the_same_five_chapters_and_published_revision(self):
+        observation = dict(speaker="An", listener="Hạ", self="anh", address="em",
+                           scene="ở nhà", page="1")
+        with store.database() as db:
+            db.execute("INSERT INTO chapters(id,work,number,language) VALUES ('other7','other','7','en')")
+            for chapter, target, revision in (("en2", "VIN", "rev"), ("en3", "VIN", "rev"),
+                                               ("en4", "VIN", "stale"), ("en5", "JPN", "rev"),
+                                               ("en7", "VIN", "rev"), ("en8", "VIN", "rev"),
+                                               ("en9", "VIN", "rev"), ("other7", "VIN", "rev")):
+                db.execute("INSERT INTO chapter_summaries VALUES (?,?,?,?)", (chapter, target, "rev", "Plot"))
+                db.execute("INSERT INTO chapter_address_observations VALUES (?,?,?,?)",
+                           (chapter, target, revision, json.dumps([observation])))
+        context = continuation.continuation_context("en8", "VIN")
+        self.assertEqual([note["known_from"] for note in context if note["kind"] == "short"], ["7", "4", "3"])
+        self.assertEqual([note["evidence_id"] for note in context if note["kind"] == "recent_address"],
+                         ["en7:1", "en3:1"])
+
+    def test_recent_address_is_published_and_sent_with_separate_directions_and_scenes(self):
+        from manga_translator.config import Config
+        from manga_translator.translators.none import NoneTranslator
+        from manga_translator.utils import Context
+        from manga_translator.utils.path_manager import get_json_path
+
+        image = store.ROOT / "history.png"
+        image.touch()
+        Path(get_json_path(str(image))).write_text(json.dumps({"regions": [
+            dict(text="I will wait for you.", translation_pre_layout="Anh sẽ đợi em."),
+            dict(text="I want you to stay.", translation_pre_layout="Em muốn anh ở lại."),
+            dict(text="Please proceed.", translation_pre_layout="Mời cô tiếp tục."),
+        ]}))
+        forward = dict(speaker="An", listener="Hạ", scene="ở nhà", self="anh", address="em",
+                       page=1, quote="I will wait for you.")
+        reverse = dict(forward, speaker="Hạ", listener="An", self="em", address="anh",
+                       quote="I want you to stay.")
+        different_scene = dict(forward, scene="họp công khai", self="", address="cô", quote="Please proceed.")
+        reply = {"summary": "Tóm tắt.", "address_observations": [
+            forward, reverse, different_scene, forward,
+            dict(forward, self="tôi"), dict(forward, quote="Anh sẽ đợi em."),
+        ]}
+        ask = Mock(return_value=(reply, "fixture"))
+        self.assertTrue(continuation.publish_chapter("en7", "VIN", [str(image)], "rev", ask=ask))
+        ask.assert_called_once()
+        self.assertIn("address_observations", ask.call_args.args[0])
+        context = continuation.continuation_context("en8", "VIN")
+        addresses = [note for note in context if note["kind"] == "recent_address"]
+        self.assertEqual([(note["speaker"], note["listener"], note["scene"], note["self"], note["address"])
+                          for note in addresses], [
+            ("An", "Hạ", "ở nhà", "anh", "em"), ("Hạ", "An", "ở nhà", "em", "anh"),
+            ("An", "Hạ", "họp công khai", "", "cô"),
+        ])
+        self.assertTrue(all(note["confidence"] == "low" and note["evidence_id"] == "en7:1" for note in addresses))
+        ctx = Context(config=Config(translator={"mangat_context": context}))
+        translator = NoneTranslator()
+        with (patch.object(continuation, "image_bytes", return_value=b"fixture"),
+              patch.object(continuation, "ask_gemini", return_value=({
+                  "lines": [dict(source="Hello", translation="Xin chào")],
+              }, "fixture")) as preview_provider):
+            continuation.preview("en8", 1, str(image), "VIN", context)
+        prompts = (translator._build_user_prompt_for_texts(["Hello"], ctx),
+                   translator._build_user_prompt_for_hq([{"original_texts": ["Hello"]}], ctx),
+                   preview_provider.call_args.args[0])
+        for prompt in prompts:
+            summary, address_history = prompt.split("Recent chapter address history:\n", 1)
+            self.assertIn("Tóm tắt.", summary)
+            self.assertNotIn('"kind": "recent_address"', summary)
+            self.assertEqual(json.JSONDecoder().raw_decode(address_history)[0], addresses)
+        ask.return_value = ({"summary": "Bản sửa.", "address_observations": [reverse]}, "fixture")
+        self.assertTrue(continuation.publish_chapter("en7", "VIN", [str(image)], "new-rev", ask=ask))
+        notes = continuation.continuation_context("en8", "VIN")
+        self.assertEqual([(note["speaker"], note["listener"]) for note in notes if note["kind"] == "recent_address"],
+                         [("Hạ", "An")])
+
+    def test_existing_chapter_reuses_only_matching_vietnamese_sidecar_observations(self):
+        from manga_translator.utils.path_manager import get_json_path
+
+        image = store.ROOT / "saved.png"
+        image.touch()
+        source, translation = "I will wait for you.", "Anh sẽ đợi em."
+        note = dict(speaker="An", listener="Hạ", self="anh", address="em", scene="ở nhà")
+        entry = dict(regions=[dict(text=source, translation_pre_layout=translation, target_lang="VIN")],
+                     mangat_page_context=[dict(text=source, translation=translation, address_decision=note)])
+        sidecar = Path(get_json_path(str(image)))
+        sidecar.write_text(json.dumps(entry))
+        with store.database() as db:
+            db.execute("UPDATE chapters SET pages=? WHERE id='en7'", (json.dumps([str(image)]),))
+            db.execute("INSERT INTO chapter_summaries VALUES ('en7','VIN','old','Plot')")
+        notes = continuation.continuation_context("en8", "VIN")
+        self.assertEqual([item["kind"] for item in notes], ["short", "recent_address"])
+        entry["regions"][0]["target_lang"] = "JPN"
+        sidecar.write_text(json.dumps(entry))
+        self.assertEqual([item["kind"] for item in continuation.continuation_context("en8", "VIN")], ["short"])
+        entry["regions"][0]["target_lang"] = "VIN"
+        entry["regions"][0]["translation_pre_layout"] = "Tôi sẽ đợi cô."
+        sidecar.write_text(json.dumps(entry))
+        self.assertEqual([item["kind"] for item in continuation.continuation_context("en8", "VIN")], ["short"])
+
     def test_batch_translation_accepts_config_without_optional_rag_field(self):
         from manga_translator.config import Config
         from manga_translator.manga_translator import MangaTranslator
@@ -535,9 +631,6 @@ class ContinuationTest(unittest.TestCase):
                 self.assertEqual(build("JPN", "ENG"), build("JPN", "ENG", ctx=scene))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_scene_retrieval_uses_other_works_and_reaches_the_prompt(self):
         import logging
         import sqlite3
@@ -569,7 +662,8 @@ if __name__ == "__main__":
             db.execute("INSERT INTO vec_turns_vector_chunks00 VALUES (?)", (direction.repeat(2, axis=0).tobytes(),))
 
         with patch.dict("os.environ", {"MANGAT_RAG_DB": str(path),
-                                       "CLOUDFLARE_ACCOUNT_ID": "fixture",
+                                       "MANGAT_EMBEDDING_PROVIDER": "cloudflare",
+                                       "CLOUDFLARE_ACCOUNT_ID": "a" * 32,
                                        "CLOUDFLARE_API_TOKEN": "fixture"}), \
              patch.object(mangat_rag, "_embed", return_value=direction) as embed:
             records = mangat_rag.style_examples("work", ["This is a source bubble long enough to retrieve examples."])
@@ -629,3 +723,62 @@ if __name__ == "__main__":
             ))
         self.assertEqual(translated, ["Đã dịch"])
         retrieve.assert_called_once_with("work", ["Source bubble"])
+
+    def test_openai_compatible_embedding_uses_qwen_and_preserves_query_order(self):
+        from manga_translator import mangat_rag
+
+        connection = mangat_rag.EmbeddingConnection.from_env({
+            "MANGAT_EMBEDDING_PROVIDER": "openai_compatible",
+            "MANGAT_EMBEDDING_API_BASE": "https://example.test/v1/",
+            "MANGAT_EMBEDDING_API_KEY": "embedding-fixture",
+        })
+        first = [2.0, 0.0] + [0.0] * 510 + [10.0]
+        second = [0.0, 3.0] + [0.0] * 511
+        body = {"data": [{"index": 1, "embedding": second}, {"index": 0, "embedding": first}]}
+        response = Mock(status_code=200, **{"json.return_value": body})
+        with patch.object(mangat_rag.requests, "post", return_value=response) as post:
+            vectors = connection.embed(["first", "second"])
+            self.assertEqual(vectors.shape, (2, 512))
+            self.assertEqual(vectors[:, :2].tolist(), [[1.0, 0.0], [0.0, 1.0]])
+            self.assertEqual(post.call_args.args, ("https://example.test/v1/embeddings",))
+            self.assertEqual(post.call_args.kwargs["json"]["model"], mangat_rag.QWEN_MODEL)
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+            body["data"][0]["index"] = 0
+            with self.assertRaises(ValueError):
+                connection.embed(["first", "second"])
+
+    def test_embedding_presets_use_documented_routes_and_separate_keys(self):
+        from manga_translator import mangat_rag
+
+        routes = {
+            "siliconflow": ("https://api.siliconflow.com/v1", mangat_rag.QWEN_MODEL),
+            "ollama": ("http://127.0.0.1:11434/v1", "qwen3-embedding:0.6b-fp16"),
+            "lm_studio": ("http://127.0.0.1:1234/v1", mangat_rag.QWEN_MODEL),
+            "vllm": ("http://127.0.0.1:8000/v1", mangat_rag.QWEN_MODEL),
+            "hugging_face_tei": ("http://127.0.0.1:8080/v1", "text-embeddings-inference"),
+        }
+        env = {
+            "CLOUDFLARE_API_TOKEN": "cloudflare-fixture",
+            "MANGAT_EMBEDDING_API_KEY": "custom-fixture",
+        }
+        response = Mock(status_code=200, **{
+            "json.return_value": {"data": [{"index": 0, "embedding": [1.0] * 1024}]},
+        })
+        for provider, (base, model) in routes.items():
+            with self.subTest(provider=provider), patch.object(mangat_rag.requests, "post", return_value=response) as post:
+                env["MANGAT_EMBEDDING_PROVIDER"] = provider
+                connection = mangat_rag.EmbeddingConnection.from_env(env)
+                headers = {}
+                if provider == "siliconflow":
+                    self.assertFalse(connection.is_configured())
+                    env["MANGAT_EMBEDDING_SILICONFLOW_API_KEY"] = "siliconflow-fixture"
+                    connection = mangat_rag.EmbeddingConnection.from_env(env)
+                    headers["Authorization"] = "Bearer siliconflow-fixture"
+                self.assertEqual(connection.embed(["fixture"]).shape, (1, 512))
+                post.assert_called_once_with(base + "/embeddings", headers=headers,
+                                             json={"model": model, "input": ["fixture"], "encoding_format": "float"},
+                                             timeout=8, allow_redirects=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

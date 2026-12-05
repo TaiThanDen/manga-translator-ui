@@ -256,9 +256,6 @@ class MainWindow(FramelessResizeMixin, FluentWindow):
 
         self._main_pages_by_widget = {page: key for key, page, _icon, _text in pages}
         self.main_view.set_navigation_switcher(self._switch_main_page)
-        translation = self.main_view.translation_interface
-        qrouter.setDefaultRouteKey(self.stacked_widget, translation.objectName())
-        self.switchTo(translation)
 
     def _switch_main_page(self, page_key: str):
         page = (

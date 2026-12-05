@@ -229,10 +229,8 @@ class ApiPage(QWidget):
             QWidget[apiWorkspace="true"], QWidget#apiViewport, QWidget#apiTabContent {{ background: {canvas}; }}
             QLabel#apiPageTitle {{ color: {fg}; }}
             QTabBar#apiTabs::tab {{ background: transparent; color: {muted};
-                padding: 10px 18px 12px; border: 1px solid transparent; border-radius: 6px; }}
+                padding: 11px 19px 13px; border: 0; }}
             QTabBar#apiTabs::tab:selected {{ color: {accent}; font-weight: 600; }}
-            QTabBar#apiTabs::tab:hover {{ background: {pale}; }}
-            QTabBar#apiTabs::tab:focus {{ border-color: {accent}; }}
             QWidget#apiPanel {{ background: {surface}; border: 1px solid {border}; border-radius: 9px; }}
             QFrame#apiRouteNode {{ background: {canvas}; border: 1px solid {border}; border-radius: 7px; }}
             QFrame#apiRouteNode[primaryRoute="true"] {{ background: {pale}; border-color: {accent}; }}
@@ -267,6 +265,7 @@ def _create_scroll_page():
 
 def create_env_page(self) -> QWidget:
     from .api_connections_page import ApiConnectionsPage
+    from .embedding_connections_page import EmbeddingConnectionsPage
 
     page = ApiPage()
     layout = QVBoxLayout(page)
@@ -284,7 +283,7 @@ def create_env_page(self) -> QWidget:
     self.env_tab_widget = ApiTabBar(page)
     self.env_tab_widget.setAccessibleName(self._t("API Connections"))
     self.env_stack = ApiTabStack(page)
-    self.env_tab_title_keys = ("All API keys", "Translation", "OCR", "Colorization", "Render")
+    self.env_tab_title_keys = ("All API keys", "Translation", "OCR", "Colorization", "Render", "Embedding")
     layout.addWidget(self.env_tab_widget)
     layout.addWidget(HorizontalSeparator())
     layout.addWidget(self.env_stack, 1)
@@ -307,6 +306,13 @@ def create_env_page(self) -> QWidget:
         setattr(self, layout_attr, tab_layout)
         self.env_stack.addWidget(tab_page)
         self.env_tab_widget.addTab(self._t(title_key))
+
+    embedding_scroll, embedding_layout = _create_scroll_page()
+    self.embedding_connections_page = EmbeddingConnectionsPage(self)
+    embedding_layout.addWidget(self.embedding_connections_page)
+    embedding_layout.addStretch()
+    self.env_stack.addWidget(embedding_scroll)
+    self.env_tab_widget.addTab(self._t("Embedding"))
 
     def switch_tab(index):
         self.env_stack.slide_to(index)

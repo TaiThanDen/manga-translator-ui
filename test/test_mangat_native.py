@@ -9,13 +9,13 @@ import sqlite3
 import struct
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 import mangat_native as native
 import mangat_store as store
 from desktop_qt_ui.mangat_library_location import move_library
+from theme_registry import companion_theme_path, save_companion_theme
 
 EN = "33333333-3333-3333-3333-333333333333"
 VI = "44444444-4444-4444-4444-444444444444"
@@ -32,6 +32,11 @@ class FakeStdin:
         self.buffer = io.BytesIO(data)
 
 
+class FakeStdout:
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+
 def frame(payload):
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     return struct.pack("=I", len(body)) + body
@@ -41,7 +46,7 @@ class NativeCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name).resolve()
+        self.tmp = Path(tmp.name)
         runtime = self.tmp / "runtime"
         (runtime / "mangat_extension").mkdir(parents=True)
         (runtime / "mangat_extension/manifest.json").write_text(
@@ -107,7 +112,7 @@ class CachedCoverTests(NativeCase):
         self.assertTrue(result["ok"])
         launch.assert_called_once()
         self.assertEqual(self.inbox()[0]["item"], VI)
-        with closing(sqlite3.connect(store.ROOT / store.DB_NAME)) as previous:
+        with sqlite3.connect(store.ROOT / store.DB_NAME) as previous:
             self.assertEqual(previous.execute("SELECT COUNT(*) FROM inbox").fetchone()[0], 0)
         destination.rename(self.tmp / "disconnected")
         with self.assertRaises(store.LibraryUnavailable):
@@ -291,6 +296,34 @@ class BrowserCaptureTests(NativeCase):
         with mock.patch.object(native, "write_reply"), self.assertRaises(ValueError):
             self.run_handle(b"".join(map(frame, (capture, chunk, page, finish))))
 
+    def test_reader_batch_groups_catalog_chapters_and_keeps_completed_jobs(self):
+        series = "https://reader.example/manga/abc"
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+        messages = [
+            dict(capture, mode="rendered", source=f"{series}/chapter-{number}", chapter=str(number),
+                 seriesSource=series, batchCapture=True)
+            for number in (2, 3)
+        ]
+
+        def receive(message):
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, (message, chunk, page, finish))))[0]
+
+        for message in messages:
+            self.assertEqual(receive(message), {"ok": True, "pages": 1})
+        with store.database() as db:
+            chapters = db.execute("SELECT work, number FROM chapters ORDER BY number").fetchall()
+            work, = db.execute("SELECT id,description FROM works").fetchall()
+            db.execute("UPDATE inbox SET state='done'")
+        self.assertEqual(work["description"], series)
+        self.assertEqual([tuple(chapter) for chapter in chapters], [(work["id"], "2"), (work["id"], "3")])
+        self.assertEqual(receive(messages[0]), {"ok": True, "pages": 1})
+        self.assertEqual([job["state"] for job in self.inbox()], ["done", "done"])
+
+        with self.assertRaisesRegex(ValueError, "cùng website"):
+            receive(dict(messages[0], seriesSource="https://other.example/manga/xyz"))
+
 
 class StatusAndDuplicateTests(NativeCase):
     def put(self, state, error="", kind="chapter", role="translate", item=EN, metadata=None):
@@ -344,6 +377,18 @@ class StatusAndDuplicateTests(NativeCase):
         self.assertEqual(result["jobs"], [])
         with self.assertRaises(ValueError):
             self.send({"kind": "status"}, caller="chrome-extension://evil/")
+
+    def test_status_reports_current_desktop_theme_and_ignores_invalid_state(self):
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
+        for mode, accent in (("dark", "#59B86D"), ("light", "#4A8EE0")):
+            save_companion_theme(mode, accent)
+            result, launch = self.send({"kind": "status"}, python=False)
+            self.assertEqual(result["appearance"], {"mode": mode, "accent": accent})
+            launch.assert_not_called()
+        companion_theme_path().write_text("dark invalid-accent\n", encoding="ascii")
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
 
     def test_status_shows_cataloged_chapter_number_and_keeps_unknown_jobs(self):
         self.put("done", item=EN)
@@ -464,16 +509,11 @@ class FailureTests(unittest.TestCase):
 
 class MainTests(NativeCase):
     def run_main(self, side_effect=None, result=None):
-        with (
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdin,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout,
-            mock.patch.object(native.sys, "stdin", stdin),
-            mock.patch.object(native.sys, "stdout", stdout),
-            mock.patch.object(native, "handle", side_effect=side_effect, return_value=result),
-        ):
+        out = FakeStdout()
+        with mock.patch.object(native.sys, "stdout", out), \
+                mock.patch.object(native, "handle", side_effect=side_effect, return_value=result):
             code = native.main(["mangat_native.py", self.origin])
-            stdout.buffer.seek(0)
-            raw = stdout.buffer.read()
+        raw = out.buffer.getvalue()
         length, = struct.unpack("=I", raw[:4])
         self.assertEqual(length, len(raw) - 4)
         return code, json.loads(raw[4:])

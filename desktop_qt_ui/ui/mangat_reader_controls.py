@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QWIDGETSIZE_MAX,
 )
 from qfluentwidgets import (
-    FluentIconBase, PrimaryPushButton, PushButton, Theme, isDarkTheme, setCustomStyleSheet,
+    FluentIconBase, PrimaryPushButton, PushButton, ScrollArea, Theme, isDarkTheme, setCustomStyleSheet,
 )
 
 from ui.widgets.motion_curves import motion_enabled, spring_curve
@@ -146,6 +146,23 @@ class ReaderTranslationDialog(FluentSecondaryDialog):
             style_reader_button(control)
         layout.addLayout(actions)
         self.continue_button.setFocus()
+
+
+class ReaderSidebarScrollArea(ScrollArea):
+    """Repaint the sidebar when moving its scroll contents or relaying out controls."""
+
+    def setWidget(self, widget):
+        super().setWidget(widget)
+        widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.widget() and event.type() == QEvent.Type.LayoutRequest:
+            self.viewport().update()
+        return super().eventFilter(watched, event)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.viewport().update()
 
 
 class ReaderSectionBody(QWidget):
