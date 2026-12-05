@@ -214,6 +214,8 @@ def apply_selected_prompt(self):
     if not filename:
         return
     selected_path = os.path.join("dict", filename).replace("\\", "/")
+    if not self.prompt_preview_panel.flush_pending_preview():
+        return
     self.setting_changed.emit("translator.high_quality_prompt_path", selected_path)
     self._refresh_prompt_manager()
     _set_prompt_status(self, "Current prompt: {filename}", filename=filename)
@@ -234,7 +236,7 @@ def on_prompt_selection_changed(self, current, previous):
         return
     dict_dir = resource_path("dict")
     file_path = os.path.join(dict_dir, filename)
-    self.prompt_preview_panel.load_file(file_path)
+    self.prompt_preview_panel.schedule_load_file(file_path)
 
 
 def open_prompt_editor(self, file_path: str):
