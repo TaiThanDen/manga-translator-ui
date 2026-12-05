@@ -323,6 +323,24 @@ def _parse_skip_font_scaling_flag(value, default: bool = True) -> bool:
         return default
     return bool(value)
 
+
+def _should_use_per_block_canvas_buckets(device: Optional[str]) -> bool:
+    """仅在 ROCm（AMD GPU）下默认启用逐块固定画布桶，避免 MIOpen 逐块重编译算子。
+
+    CUDA/MPS/CPU 动态尺寸开销低，默认保持自然正方形以避免无谓补边算力与多倍镜像。
+    可通过环境变量 MANGA_INPAINT_CANVAS_BUCKETS=1/0 显式覆写。
+    """
+    env = os.environ.get("MANGA_INPAINT_CANVAS_BUCKETS", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return (
+        isinstance(device, str)
+        and device.startswith("cuda")
+        and bool(getattr(torch.version, "hip", None))
+    )
+
 class MangaTranslator:
     verbose: bool
     ignore_errors: bool
@@ -2685,10 +2703,12 @@ class MangaTranslator:
                 self.verbose,
                 runtime_config=config,
                 bubble_mask=ctx.bubble_mask,
+                cancel_check=self._cancel_check_callback,
             )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
             if config.ocr.use_hybrid_ocr:
+                self._check_cancelled()
                 # Identify textlines that failed recognition or have low confidence
                 # 判断失败条件：文本为空 或 置信度低于阈值
                 failed_indices = [
@@ -2716,6 +2736,7 @@ class MangaTranslator:
                         self.verbose,
                         runtime_config=config,
                         bubble_mask=ctx.bubble_mask,
+                        cancel_check=self._cancel_check_callback,
                     )
                     
                     # Merge the results back into the original list
@@ -3390,13 +3411,27 @@ class MangaTranslator:
                 if per_block:
                     remaining_mask = remaining_mask.copy()
 
-                    async def _inpaint_block(crop, msk):
-                        self._check_cancelled()
-                        return await self._inpaint_with_memory_fallback(config, crop, msk)
+                    block_dispatch_time = 0.0
 
+                    async def _inpaint_block(crop, msk):
+                        nonlocal block_dispatch_time
+                        self._check_cancelled()
+                        t0 = time.perf_counter()
+                        try:
+                            return await self._inpaint_with_memory_fallback(config, crop, msk)
+                        finally:
+                            block_dispatch_time += time.perf_counter() - t0
+
+                    use_canvas_buckets = _should_use_per_block_canvas_buckets(self.device)
                     result, block_count = await inpaint_regions_per_block(
-                        filled_img, remaining_mask, _inpaint_block)
-                    logger.info(f"[Inpainting] Per-block inpainting completed: {block_count} isolated masks")
+                        filled_img, remaining_mask, _inpaint_block, text_regions,
+                        config.inpainter.inpainting_size,
+                        use_canvas_buckets=use_canvas_buckets)
+                    # dispatch 含按需下载/加载模型，首次调用会明显偏大，故不称 model time
+                    logger.info(
+                        f"[Inpainting] Per-block inpainting completed: {block_count} blocks, "
+                        f"canvas_buckets={'on' if use_canvas_buckets else 'off'}, "
+                        f"dispatch total {block_dispatch_time:.2f}s (incl. first model load)")
                     return result
 
                 img_for_inpaint, mask_for_inpaint = filled_img, remaining_mask

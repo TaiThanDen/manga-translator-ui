@@ -1,5 +1,17 @@
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QBoxLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget, QWIDGETSIZE_MAX
+from PyQt6.QtGui import QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication,
+    QBoxLayout,
+    QHBoxLayout,
+    QLineEdit,
+    QPlainTextEdit,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+    QWIDGETSIZE_MAX,
+)
 from qfluentwidgets import (
     CaptionLabel,
     FlowLayout,
@@ -43,8 +55,29 @@ class _TranslationWorkspace(QWidget):
         super().resizeEvent(event)
 
 
+class _TranslationPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paste_handler = None
+
+    def set_paste_handler(self, handler) -> None:
+        self._paste_handler = handler
+
+    def keyPressEvent(self, event):
+        focused = QApplication.focusWidget()
+        if (
+            self._paste_handler is not None
+            and event.matches(QKeySequence.StandardKey.Paste)
+            and not isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit))
+            and self._paste_handler()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 def create_translation_page(self) -> QWidget:
-    page = QWidget()
+    page = _TranslationPage()
     page_layout = QVBoxLayout(page)
     page_layout.setContentsMargins(18, 16, 18, 14)
     page_layout.setSpacing(12)
@@ -93,6 +126,7 @@ def create_translation_page(self) -> QWidget:
     self.file_workspace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
     self.file_workspace.setMinimumHeight(82)
     self.file_workspace.tree.set_compact_drop_area()
+    page.set_paste_handler(self.file_workspace.paste_paths_from_clipboard)
     input_layout.addWidget(self.file_workspace, 1)
 
     sidebar = QWidget()

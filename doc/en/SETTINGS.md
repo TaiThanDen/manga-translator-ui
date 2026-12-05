@@ -401,16 +401,14 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - The old Canny closed-contour detector is no longer used as a fallback
   - Disabled by default
 
-- **`Per-Block Inpainting` (`per_block_inpainting`)**: split the refined mask into isolated connected components and inpaint them separately instead of processing the whole page.
+- **`Per-Block Inpainting` (`per_block_inpainting`)**: inpaint groups of nearby components in the refined mask individually.
   - Current UI location: `Settings` -> `Inpainting` -> `Per-Block Inpainting`
-  - Each remaining refined-mask component is cropped in a 2x window around its bounding box, padded to square with reflection, inpainted, and pasted back
-  - Only the current component is included in each mask, even when neighboring crop windows overlap
+  - Compact components within the same text region share a crop. Distant components and groups that would have to shrink stay separate.
+  - Each crop uses its natural square size by default on CUDA, MPS, and CPU. AMD ROCm uses fixed sizes up to 2048, capped by `inpainting_size`. Set `MANGA_INPAINT_CANVAS_BUCKETS=1` or `0` to override this choice.
+  - The image and mask are both padded by reflection. The result replaces only pixels inside the current group's mask, even when neighboring crop windows overlap.
   - The square crop has an aspect ratio of 1, so it does not enter the long-image splitting path
   - This can avoid text ghosts from page-wide masks, but reduced context can worsen results on complex backgrounds
-  - Smaller crops may improve CPU inference speed; with many components, fixed overhead from repeated model calls can offset the gain
-  - All remaining refined-mask components are processed without relying on text regions or text-line boxes
-  - Disabled by default; when off, the original whole-page inpainting behavior is unchanged
-  - The two switches combine freely; turning both off fully restores the old behavior
+  - Disabled by default. Whole-page inpainting is used when this option is off.
 
 ### Renderer Settings
 
