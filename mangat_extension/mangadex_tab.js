@@ -206,12 +206,16 @@ const MTTab = (() => {
     return chrome.permissions.request({origins});
   }
 
-  async function sendRemoteImage(page, send) {
+  async function fetchRemoteImage(page) {
     const response = await fetch(page.url, {
       credentials: 'omit', redirect: 'error', cache: 'force-cache', signal: AbortSignal.timeout(25000)
     });
     if (!response.ok || !response.body) throw Error('Máy chủ ảnh trả HTTP ' + response.status + '.');
     if (Number(response.headers.get('content-length')) > MAX_IMAGE) throw Error('Ảnh vượt giới hạn 24 MiB.');
+    return response;
+  }
+
+  async function sendRemoteImage(response, send) {
     const reader = response.body.getReader();
     let size = 0;
     try {
@@ -230,7 +234,7 @@ const MTTab = (() => {
     }
   }
 
-  async function sendImages(snapshot, info, onProgress, readImage) {
+  async function sendImages(snapshot, info, onProgress, readImage, remoteOrigins = new Set()) {
     const native = chrome.runtime.connectNative(MT.HOST);
     let pending;
     let disconnected;
@@ -259,7 +263,8 @@ const MTTab = (() => {
     }
 
     try {
-      const capture = readImage ? {mode: 'rendered', source: snapshot.source} : {id: snapshot.id};
+      const capture = readImage ? {mode: 'rendered', source: snapshot.source,
+        seriesSource: snapshot.seriesSource, batchCapture: snapshot.batchCapture} : {id: snapshot.id};
       await send({
         ...capture, kind: 'browser-capture', count: snapshot.pages.length,
         title: info?.title || snapshot.title, chapter: info?.chapter || snapshot.chapter,
@@ -267,17 +272,22 @@ const MTTab = (() => {
       });
       for (const [index, page] of snapshot.pages.entries()) {
         onProgress(index + 1, snapshot.pages.length);
-        if (readImage) {
+        let response;
+        if (!readImage) response = await fetchRemoteImage(page);
+        else if (page.url && remoteOrigins.has(new URL(page.url).origin)) {
+          // Try the tab if the CDN refuses a request made from the popup's origin.
+          response = await fetchRemoteImage(page).catch(() => null);
+        }
+        if (response) {
+          await sendRemoteImage(response, send);
+        } else {
           const data = await readImage(page);
           const encodedChunk = CHUNK * 4 / 3;
           for (let offset = 0; offset < data.length; offset += encodedChunk) {
             await send({kind: 'chunk', data: data.slice(offset, offset + encodedChunk)});
           }
-          await send({kind: 'page', number: page.number});
-        } else {
-          await sendRemoteImage(page, send);
-          await send({kind: 'page', number: page.page, url: page.url});
         }
+        await send(readImage ? {kind: 'page', number: page.number} : {kind: 'page', number: page.page, url: page.url});
       }
       return await send({kind: 'finish'});
     } finally {

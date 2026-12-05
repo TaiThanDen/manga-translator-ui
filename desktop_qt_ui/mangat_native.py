@@ -18,6 +18,7 @@ from mangat_store import (
     DB_NAME, FILENAME, HOST, ID, LibraryBusy, LibraryUnavailable, companion_gate, database,
     available_pages, enqueue, identifier, library_root, save_chapter_total, settings_dir,
 )
+from theme_registry import read_companion_theme
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
@@ -227,7 +228,7 @@ def status(chapter=None):
             except (TypeError, KeyError, ValueError):
                 pass
         jobs.append(job)
-    return {"ok": True, "protocol": PROTOCOL, "jobs": jobs}
+    return {"ok": True, "protocol": PROTOCOL, "jobs": jobs, "appearance": read_companion_theme()}
 
 
 def batch(request, python):
