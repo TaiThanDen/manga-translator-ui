@@ -119,12 +119,13 @@ def test_batch_single_files_do_not_run_pairwise_containment(monkeypatch):
     assert containment_calls == 0
 
 
-def test_parent_source_collapses_children_and_readding_excluded_descendant(monkeypatch):
+def test_parent_source_collapses_children_and_readding_excluded_descendant(monkeypatch, tmp_path):
     logic = _logic()
-    parent = os.path.normpath(r"C:\book")
-    child = os.path.normpath(r"C:\book\page1.png")
-    excluded_folder = os.path.normpath(r"C:\book\chapter")
-    descendant = os.path.normpath(r"C:\book\chapter\page2.png")
+    book = tmp_path / "book"
+    parent = str(book)
+    child = str(book / "page1.png")
+    excluded_folder = str(book / "chapter")
+    descendant = str(book / "chapter" / "page2.png")
     directory_keys = {
         MainAppLogic._path_key(parent),
         MainAppLogic._path_key(excluded_folder),

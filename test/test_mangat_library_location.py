@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -13,7 +14,7 @@ from desktop_qt_ui import mangat_store as store
 class LibraryLocationTests(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(TemporaryDirectory())
-        self.base = Path(temporary)
+        self.base = Path(temporary).resolve()
         self.source = self.base / "original"
         self.target = self.base / "external drive"
         self.target.mkdir()
@@ -43,7 +44,7 @@ class LibraryLocationTests(unittest.TestCase):
         return str(path)
 
     def test_rebases_managed_paths_and_retains_original(self):
-        with sqlite3.connect(self.source / store.DB_NAME) as wal:
+        with closing(sqlite3.connect(self.source / store.DB_NAME)) as wal:
             wal.execute("PRAGMA journal_mode=WAL")
             wal.execute("UPDATE works SET title='Committed WAL title'")
             wal.commit()
