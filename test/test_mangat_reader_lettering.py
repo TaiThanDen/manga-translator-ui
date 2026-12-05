@@ -17,6 +17,112 @@ def quad(x, y, w, h):
     return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
 
 
+@pytest.mark.parametrize(("shear", "stroke", "appearance", "style"), [
+    (0., 11, "bold", "black_bold"),
+    (.32, 11, "bold_italic", "black_bold_italic"),
+    (.32, 5, "plain_italic", "black_italic"),
+])
+def test_lettering_preserves_weight_and_slant_with_a_remembered_style(shear, stroke, appearance, style):
+    from desktop_qt_ui import mangat_lettering as lettering
+    from manga_translator.reader_text import reader_lettering_sample
+
+    clean = np.full((130, 360, 3), 248, np.uint8)
+    glyphs = np.zeros(clean.shape[:2], np.uint8)
+    right = 13 if stroke == 11 else 18
+    for x in range(40, 221, 36):
+        glyphs[47:81, x:x + stroke] = 255
+        glyphs[47:81, x + right:x + right + stroke] = 255
+        glyphs[60:60 + min(stroke, 8), x:x + right + stroke] = 255
+    moved = cv2.warpAffine(glyphs, np.float32([[1, -shear, shear * 80], [0, 1, 0]]),
+                           (glyphs.shape[1], glyphs.shape[0]))
+    source = clean.copy()
+    source[moved > 160] = 12
+    lines = [quad(34, 44, 231, 42)]
+    assert reader_lettering_sample(source, clean, lines, (12, 12, 12)) == appearance
+    assert reader_lettering_sample(clean, clean, lines, (12, 12, 12)) is None
+    assert lettering.candidate_styles(None, None, appearance)[0] == style
+    block = TextBlock(lines, ["NOTE"], font_size=24, translation="CHÚ Ý", target_lang="VIN",
+                      fg_color=(12, 12, 12), bg_color=(255, 255, 255), default_stroke_width=.07)
+    rendering.apply_reader_outline_style(block, source, clean, {appearance: style})
+    document = ensure_rich_text_document(block.translation_rich)
+    assert document.plain_text() == "CHÚ Ý"
+    run = document.blocks[0].inlines[0]
+    assert bool(run.style.bold) == (stroke == 11)
+    assert bool(run.style.italic) == bool(shear)
+
+
+@pytest.mark.parametrize(
+    ("foreground", "background", "edge", "appearance", "style"),
+    [
+        ((18, 18, 18), 150, (255, 255, 255), "outlined_black", "black_white_outline"),
+        ((245, 245, 245), 24, None, "plain_white", "white_plain"),
+        ((167, 70, 46), 195, None, "colored_ink", "source_color"),
+    ],
+)
+def test_reader_offers_new_lettering_presets_from_confirmed_source_ink(foreground, background, edge, appearance, style):
+    from desktop_qt_ui import mangat_lettering as lettering
+    from manga_translator.reader_text import reader_lettering_sample
+
+    clean = np.full((140, 240, 3), background, np.uint8)
+    source = clean.copy()
+    glyphs = np.zeros(clean.shape[:2], np.uint8)
+    cv2.putText(glyphs, "NOTE", (70, 72), cv2.FONT_HERSHEY_SIMPLEX, .85, 255, 2)
+    if edge is not None:
+        halo = cv2.dilate(glyphs, np.ones((7, 7), np.uint8)) > 0
+        source[halo] = edge
+    source[glyphs > 0] = foreground
+    lines = [quad(65, 45, 87, 35)]
+    assert reader_lettering_sample(source, clean, lines, foreground) == appearance
+    assert reader_lettering_sample(clean, clean, lines, foreground) is None
+    assert lettering.candidate_styles(None, None, appearance)[0] == style
+
+    block = TextBlock(lines, ["NOTE"], font_size=22, translation="CHÚ THÍCH", target_lang="VIN",
+                      fg_color=foreground, bg_color=(0, 0, 0), default_stroke_width=.07)
+    rendering.apply_reader_outline_style(block, source, clean, {appearance: style})
+    if style == "source_color":
+        assert block.get_font_colors() == (foreground, (255, 255, 255))
+    elif style == "white_plain":
+        assert block.stroke_width == 0
+    else:
+        assert block.get_font_colors() == ((24, 24, 24), (255, 255, 255))
+
+
+def test_reader_style_edit_preserves_neighbor_ink_with_overlapping_lettering_boxes():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((160, 260, 3), 240, np.uint8)
+
+    def region(index, text, center, size, font_size):
+        x, y = center
+        w, h = size
+        data = dict(
+            center=center, render_box_rect_local=(-w / 2, -h / 2, w / 2, h / 2),
+            lines=[quad(x - 40, y - 5, 80, 10)], texts=[text], translation=text,
+            font_size=font_size, target_lang="VIN", direction="h", fg_colors=(67, 67, 67),
+            bg_colors=(255, 255, 255), stroke_width=.07,
+        )
+        return lettering._region(index, data, 260, 160)
+
+    selected = region(0, "CHÚ THÍCH", (128, 85), (115, 28), 23)
+    neighbor = region(1, "ĐỀ MỤC", (106, 63), (135, 36), 13)
+    config = Config()
+    neighbor_only = rendering.render(clean.copy(), lettering._text_block(neighbor),
+                                     neighbor.points, False, 1, False, config)
+    translated = rendering.render(neighbor_only.copy(), lettering._text_block(selected),
+                                  selected.points, False, 1, False, config)
+    page = lettering.LetteringPage(clean, clean, translated, (selected, neighbor), {})
+    draft, data = lettering.preview_lettering(page, selected, "black_plain", (67, 67, 67))
+
+    x0, y0, x1, y1 = selected.bounds
+    crop = np.s_[y0:y1, x0:x1]
+    neighbor_ink = np.any((neighbor_only != clean)[crop], axis=2)
+    assert neighbor_ink.any()
+    assert np.array_equal(draft[neighbor_ink], translated[crop][neighbor_ink])
+    assert np.any(draft != translated[crop])
+    assert data["translation"] == "CHÚ THÍCH"
+    assert data["font_size"] == 23
+
+
 def test_reader_merges_aligned_lines_in_order_and_preserves_distant_lobe():
     mask = np.zeros((280, 220), np.uint8)
     mask[10:170, 45:160] = 255

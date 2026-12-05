@@ -2493,7 +2493,9 @@ def _layout_regions_to_font_size(
 def apply_reader_outline_style(region, source, cleaned, samples=None):
     if region.target_lang != 'VIN' or not region.adjust_bg_color or region.default_stroke_width <= 0:
         return
-    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors)
+    use_extended_styles = any(kind not in {"plain_gray", "outlined_gray"} for kind in samples or ())
+    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors,
+                                         extended=use_extended_styles)
     style = (samples or {}).get(appearance)
     if style in READER_LETTERING_STYLES:
         set_reader_lettering_style(region, style)

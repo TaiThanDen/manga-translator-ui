@@ -113,6 +113,18 @@ def candidate_styles(page, region, appearance):
         return ("white_outline", "soft_outline", "strong_outline", "white_ink")
     if appearance == "plain_gray":
         return ("gray_plain", "black_plain", "soft_outline")
+    if appearance == "outlined_black":
+        return ("black_white_outline", "white_outline", "strong_outline", "white_ink")
+    if appearance == "plain_white":
+        return ("white_plain", "white_ink", "black_white_outline")
+    if appearance == "colored_ink":
+        return ("source_color", "black_white_outline", "white_ink")
+    if appearance == "bold":
+        return ("black_bold", "black_plain", "gray_plain", "black_bold_italic")
+    if appearance == "bold_italic":
+        return ("black_bold_italic", "black_bold", "black_plain")
+    if appearance == "plain_italic":
+        return ("black_italic", "black_plain", "black_bold_italic")
     x0, y0, x1, y1 = region.bounds
     if float(np.median(page.clean[y0:y1, x0:x1])) < 125:
         return ("white_ink", "strong_outline", "white_outline")
@@ -123,6 +135,26 @@ def _intersection(first, second):
     x0, y0, x1, y1 = first
     a0, b0, a1, b1 = second
     return max(x0, a0), max(y0, b0), min(x1, a1), min(y1, b1)
+
+
+def _text_block(region):
+    args = dict(region.data)
+    args.update(lines=region.source_lines, fg_color=args.get("fg_colors", (0, 0, 0)),
+                bg_color=args.get("bg_colors", (255, 255, 255)), default_stroke_width=args.get("stroke_width", .07))
+    return TextBlock(**args)
+
+
+def _lettering_ink(region, bounds):
+    """Measure actual pixels from the saved text and layout in the shared area."""
+    left, top, right, bottom = bounds
+    offset = np.array([left, top])
+    block = _text_block(region)
+    if block.perspective_quad is not None:
+        block.perspective_quad = block.perspective_quad - offset
+    alpha = np.zeros((bottom - top, right - left), np.uint8)
+    render(np.zeros((*alpha.shape, 3), np.uint8), block, region.points - offset,
+           False, block.line_spacing, False, Config(), render_alpha=alpha)
+    return alpha > 0
 
 
 def lettering_patches(page, region):
@@ -136,17 +168,17 @@ def lettering_patches(page, region):
         ax, ay, bx, by = _intersection(region.bounds, other.bounds)
         if ax < bx and ay < by:
             overlap = np.s_[ay-y0:by-y0, ax-x0:bx-x0]
-            protected[overlap] = np.any(old[overlap] != clean[overlap], axis=2)
+            protected[overlap] |= (
+                _lettering_ink(other, (ax, ay, bx, by))
+                & np.any(old[overlap] != clean[overlap], axis=2)
+            )
     clean[protected] = old[protected]
     return old, clean, protected
 
 
 def preview_lettering(page, region, style, ink):
-    args = dict(region.data)
-    args.update(lines=region.source_lines, fg_color=args.get("fg_colors", (0, 0, 0)),
-                bg_color=args.get("bg_colors", (255, 255, 255)), default_stroke_width=args.get("stroke_width", .07))
-    block = TextBlock(**args)
-    set_reader_lettering_style(block, style)
+    block = _text_block(region)
+    set_reader_lettering_style(block, style, source_ink=ink)
     rich = block.translation_rich
     if isinstance(rich, dict):
         document = RichTextDocument.from_dict(rich)
@@ -162,19 +194,28 @@ def preview_lettering(page, region, style, ink):
         block.set_translation_rich(document)
     x0, y0, x1, y1 = region.bounds
     _, clean, protected = lettering_patches(page, region)
-    base = page.translated.copy()
     patch = np.s_[y0:y1, x0:x1]
-    base[patch] = clean
-    result = render(base, block, region.points, False, block.line_spacing, False, Config())
-    changed = np.any(result[patch] != clean, axis=2)
-    if (not changed.any() or np.any(changed & protected)
-            or not np.array_equal(result[:y0], page.translated[:y0])
-            or not np.array_equal(result[y1:], page.translated[y1:])
-            or not np.array_equal(result[y0:y1, :x0], page.translated[y0:y1, :x0])
-            or not np.array_equal(result[y0:y1, x1:], page.translated[y0:y1, x1:])):
+    original_size = block.font_size
+    sizes = dict.fromkeys(max(min(original_size, 12), round(original_size * factor))
+                          for factor in (1, .95, .90, .85))
+    config = Config()
+    for size in sizes:
+        block.font_size = size
+        base = page.translated.copy()
+        base[patch] = clean
+        result = render(base, block, region.points, False, block.line_spacing, False, config)
+        changed = np.any(result[patch] != clean, axis=2)
+        if (changed.any() and not np.any(changed & protected)
+                and np.array_equal(result[:y0], page.translated[:y0])
+                and np.array_equal(result[y1:], page.translated[y1:])
+                and np.array_equal(result[y0:y1, :x0], page.translated[y0:y1, :x0])
+                and np.array_equal(result[y0:y1, x1:], page.translated[y0:y1, x1:])):
+            break
+    else:
         raise ValueError("Kiểu chữ này không vừa vùng đã chọn. Hãy thử kiểu khác.")
     args = dict(region.data, fg_colors=block.fg_colors, bg_colors=block.bg_colors,
-                stroke_width=block.default_stroke_width, reader_sample_ink=tuple(map(int, ink)))
+                font_size=block.font_size, stroke_width=block.default_stroke_width,
+                reader_sample_ink=tuple(map(int, ink)))
     if block.translation_rich is not None:
         args["translation_rich"] = block.translation_rich
     return result[patch].copy(), args

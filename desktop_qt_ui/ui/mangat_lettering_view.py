@@ -28,6 +28,12 @@ STYLE_NAMES = {
     "gray_plain": "Xám, không viền",
     "black_plain": "Đen, không viền",
     "white_ink": "Trắng, viền tối",
+    "black_white_outline": "Đen, viền trắng",
+    "white_plain": "Trắng, không viền",
+    "source_color": "Giữ màu chữ nguồn",
+    "black_bold": "Đen đậm, không viền",
+    "black_bold_italic": "Đen đậm nghiêng, không viền",
+    "black_italic": "Đen nghiêng, không viền",
 }
 
 
