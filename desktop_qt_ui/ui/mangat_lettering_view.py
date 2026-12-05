@@ -1,16 +1,17 @@
 """The Reader's select, redraw and review interaction."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from random import Random
 import sqlite3
 from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
-from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, CheckBox, PrimaryPushButton, PushButton
+from qfluentwidgets import CaptionLabel, CheckBox, PrimaryPushButton, PushButton, setCustomStyleSheet, setFont
 
 from desktop_qt_ui import mangat_lettering as lettering
 from desktop_qt_ui.ui.mangat_egl_wave import EglWave, WaveUnavailable
@@ -20,7 +21,17 @@ from desktop_qt_ui.ui.mangat_translation_overlay import FALLBACK_WAVE_SECONDS, T
 from ui.widgets.motion_curves import motion_enabled
 
 
-DUST_SECONDS = .54
+DUST_SECONDS = .95
+COMPACT_ACTION = "QPushButton { padding: 3px 10px; }"
+NEUTRAL_ACTION = """
+QPushButton {
+    background: #4f4f4f; color: #f5f5f5; border: 1px solid #3d3d3d;
+    border-radius: 6px;
+}
+QPushButton:focus { border-color: #989898; }
+QPushButton:hover { background: #626262; border-color: #989898; }
+QPushButton:pressed { background: #424242; }
+"""
 STYLE_NAMES = {
     "white_outline": "Xám đậm, viền trắng",
     "soft_outline": "Xám, viền trắng mảnh",
@@ -54,6 +65,7 @@ class LetteringOverlay(QWidget):
         self.wave = None
         self.image_fx = None
         self.phase = "pick"
+        self.choosing_destination = False
         self.started = monotonic()
         self.active = None
         self.animating = motion_enabled(self)
@@ -178,14 +190,13 @@ class LetteringOverlay(QWidget):
             return
 
         visible = (self.active,) if self.active else self.regions
-        if self.phase != "review":
-            targets = QPainterPath()
-            targets.setFillRule(Qt.FillRule.WindingFill)
-            for region in visible:
-                targets.addRect(self.target(region.bounds).intersected(self.bounds))
-            page = QPainterPath()
-            page.addRect(self.bounds)
-            painter.fillPath(page.subtracted(targets), QColor(10, 14, 22, 174))
+        targets = QPainterPath()
+        targets.setFillRule(Qt.FillRule.WindingFill)
+        for region in visible:
+            targets.addRect(self.target(region.bounds).intersected(self.bounds))
+        page = QPainterPath()
+        page.addRect(self.bounds)
+        painter.fillPath(page.subtracted(targets), QColor(10, 14, 22, 58 if self.choosing_destination else 174))
         if self.active is None:
             painter.setPen(QPen(QColor(134, 198, 241, 180), 1))
             for region in visible:
@@ -240,21 +251,52 @@ class ReaderLettering(QObject):
         self.sample.setAccessibleName("Vùng chữ trên ảnh nguồn")
         self.sample.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tools.addWidget(self.sample)
-        self.retry = PushButton("Tạo lại")
-        self.retry.clicked.connect(self.regenerate)
-        self.remember = CheckBox("Ghi nhớ kiểu cho truyện này")
-        self.remember.setToolTip("Tự áp dụng ở các lượt dịch sau khi vùng chữ nguồn có cùng kiểu đã nhận diện.")
-        tools.addWidget(self.remember)
-        self.confirm = PrimaryPushButton("Xác nhận")
-        self.confirm.clicked.connect(self.save)
-        actions = QHBoxLayout()
-        actions.setSpacing(6)
-        actions.addWidget(self.retry)
-        actions.addWidget(self.confirm)
-        tools.addLayout(actions)
+        self.choose_target = PushButton("Chọn ô đích trên ảnh")
+        self.choose_target.clicked.connect(self.pick_destination)
+        tools.addWidget(self.choose_target)
+        self.choose_target.hide()
+        self.choose_erase = PushButton("Chỉ nét chữ còn sót")
+        self.choose_erase.clicked.connect(self.pick_erase_point)
+        tools.addWidget(self.choose_erase)
+        self.choose_erase.hide()
         layout.addWidget(self.panel)
         self.panel.hide()
         self.toggle.setEnabled(False)
+
+        # A viewport sibling can take mouse input while the artwork overlay remains transparent.
+        self.actions = QWidget(reader.scroll.viewport())
+        self.actions.setObjectName("mangatLetteringActions")
+        self.actions.setStyleSheet("QWidget#mangatLetteringActions { background: transparent; border: none; }")
+        self.actions.setAccessibleName("Duyệt kiểu chữ")
+        controls = QVBoxLayout(self.actions)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(4)
+        actions = QHBoxLayout()
+        actions.setSpacing(5)
+        self.cancel_button = PushButton("Hủy")
+        self.cancel_button.clicked.connect(self.cancel)
+        self.retry = PushButton("Tạo lại")
+        self.retry.clicked.connect(self.regenerate)
+        self.confirm = PrimaryPushButton("Xác nhận")
+        self.confirm.clicked.connect(self.save)
+        for action in (self.cancel_button, self.retry, self.confirm):
+            action.setProperty("mangatCompactAction", True)
+            setFont(action, 12, QFont.Weight.DemiBold)
+            action.setMinimumHeight(29)
+            style = COMPACT_ACTION if action is self.confirm else COMPACT_ACTION + NEUTRAL_ACTION
+            setCustomStyleSheet(action, style, style)
+            actions.addWidget(action)
+        controls.addLayout(actions)
+        self.remember = CheckBox("Ghi nhớ kiểu cho truyện này")
+        self.remember.setToolTip("Tự áp dụng ở các lượt dịch sau khi vùng chữ nguồn có cùng kiểu đã nhận diện.")
+        setFont(self.remember, 12)
+        setCustomStyleSheet(
+            self.remember,
+            "CheckBox { background: #f2f2f2; border-radius: 6px; padding: 3px 7px; spacing: 5px; }",
+            "CheckBox { background: #303030; border-radius: 6px; padding: 3px 7px; spacing: 5px; }",
+        )
+        controls.addWidget(self.remember, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.actions.hide()
 
     def update_page(self, path):
         reader = self.reader
@@ -281,9 +323,10 @@ class ReaderLettering(QObject):
         self.toggle.setText("Thoát sửa kiểu chữ")
         self.panel.show()
         self.sample.hide()
+        self.choose_target.hide()
+        self.choose_erase.hide()
         self.remember.hide()
-        self.confirm.hide()
-        self.retry.hide()
+        self.actions.hide()
         self.hint.setText("Đang mở dữ liệu dàn chữ…")
         QTimer.singleShot(0, self.show_controls)
         self.future = self.executor.submit(lettering.load_lettering_page, reader.pages[index], path, language)
@@ -292,6 +335,7 @@ class ReaderLettering(QObject):
     def cancel(self):
         self.timer.stop()
         self.key = None
+        self.actions.hide()
         self.reader.fullscreen_escape.setEnabled(self.reader.fullscreen_state is not None)
         if getattr(self, "future", None):
             self.future.cancel()
@@ -312,21 +356,64 @@ class ReaderLettering(QObject):
         viewport, bounds = self.reader.lettering_artwork()
         if bounds.isEmpty():
             self.overlay.hide()
+            self.actions.hide()
         else:
             self.overlay.place(viewport, bounds)
+            self.place_actions()
+
+    def place_actions(self):
+        overlay = self.overlay
+        if overlay.phase != "review" or not overlay.isVisible():
+            self.actions.hide()
+            return
+        viewport = overlay.parentWidget()
+        available = viewport.rect().adjusted(8, 8, -8, -12)
+        panel = self.reader.reader_panel
+        if panel.isVisible() and panel.is_open:
+            panel_left = viewport.mapFromGlobal(panel.mapToGlobal(QPoint())).x()
+            available.setRight(min(available.right(), panel_left - 8))
+        target = overlay.target(overlay.active.bounds).toAlignedRect()
+        if not available.intersects(target):
+            self.actions.hide()
+            return
+        if self.actions.parentWidget() is not viewport:
+            self.actions.setParent(viewport)
+        self.actions.adjustSize()
+        width, height = self.actions.width(), self.actions.height()
+        if width > available.width() or height > available.height():
+            self.actions.hide()
+            return
+        x = max(available.left(), min(target.center().x() - width // 2, available.right() - width + 1))
+        y = target.bottom() + 8
+        if y + height > available.bottom() + 1:
+            y = max(available.top(), target.top() - height - 7)
+        self.actions.move(x, y)
+        self.actions.show()
+        self.actions.raise_()
 
     def show_controls(self):
         if self.key is not None and self.panel.isVisible():
-            focus = self.confirm if self.confirm.isVisible() else (
-                self.retry if self.retry.isVisible() else self.hint
-            )
-            self.reader.reader_tools.ensureWidgetVisible(focus, 0, 12)
+            self.reader.reader_tools.ensureWidgetVisible(self.hint, 0, 12)
 
     def click(self, global_point):
         if self.key is None:
             return False
         if self.overlay:
             local = self.overlay.mapFromGlobal(global_point)
+            if self.overlay.phase == "review" and self.pending_action:
+                bounds = self.overlay.bounds
+                if bounds.contains(QPointF(local)):
+                    width, height = self.overlay.art.width(), self.overlay.art.height()
+                    x = min(width-1, int((local.x()-bounds.x())*width/bounds.width()))
+                    y = min(height-1, int((local.y()-bounds.y())*height/bounds.height()))
+                    if self.pending_action == "target":
+                        self.destination = (x, y)
+                        self.erase_points = []
+                    else:
+                        self.erase_points.append((x, y))
+                    self.pending_action = None
+                    self.regenerate(advance=False)
+                return True
             region = self.overlay.hit(QPointF(local))
             if region:
                 self.select(region)
@@ -338,6 +425,10 @@ class ReaderLettering(QObject):
         self.styles = lettering.candidate_styles(self.page, region, self.appearance)
         self.attempt = -1
         self.preview = None
+        self.revision = None
+        self.destination = None
+        self.erase_points = []
+        self.pending_action = None
         self.remember.setChecked(False)
         lines = region.source_lines.reshape(-1, 2)
         left, top = np.maximum(np.floor(lines.min(axis=0)).astype(int) - 4, 0)
@@ -350,21 +441,40 @@ class ReaderLettering(QObject):
             self.sample.show()
         self.regenerate()
 
-    def regenerate(self):
+    def pick_destination(self):
+        self.pending_action = "target"
+        self.overlay.choosing_destination = True
+        self.overlay.update()
+        self.confirm.setEnabled(False)
+        self.hint.setText("Bấm vào lòng ô muốn đặt lời dịch.")
+
+    def pick_erase_point(self):
+        self.pending_action = "erase"
+        self.overlay.choosing_destination = False
+        self.overlay.update()
+        self.confirm.setEnabled(False)
+        self.hint.setText("Bấm trực tiếp vào nét chữ còn sót trong lòng ô.")
+
+    def regenerate(self, *, advance=True):
         if not self.overlay or self.future is not None:
             return
-        self.attempt = (self.attempt + 1) % len(self.styles)
+        if advance:
+            self.attempt = (self.attempt + 1) % len(self.styles)
         self.style = self.styles[self.attempt]
         self.draft = None
-        self.confirm.hide()
-        self.retry.hide()
+        self.pending_action = None
+        self.overlay.choosing_destination = False
+        self.actions.hide()
+        self.choose_target.hide()
+        self.choose_erase.hide()
         self.remember.hide()
         self.hint.setText("Đang vẽ lại chữ đã chọn…")
         previous, clean, _ = lettering.lettering_patches(self.page, self.region)
-        if self.preview is not None:
+        if self.preview is not None and self.revision is not None and self.revision.bounds == self.region.bounds:
             previous = self.preview
         self.overlay.redraw(self.region, previous, clean)
-        self.future = self.executor.submit(lettering.preview_lettering, self.page, self.region, self.style, self.ink)
+        self.future = self.executor.submit(lettering.preview_dialogue, self.page, self.region, self.style, self.ink,
+                                           destination=self.destination, erase_points=tuple(self.erase_points))
         self.timer.start()
 
     def tick(self):
@@ -397,14 +507,23 @@ class ReaderLettering(QObject):
             overlay.transition("loading")
         elif overlay.phase == "loading" and self.future.done():
             try:
-                self.preview, self.draft = self.future.result()
+                self.revision = self.future.result()
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
                 self.hint.setText(str(error))
+                if isinstance(error, lettering.DialogueNeedsInput):
+                    self.pending_action = error.action
+                    overlay.choosing_destination = error.action == "target"
                 overlay.replacement = overlay.outgoing
                 overlay.close_image_fx()
-                self.retry.show()
                 overlay.transition("review")
             else:
+                self.preview, self.draft = self.revision.pixels, self.revision.data
+                if self.revision.bounds != self.region.bounds:
+                    visual_region = replace(self.region, bounds=self.revision.bounds)
+                    x, y, right, bottom = self.revision.bounds
+                    overlay.redraw(visual_region, self.page.translated[y:bottom, x:right], self.revision.background)
+                else:
+                    overlay.cleaned = _image(self.revision.background)
                 overlay.incoming = _image(self.preview)
                 if overlay.image_fx and overlay.image_fx.state == "loading":
                     overlay.image_fx.reveal(overlay.incoming)
@@ -421,12 +540,20 @@ class ReaderLettering(QObject):
                 overlay.finish_reveal()
             elif overlay.image_fx is None and elapsed * 1000 >= REVEAL_MS:
                 overlay.finish_reveal()
-        if overlay.phase == "review" and self.draft is not None:
-            self.hint.setText(f"{STYLE_NAMES[self.style]} · {self.attempt + 1}/{len(self.styles)}")
-            self.confirm.show()
-            self.retry.show()
-            self.remember.setVisible(self.appearance is not None and self.key[1] == "VIN")
         if overlay.phase == "review":
+            self.confirm.setEnabled(self.draft is not None)
+            dialogue = bool(self.revision and self.revision.note)
+            can_reflow = (self.region.data.get("direction", "h") == "h"
+                          and self.region.data.get("perspective_quad") is None)
+            self.choose_target.setVisible(can_reflow)
+            self.choose_erase.setVisible(dialogue or self.pending_action == "erase")
+            if self.draft is not None:
+                description = f"{STYLE_NAMES[self.style]} · {self.attempt + 1}/{len(self.styles)}"
+                if self.revision.note:
+                    description = f"{self.revision.note}\n{description}"
+                self.hint.setText(description)
+                self.remember.setVisible(self.appearance is not None and self.key[1] == "VIN")
+            self.place_actions()
             QTimer.singleShot(0, self.show_controls)
         overlay.update()
         if overlay.phase in ("pick", "review"):
@@ -441,7 +568,7 @@ class ReaderLettering(QObject):
             lettering.publish_lettering(
                 chapter, reader.reader_row["work"], language, index, path, self.page, self.region,
                 self.preview, self.draft, appearance=self.appearance if self.remember.isChecked() else None,
-                style=self.style,
+                style=self.style, revision=self.revision,
             )
         except (OSError, sqlite3.Error, ValueError) as error:
             self.hint.setText(str(error))

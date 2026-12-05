@@ -1925,6 +1925,8 @@ class CommonTranslator(InfererModule):
 
         translator_config = getattr(getattr(ctx, "config", None), "translator", None)
         library_context = getattr(translator_config, "mangat_context", None) or []
+        recent_address = [entry for entry in library_context if entry.get("kind") == "recent_address"]
+        library_context = [entry for entry in library_context if entry.get("kind") != "recent_address"]
         rag_examples = getattr(ctx, "mangat_rag_examples", None)
         if rag_examples and getattr(translator_config, "mangat_rag_work", ""):
             library_context = [entry for entry in library_context if entry.get("kind") != "external_style_example"]
@@ -1949,6 +1951,12 @@ class CommonTranslator(InfererModule):
                 "External style examples never establish facts or address conventions for this work.\n"
                 + context_json + "\n\n"
             )
+
+        if recent_address:
+            from ..reader_address import CHAPTER_HISTORY_INSTRUCTION
+
+            prompt += (CHAPTER_HISTORY_INSTRUCTION + "\nRecent chapter address history:\n"
+                       + json.dumps(recent_address, ensure_ascii=False) + "\n\n")
 
         if getattr(translator_config, 'mangat_page_continuity', False):
             prompt += (

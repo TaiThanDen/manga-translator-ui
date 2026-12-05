@@ -407,6 +407,7 @@ class MainView(QObject):
             for index, title_key in enumerate(self.env_tab_title_keys):
                 self.env_tab_widget.setTabText(index, self._t(title_key))
             self.api_connections_page.refresh_texts()
+            self.embedding_connections_page.refresh_texts()
         if hasattr(self, "_refresh_api_feature_selectors"):
             self._refresh_api_feature_selectors()
 
@@ -457,10 +458,8 @@ class MainView(QObject):
 
         if hasattr(self, "rich_text_rules_page_title_label"):
             self.rich_text_rules_page_title_label.setText(self._t("Rich Text Rules"))
-        if hasattr(self, "rich_text_rules_page_subtitle_label"):
-            self.rich_text_rules_page_subtitle_label.setText(
-                self._t("Automatically style text matched after replacement rules are applied")
-            )
+        if hasattr(self, "refresh_rich_text_rules_page_texts"):
+            self.refresh_rich_text_rules_page_texts()
         if hasattr(self, "rich_text_rules_editor_panel"):
             self.rich_text_rules_editor_panel.refresh_ui_texts()
 

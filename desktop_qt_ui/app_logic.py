@@ -479,6 +479,8 @@ class MainAppLogic(QObject):
     @pyqtSlot(str)
     def load_preset(self, preset_name: str) -> bool:
         """加载预设并完全替换.env文件"""
+        from manga_translator.mangat_rag import EMBEDDING_ENV_KEYS
+
         try:
             # 加载预设文件
             preset_env_vars = self.preset_service.load_preset(preset_name)
@@ -486,7 +488,11 @@ class MainAppLogic(QObject):
                 self._ui_log(f"Failed to load preset: {preset_name}", "ERROR")
                 return False
             
-            # 完全替换.env文件，只保留预设中的字段
+            # Keep the Reader's embedding connection and index outside translation presets.
+            current = self.config_service.load_env_vars()
+            for key in (*EMBEDDING_ENV_KEYS, "MANGAT_RAG_DB"):
+                if key in current:
+                    preset_env_vars[key] = current[key]
             success = self.config_service.replace_env_file(preset_env_vars)
             if not success:
                 self._ui_log(f"Failed to apply preset: {preset_name}", "ERROR")

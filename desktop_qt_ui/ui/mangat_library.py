@@ -8,6 +8,7 @@ from html import escape
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from urllib.parse import urlsplit
 
@@ -45,7 +46,8 @@ from desktop_qt_ui.ui.mangat_surface_motion import SpringLink, SurfaceTransition
 from ui.widgets.motion_curves import motion_enabled
 from desktop_qt_ui.ui.mangat_reader_controls import (
     DARK_READER_BACKGROUND, DARK_READER_BORDER, DARK_READER_INK, DARK_READER_MUTED, DARK_READER_PANEL,
-    ReaderIcon, ReaderLocationCombo, ReaderSectionBody, ReaderTranslationDialog, SlidingReaderPanel,
+    ReaderIcon, ReaderLocationCombo, ReaderSectionBody, ReaderSidebarScrollArea, ReaderTranslationDialog,
+    SlidingReaderPanel,
     style_reader_button,
 )
 from desktop_qt_ui.ui.mangat_reader_shortcuts import ReaderShortcuts
@@ -64,14 +66,19 @@ KINDS = {
 USER_ROLE = Qt.ItemDataRole.UserRole
 BACK_KEYS = ("Alt+Left", "Back")
 PREFERRED_LANGUAGE_CODES = ("VIN", "ENG", "JPN", "KOR", "CHS", "CHT")
+MANGA_PLUS_LINK = re.compile(r"https://mangaplus\.shueisha\.co\.jp/((?:viewer|titles)/[1-9][0-9]{0,11})/?(?:[?#][^\s]*)?", re.I)
 
 
 @dataclass
 class ContinuousTranslation:
-    work: str
+    source: dict
     language: str
+    after: str | None
     chapters: deque[tuple[str, str]]
+    catalog_available: bool
     waiting_revision: str = ""
+    acquisition: tuple[str, str] | None = None
+    catalog_requested: bool = False
 
 
 def button(text, action, layout, *, primary=False):
@@ -211,14 +218,14 @@ class Library(QWidget):
         self.status = label("", CaptionLabel)
         bar = QHBoxLayout()
         self.url = SpringLink()
-        self.url.setPlaceholderText("Link truyện hoặc chương MangaDex")
+        self.url.setPlaceholderText("Link MangaDex hoặc MANGA Plus")
         self.url.returnPressed.connect(self.import_url)
         bar.addWidget(self.url, 1)
         button("Nhập link", self.import_url, bar, primary=True)
         button("Nhập cặp Anh–Việt", self.import_pair, bar)
         button("Hàng đợi", self.show_inbox, bar)
         toolbar.addLayout(bar)
-        toolbar.addWidget(label("Dán link MangaDex hoặc dùng menu chuột phải trong Chrome.", CaptionLabel))
+        toolbar.addWidget(label("MangaDex nhập trực tiếp. MANGA Plus mở trong trình duyệt để nhập bằng tiện ích MangaT.", CaptionLabel))
         self.progress = ProgressBar()
         self.progress.hide()
         self.toolbar_feedback = QVBoxLayout()
@@ -363,7 +370,7 @@ class Library(QWidget):
         self.reader_click_timer.setSingleShot(True)
         self.reader_click_timer.timeout.connect(self.finish_reader_click)
         self.pending_reader_click = None
-        self.reader_tools = ScrollArea(self.reader_stage)
+        self.reader_tools = ReaderSidebarScrollArea(self.reader_stage)
         self.reader_tools.setFrameShape(QFrame.Shape.NoFrame)
         self.reader_tools.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reader_tools.setWidgetResizable(True)
@@ -1152,12 +1159,19 @@ class Library(QWidget):
         return True
 
     def import_url(self):
-        match = URL.fullmatch(self.url.text().strip())
-        if not match:
-            self.status.setText("Link cần có dạng mangadex.org/title/… hoặc mangadex.org/chapter/…")
+        address = self.url.text().strip()
+        if match := URL.fullmatch(address):
+            self.queue(*match.groups())
+            self.url.clear()
             return
-        self.queue(*match.groups())
-        self.url.clear()
+        if match := MANGA_PLUS_LINK.fullmatch(address):
+            source = QUrl("https://mangaplus.shueisha.co.jp/" + match[1].lower())
+            if QDesktopServices.openUrl(source):
+                self.status.setText("Đã mở MANGA Plus. Mở chương trong Chrome rồi bấm tiện ích MangaT để nhập.")
+            else:
+                self.status.setText("Không mở được trình duyệt. Hãy mở link MANGA Plus trong Chrome để nhập.")
+            return
+        self.status.setText("Dán link truyện hoặc chương MangaDex hay MANGA Plus.")
 
     def import_pair(self):
         dialog = QDialog(self)
@@ -1391,7 +1405,7 @@ class Library(QWidget):
                 if self.continuous_run:
                     if not completed:
                         self.finish_continuous(tr("reader.continuous_incomplete"))
-                    elif self.continuous_run.chapters and provider in SUPPORTED:
+                    elif provider in SUPPORTED:
                         self.continuous_run.waiting_revision = output.name
                         self.continuous_status.setText(tr("reader.continuous_waiting_memory"))
                 if self.reference_scan:
@@ -1475,6 +1489,9 @@ class Library(QWidget):
     def finish_import_navigation(self, job, work, landing):
         if self.reader_row and self.reader_row["work"] == work:
             self.update_scene_translation()
+            if job["kind"] == "catalog":
+                self.refresh_reader_chapters()
+                return
         if job["role"] == "download":
             return
         if job["kind"] in ("chapter", "pair", "browser") and job["role"] == "translate":
@@ -1482,8 +1499,6 @@ class Library(QWidget):
                 self.open_chapter(job["item"])
             elif self.chapter_id == landing[0]:
                 self.open_chapter(job["item"], page=landing[1])
-        elif job["kind"] == "catalog" and self.reader_row and self.reader_row["work"] == work:
-            self.refresh_reader_chapters()
         else:
             self.tabs.setCurrentIndex(0)
             if job["kind"] == "title":
@@ -2214,21 +2229,60 @@ class Library(QWidget):
         self.continuous_status.setText(message)
         self.continuous_status.show()
 
-    def begin_continuous(self, row, language):
-        number = order(row["number"])
+    def later_translation_chapters(self, source, after):
+        number = order(after)
         with database() as db:
             releases = db.execute("""
                 SELECT id, number, groups_text FROM chapters
                 WHERE work=? AND language IS ? AND COALESCE(reference, 0)=0
-            """, (row["work"], row["language"])).fetchall()
-        chapters = deque((release["id"], release["number"])
-                         for key, release in self.ordered_releases(releases, row).items() if key > number >= 0)
-        self.continuous_run = ContinuousTranslation(row["work"], language, chapters)
+            """, (source["work"], source["language"])).fetchall()
+        return deque((release["id"], release["number"])
+                     for key, release in self.ordered_releases(releases, source).items() if key > number >= 0)
+
+    def begin_continuous(self, row, language):
+        after = row["number"]
+        with database() as db:
+            catalog_available = db.execute("""
+                SELECT 1 FROM inbox WHERE item=? AND kind IN ('title','catalog') AND state='done'
+            """, (row["work"],)).fetchone() is not None
+        self.continuous_run = ContinuousTranslation(
+            row, language, after, self.later_translation_chapters(row, after), catalog_available,
+        )
         self.translate_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
 
+    def queue_continuous_acquisition(self, kind, item, *, waiting, failure):
+        if self.queue(kind, item, "download"):
+            self.continuous_run.acquisition = kind, item
+            self.continuous_status.setText(waiting)
+            self.continuous_status.show()
+        else:
+            self.finish_continuous(failure)
+
+    def continuous_acquisition_ready(self, run):
+        kind, item = run.acquisition
+        with database() as db:
+            job = db.execute("SELECT state FROM inbox WHERE kind=? AND item=? AND role='download'",
+                             (kind, item)).fetchone()
+            if job and job["state"] in ("pending", "processing"):
+                return False
+            if kind == "chapter":
+                row = db.execute("SELECT pages FROM chapters WHERE id=?", (item,)).fetchone()
+                pages = available_pages(row["pages"]) if row else []
+        run.acquisition = None
+        if kind == "chapter" and not pages:
+            self.finish_continuous(tr("reader.continuous_download_failed", chapter=run.chapters[0][1]))
+            return False
+        if kind == "catalog":
+            run.catalog_available = bool(job and job["state"] == "done")
+            if run.catalog_available:
+                run.chapters = self.later_translation_chapters(run.source, run.after)
+        return True
+
     def advance_continuous(self):
         run = self.continuous_run
+        if run.acquisition and not self.continuous_acquisition_ready(run):
+            return
         if run.waiting_revision:
             with database() as db:
                 pending = db.execute("SELECT 1 FROM chapter_memory_jobs WHERE revision=? AND state='pending'",
@@ -2236,24 +2290,45 @@ class Library(QWidget):
             if pending:
                 return
             run.waiting_revision = ""
-        if run.chapters and self.logic.state_manager.is_translating():
+        if self.logic.state_manager.is_translating():
             return
-        while run.chapters:
-            chapter, number = run.chapters.popleft()
+        work = run.source["work"]
+        while True:
+            if (not run.catalog_requested and ID.fullmatch(work) and order(run.after) >= 0
+                    and (not run.catalog_available or not run.chapters)):
+                run.catalog_requested = True
+                self.queue_continuous_acquisition(
+                    "catalog", work, waiting=tr("reader.continuous_loading_catalog"),
+                    failure=tr("reader.continuous_catalog_failed"),
+                )
+                return
+            if not run.chapters:
+                message = ("reader.continuous_catalog_failed" if run.catalog_requested and not run.catalog_available
+                           else "reader.continuous_done")
+                self.finish_continuous(tr(message))
+                return
+            chapter, number = run.chapters[0]
             with database() as db:
                 row = db.execute("SELECT pages FROM chapters WHERE id=?", (chapter,)).fetchone()
             pages = available_pages(row["pages"]) if row else []
             if not pages:
-                self.finish_continuous(tr("reader.continuous_missing", chapter=number))
+                if ID.fullmatch(chapter):
+                    self.queue_continuous_acquisition(
+                        "chapter", chapter, waiting=tr("reader.continuous_downloading", chapter=number),
+                        failure=tr("reader.continuous_download_failed", chapter=number),
+                    )
+                else:
+                    self.finish_continuous(tr("reader.continuous_missing", chapter=number))
                 return
+            run.chapters.popleft()
+            run.after = number
             saved = self.saved_translation_paths(chapter, run.language)
             pending = [(index, path) for index, path in enumerate(pages) if index not in saved]
             if pending:
-                if not self.start_chapter_translation(chapter, run.work, run.language, pages, pending,
+                if not self.start_chapter_translation(chapter, work, run.language, pages, pending,
                                                       priority_page=pending[0][1], number=number):
                     self.finish_continuous(tr("reader.continuous_could_not_start", chapter=number))
                 return
-        self.finish_continuous(tr("reader.continuous_done"))
 
     def translate(self):
         if not self.pages or self.active_translation or self.continuous_run:

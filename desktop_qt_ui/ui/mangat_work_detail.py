@@ -569,7 +569,7 @@ class WorkDetail(QScrollArea):
             }}
             QPushButton#workPrimary {{ background: {primary}; border-color: {primary}; color: #fff; }}
             QPushButton#workButton[readingAction="true"], QPushButton#workPrimary[readingAction="true"] {{
-                font-size: 19px; font-weight: 700;
+                font-size: 19px; font-weight: 500;
             }}
             QPushButton#workMore {{
                 color: {focus}; background: transparent; border: 1px solid transparent;

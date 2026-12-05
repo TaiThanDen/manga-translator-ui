@@ -4,18 +4,24 @@ from dataclasses import dataclass
 import json
 from math import ceil, cos, floor, radians, sin
 from pathlib import Path
+import re
+from types import SimpleNamespace
 from uuid import uuid4
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
 from desktop_qt_ui.mangat_store import database
 from manga_translator.config import Config
 from manga_translator.reader_text import (
-    READER_LETTERING_STYLES, reader_lettering_sample, set_reader_lettering_style,
+    READER_LETTERING_STYLES, ReaderBalloons, flat_dialogue_cleanup,
+    reader_lettering_sample, set_reader_lettering_style,
 )
-from manga_translator.rendering import render
-from manga_translator.rendering.rich_text import RichTextDocument, RubyRun, StrokeStyle, TcyRun
+from manga_translator.rendering import _fit_reader_lettering, _paste_premultiplied_rgba, render
+from manga_translator.rendering.rich_text import (
+    RichTextDocument, RubyRun, StrokeStyle, TcyRun,
+)
 from manga_translator.utils import TextBlock
 from manga_translator.utils.path_manager import find_inpainted_path, find_json_path
 
@@ -36,6 +42,24 @@ class LetteringPage:
     translated: np.ndarray
     regions: tuple[LetteringRegion, ...]
     metadata: dict
+    dialogue: ReaderBalloons | None = None
+
+
+@dataclass
+class DialoguePreview:
+    bounds: tuple[int, int, int, int]
+    pixels: np.ndarray
+    background: np.ndarray
+    data: dict
+    cleaned: np.ndarray | None = None
+    merged: tuple[int, ...] = ()
+    note: str = ""
+
+
+class DialogueNeedsInput(ValueError):
+    def __init__(self, message, action):
+        super().__init__(message)
+        self.action = action
 
 
 def _rotate(points, angle, center):
@@ -44,16 +68,24 @@ def _rotate(points, angle, center):
 
 
 def _region(index, data, width, height):
-    if not data.get("translation") or data.get("reader_layout_fallback"):
+    if not data.get("translation") or data.get("reader_merged_into") is not None:
         return None
     box = data.get("render_box_rect_local")
-    if box is None:
-        return None
-    x0, y0, x1, y1 = box
     center = np.asarray(data["center"])
     angle = data.get("angle", 0)
-    points = _rotate(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), angle, center)
     source_lines = _rotate(np.asarray(data["lines"]) - center, angle, center)
+    if not source_lines.size:
+        return None
+    if data.get("reader_repair_points") is not None:
+        points = np.asarray(data["reader_repair_points"], dtype=np.float32).reshape(4, 2)
+    elif box is not None and not data.get("reader_layout_fallback"):
+        x0, y0, x1, y1 = box
+        points = _rotate(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), angle, center)
+    elif data.get("reader_layout_fallback"):
+        x, y, w, h = cv2.boundingRect(source_lines.reshape(-1, 2).astype(np.float32))
+        points = np.array(((x, y), (x+w, y), (x+w, y+h), (x, y+h)), dtype=np.float32)
+    else:
+        return None
     pad = max(5, ceil(data["font_size"] * .32))
     left, top = np.min(points, axis=0)
     right, bottom = np.max(points, axis=0)
@@ -74,8 +106,7 @@ def load_lettering_page(source_path, translated_path, language):
     legacy = not metadata_path.is_file()
     if legacy:
         metadata_path = find_json_path(source_path)
-    clean_path = find_inpainted_path(source_path)
-    if not metadata_path or not clean_path:
+    if not metadata_path:
         raise ValueError("Trang này thiếu dữ liệu dàn chữ để sửa riêng từng vùng.")
     raw = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -86,6 +117,13 @@ def load_lettering_page(source_path, translated_path, language):
     recorded = metadata.get("last_output_path")
     if legacy and recorded and Path(recorded).resolve() != translated_path.resolve():
         raise ValueError("Dữ liệu dàn chữ đã lưu thuộc một bản dịch khác.")
+    clean_name = metadata.get("reader_clean_background")
+    if clean_name and isinstance(clean_name, str) and Path(clean_name).name == clean_name:
+        clean_path = translated_path.with_name(clean_name)
+    else:
+        clean_path = find_inpainted_path(source_path)
+    if not clean_path:
+        raise ValueError("Trang này thiếu ảnh nền đã làm sạch để sửa riêng từng vùng.")
     source, clean, translated = map(_rgb, (source_path, clean_path, translated_path))
     if source.shape != clean.shape or source.shape != translated.shape:
         raise ValueError("Ảnh nguồn và bản dịch có kích thước khác nhau.")
@@ -141,6 +179,8 @@ def _text_block(region):
     args = dict(region.data)
     args.update(lines=region.source_lines, fg_color=args.get("fg_colors", (0, 0, 0)),
                 bg_color=args.get("bg_colors", (255, 255, 255)), default_stroke_width=args.get("stroke_width", .07))
+    if "reader_repair_wrapped" in args:
+        args["translation"] = args["reader_repair_wrapped"]
     return TextBlock(**args)
 
 
@@ -176,8 +216,7 @@ def lettering_patches(page, region):
     return old, clean, protected
 
 
-def preview_lettering(page, region, style, ink):
-    block = _text_block(region)
+def _style_block(block, style, ink):
     set_reader_lettering_style(block, style, source_ink=ink)
     rich = block.translation_rich
     if isinstance(rich, dict):
@@ -192,6 +231,11 @@ def preview_lettering(page, region, style, ink):
                     run.style.stroke = StrokeStyle("#%02x%02x%02x" % block.bg_colors, block.default_stroke_width)
                     run.style.outer_stroke = None
         block.set_translation_rich(document)
+
+
+def preview_lettering(page, region, style, ink):
+    block = _text_block(region)
+    _style_block(block, style, ink)
     x0, y0, x1, y1 = region.bounds
     _, clean, protected = lettering_patches(page, region)
     patch = np.s_[y0:y1, x0:x1]
@@ -221,18 +265,326 @@ def preview_lettering(page, region, style, ink):
     return result[patch].copy(), args
 
 
+def _source_owner(bubbles, lines):
+    # Check every line separately. A region spanning two boxes must not follow
+    # whichever box happened to contain the largest OCR rectangle.
+    owners = {bubbles.owner(line[None]) for line in lines} - {0}
+    return next(iter(owners)) if len(owners) == 1 else 0
+
+
+def _dialogue_balloon(page, region, destination):
+    if page.dialogue is None:
+        gray = cv2.cvtColor(page.clean, cv2.COLOR_RGB2GRAY)
+        page.dialogue = ReaderBalloons(gray >= 222)
+    bubbles = page.dialogue
+    owners = {bubbles.owner(line[None]) for line in region.source_lines} - {0}
+    if len(owners) > 1 and destination is None:
+        raise DialogueNeedsInput("Vùng chữ chạm nhiều ô. Bấm vào lòng ô đích trên ảnh.", "target")
+    source_owner = next(iter(owners), 0) if len(owners) == 1 else 0
+    if destination is None:
+        owner = source_owner
+    else:
+        xx, yy = destination
+        owner = int(bubbles.labels[yy, xx])
+        if not owner:
+            raise DialogueNeedsInput("Bấm vào phần nền sáng bên trong ô đích.", "target")
+    if not owner:
+        return None
+    (x, y), sl, inside = bubbles.crop(owner)
+    h, w = inside.shape
+    height, width = bubbles.labels.shape
+    if (x < 2 or y < 2 or x+w > width-2 or y+h > height-2
+            or min(w, h) < 22 or w*h > .35*width*height or inside.mean() < .33):
+        if destination is not None:
+            raise DialogueNeedsInput("Reader chưa xác định được viền ô này. Chọn một ô có viền rõ.", "target")
+        return None
+    contours, _ = cv2.findContours(inside.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(inside, dtype=np.uint8)
+    cv2.drawContours(filled, contours, -1, 1, cv2.FILLED)
+    return owner, source_owner, (x, y), sl, filled.astype(bool)
+
+
+def _lobe_boundary(inside, first, second):
+    """Find a neck between source-anchored centers in a connected double bubble."""
+    axis = int(abs(first[1]-second[1]) > abs(first[0]-second[0]))
+    profile = inside.sum(axis=axis)
+    start, end = sorted((round(first[axis]), round(second[axis])))
+    start, end = max(0, start), min(len(profile)-1, end)
+    margin = max(3, round((end-start)*.20))
+    if end-start <= 2*margin:
+        return None
+    mid = start+margin+int(np.argmin(profile[start+margin:end-margin+1]))
+    sides = min(np.max(profile[start:mid]), np.max(profile[mid+1:end+1]))
+    return (axis, mid) if sides and profile[mid] <= .67*sides else None
+
+
+def _one_dialogue_text(region):
+    return " ".join(region.data["translation"].split())
+
+
+def _continues_dialogue(first, second):
+    a, b = first.source_lines.reshape(-1, 2), second.source_lines.reshape(-1, 2)
+    h = max(12, float(np.median(np.ptp(first.source_lines, axis=1)[:, 1])))
+    text = _one_dialogue_text(first)
+    return (text and not re.search(r'[.!?…:][”\"’)]*$', text)
+            and 0 <= b[:, 1].min()-a[:, 1].max() <= h*.85
+            and min(a[:, 0].max(), b[:, 0].max())-max(a[:, 0].min(), b[:, 0].min()) > 0
+            and not first.data.get("translation_rich") and not second.data.get("translation_rich"))
+
+
+def _editable_balloon(page, region, geometry, destination):
+    owner, source_owner, (x, y), _, inside = geometry
+    offset = np.array((x, y))
+    anchor = np.array(destination) if destination is not None else region.source_lines.mean(axis=(0, 1))
+    anchor = anchor-offset
+    peers = [other for other in page.regions if other is not region
+             and _source_owner(page.dialogue, other.source_lines) == owner]
+    safe = inside.copy()
+    merged = [region]
+    for peer in peers:
+        center = peer.source_lines.mean(axis=(0, 1))-offset
+        neck = _lobe_boundary(inside, anchor, center)
+        if neck is None:
+            order = sorted((region, peer), key=lambda item: item.source_lines[:, :, 1].mean())
+            if destination is None and owner == source_owner and _continues_dialogue(*order):
+                merged.append(peer)
+                continue
+            if destination is None:
+                raise DialogueNeedsInput("Hai vùng chữ cùng một ô hoặc hai ô quá sát. Bấm vào lòng ô đích.", "target")
+            axis = int(abs(anchor[1]-center[1]) > abs(anchor[0]-center[0]))
+            neck = axis, round((anchor[axis]+center[axis])/2)
+        axis, split = neck
+        coordinates = np.arange(inside.shape[1-axis])
+        allowed = coordinates < split if anchor[axis] < center[axis] else coordinates > split
+        safe &= allowed[:, None] if axis else allowed[None, :]
+    return safe, sorted(merged, key=lambda item: item.source_lines[:, :, 1].mean())
+
+
+def _clear_trailing_marks(paper, source_gray, polygons, room):
+    """Recover a detached punctuation line immediately below the last OCR row."""
+    x, y, w, h = cv2.boundingRect(max(polygons, key=lambda line: line[:, 1].mean()))
+    if min(w, h) < 10:
+        return
+    lo, hi = max(0, x+w//8), min(paper.shape[1], x+w-w//8)
+    top, bottom = max(0, y+h-3), min(paper.shape[0], y+h+round(h*1.2))
+    if lo >= hi or top >= bottom:
+        return
+    gray = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray < 205).astype(np.uint8))
+    ids = np.unique(labels[top:bottom, lo:hi])
+    marks, stems, dots = [], 0, 0
+    for label in ids:
+        if label == 0:
+            continue
+        a, b, width, height, area = stats[label]
+        if not (lo <= a and a+width <= hi and top <= b and b+height <= bottom
+                and 2 <= width <= h*.47 and 3 <= height <= h*.84 and area >= 7):
+            continue
+        sl = np.s_[b:b+height, a:a+width]
+        mark = labels[sl] == label
+        if not room[sl][mark].all() or np.mean(source_gray[sl][mark] < 200) < .55:
+            continue
+        marks.append(label)
+        stems += height >= h*.36 and height >= width*1.45
+        dots += height <= h*.28 and width <= h*.28
+    if not (stems >= 1 and dots >= 1 or stems >= 2):
+        return
+    mask = np.isin(labels, marks).astype(np.uint8)
+    nearby = cv2.dilate(mask, np.ones((19, 19), np.uint8)) > 0
+    for label in ids:
+        if label == 0 or label in marks:
+            continue
+        a, b, width, height, _ = stats[label]
+        if lo <= a and a+width <= hi and top <= b and b+height <= bottom and max(width, height) <= h*.42:
+            sl = np.s_[b:b+height, a:a+width]
+            mark = labels[sl] == label
+            if room[sl][mark].all() and nearby[sl][mark].any():
+                mask[sl][mark] = 1
+    erase = cv2.dilate(mask, np.ones((7, 7), np.uint8)) > 0
+    samples = paper[room & (gray >= 230)]
+    if len(samples) >= 40:
+        paper[room & erase] = np.median(samples, axis=0).astype(np.uint8)
+
+
+def _clear_balloon_text(page, region, geometry, inside, erase_points):
+    owner, source_owner, (x, y), sl, _ = geometry
+    polygons = region.source_lines if source_owner == owner else np.empty((0, 4, 2))
+    height, width = inside.shape
+    points = [(px, py) for px, py in erase_points
+              if x <= px < x+width and y <= py < y+height and inside[py-y, px-x]]
+    if erase_points and erase_points[-1] not in points:
+        raise DialogueNeedsInput("Bấm lên nét chữ bên trong vùng an toàn của ô đã chọn.", "erase")
+    offset = np.array((x, y))
+    polygons = np.rint(polygons-offset).astype(np.int32).reshape(-1, 4, 2)
+    paper = page.clean[sl].copy()
+    guide = np.zeros(inside.shape, np.uint8)
+    if len(polygons):
+        cv2.fillPoly(guide, polygons, 1)
+    gray = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY)
+    src_gray = cv2.cvtColor(page.source[sl], cv2.COLOR_RGB2GRAY)
+    source_ink = (guide > 0) & (src_gray < 170) & inside
+    residual = source_ink & (gray < 185)
+    if np.count_nonzero(residual) > max(6, np.count_nonzero(source_ink)*.025):
+        trusted = cv2.dilate(guide, np.ones((5, 5), np.uint8))
+        paper, _, _ = flat_dialogue_cleanup(paper, trusted, ReaderBalloons(inside),
+                                            [SimpleNamespace(lines=polygons)])
+    if len(polygons) and re.search(r'[!?…]|\.{2,}', _one_dialogue_text(region)[-5:]):
+        _clear_trailing_marks(paper, src_gray, polygons, inside)
+    if points:
+        brush = np.zeros_like(guide)
+        radius = max(4, min(25, round(region.data['font_size']*.30)))
+        for px, py in points:
+            cv2.circle(brush, (px-x, py-y), radius, 1, -1)
+        samples = paper[inside & (gray >= 228)]
+        if len(samples) >= 40:
+            paper[(brush > 0) & inside] = np.median(samples, axis=0).astype(np.uint8)
+    remaining = residual & (cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY) < 185)
+    if np.count_nonzero(remaining) > max(6, np.count_nonzero(source_ink)*.035):
+        raise DialogueNeedsInput("Còn vết chữ cũ. Bấm lên nét còn sót để làm sạch rồi xem lại.", "erase")
+    return paper
+
+
+def preview_dialogue(page, region, style, ink, *, destination=None, erase_points=()):
+    if region.data.get("direction", "h") != "h" or region.data.get("perspective_quad") is not None:
+        geometry = None
+    else:
+        geometry = _dialogue_balloon(page, region, destination)
+    if geometry is None:
+        if region.data.get("reader_layout_fallback"):
+            raise DialogueNeedsInput("Chưa tìm được lòng ô để dàn lại. Bấm vào ô đích trên ảnh.", "target")
+        pixels, data = preview_lettering(page, region, style, ink)
+        return DialoguePreview(region.bounds, pixels, lettering_patches(page, region)[1], data)
+
+    _, _, (x, y), balloon_slice, inside = geometry
+    room, members = _editable_balloon(page, region, geometry, destination)
+    margin = max(3, round(min(inside.shape)*.035))
+    room = cv2.erode(room.astype(np.uint8), np.ones((margin*2+1, margin*2+1), np.uint8),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+    h, w = room.shape
+    bounds = (min(x, *(r.bounds[0] for r in members)), min(y, *(r.bounds[1] for r in members)),
+              max(x+w, *(r.bounds[2] for r in members)), max(y+h, *(r.bounds[3] for r in members)))
+    left, top, right, bottom = bounds
+    patch = np.s_[top:bottom, left:right]
+    local_balloon = np.s_[y-top:y-top+h, x-left:x-left+w]
+    background = page.translated[patch].copy()
+    protected = np.zeros(background.shape[:2], dtype=bool)
+    member_ids = {member.index for member in members}
+    for other in page.regions:
+        if other.index in member_ids:
+            continue
+        ax, ay, bx, by = _intersection(bounds, other.bounds)
+        if ax < bx and ay < by:
+            dest = np.s_[ay-top:by-top, ax-left:bx-left]
+            protected[dest] |= _lettering_ink(other, (ax, ay, bx, by))
+
+    clean = page.clean[patch].copy()
+    previous_clean = clean[local_balloon].copy()
+    for member in members:
+        repaired = _clear_balloon_text(page, member, geometry, room, erase_points)
+        fixed = np.any(repaired != previous_clean, axis=2) & ~protected[local_balloon]
+        clean[local_balloon][fixed] = repaired[fixed]
+    cleanup = np.any(clean != page.clean[patch], axis=2)
+    restore = cleanup.copy()
+    for member in members:
+        a, b, c, d = member.bounds
+        restore[b-top:d-top, a-left:c-left] = True
+    background[restore & ~protected] = clean[restore & ~protected]
+
+    local = background[local_balloon]
+    # Leave margin around any remaining dark art, extra text, or boundary
+    # strokes. The renderer also checks every nontransparent glyph pixel.
+    obstacle = (cv2.cvtColor(local, cv2.COLOR_RGB2GRAY) < 205) | protected[local_balloon]
+    blocked = cv2.dilate(obstacle.astype(np.uint8), np.ones((5, 5), np.uint8)) != 0
+    room &= ~blocked
+    block = _text_block(region)
+    block.original_font_size = int(np.median([r.data['font_size'] for r in page.regions]))
+    plain = " ".join(_one_dialogue_text(member) for member in members)
+    if not plain:
+        raise ValueError("Vùng này chưa có lời dịch để dàn lại.")
+    block.translation = plain
+    _style_block(block, style, ink)
+    rich = block.translation_rich
+    if rich is not None and RichTextDocument.from_dict(rich).plain_text() != plain:
+        if region.data.get("translation_rich"):
+            # Preserve authored paragraph structure and inline styling.
+            plain = RichTextDocument.from_dict(rich).plain_text()
+        else:
+            block.set_translation_rich(None)
+            _style_block(block, style, ink)
+            rich = block.translation_rich
+    typical = max(block.original_font_size, min(w, h)*.15)
+    preserve_words = max(2, ceil(len(plain.split())*.50))
+    preferred = destination if destination is not None else np.concatenate(
+        [member.source_lines for member in members], axis=0,
+    ).mean(axis=(0, 1))
+    fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
+                                max_lines=preserve_words, preferred_center=preferred)
+    if fit is None:
+        fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
+                                    preferred_center=preferred)
+    if fit is None:
+        raise DialogueNeedsInput("Chữ chưa vừa vùng an toàn. Bấm vào lòng ô đích để thử lại.", "target")
+    bitmap, px, py = fit
+    pixels = _paste_premultiplied_rgba(background.copy(), bitmap, px-left, py-top)
+    data = dict(region.data, fg_colors=block.fg_colors, bg_colors=block.bg_colors,
+                font_size=block.font_size, stroke_width=block.default_stroke_width,
+                reader_repair_points=block.dst_points.reshape(4, 2).tolist(),
+                reader_repair_wrapped=block.translation, reader_layout_fallback=None,
+                reader_sample_ink=tuple(map(int, ink)))
+    if block.translation_rich is not None:
+        data["translation_rich"] = block.translation_rich
+    if len(members) > 1:
+        center = np.asarray(region.data["center"])
+        lines = np.concatenate([member.source_lines for member in members])
+        data.update(lines=_rotate(lines-center, -region.data.get("angle", 0), center).tolist(),
+                    texts=[text for member in members for text in member.data.get("texts", ())],
+                    translation=plain, translation_pre_layout=plain)
+    # Focus the preview on the affected areas, including both locations when a
+    # line moves. Avoid a page-sized highlight just because a balloon is tall.
+    (ax, ay), (bx, by) = block.dst_points.reshape(4, 2).min(0), block.dst_points.reshape(4, 2).max(0)
+    if cleanup.any():
+        cy, cx = np.nonzero(cleanup)
+        ax, ay, bx, by = min(ax, left+cx.min()), min(ay, top+cy.min()), max(bx, left+cx.max()+1), max(by, top+cy.max()+1)
+    focus = (max(left, min(floor(ax)-4, *(r.bounds[0] for r in members))),
+             max(top, min(floor(ay)-4, *(r.bounds[1] for r in members))),
+             min(right, max(ceil(bx)+4, *(r.bounds[2] for r in members))),
+             min(bottom, max(ceil(by)+4, *(r.bounds[3] for r in members))))
+    a, b, c, d = focus
+    keep = np.s_[b-top:d-top, a-left:c-left]
+    moved = np.linalg.norm(block.dst_points.reshape(4, 2).mean(0)-region.points.mean(axis=(0, 1)))
+    note = "Đã dàn lại theo ô thoại"
+    if len(members) > 1:
+        note = "Đã gộp và dàn lại"
+    elif cleanup.any():
+        note = "Đã xóa chữ sót và dàn lại"
+    elif destination is not None or moved > region.data['font_size']*1.6:
+        note = "Đã chuyển chữ và dàn lại"
+    return DialoguePreview(focus, pixels[keep].copy(), background[keep].copy(), data,
+                           clean[keep].copy() if cleanup.any() else None,
+                           tuple(sorted(member_ids-{region.index})), note)
+
+
 def publish_lettering(chapter, work, language, index, old_path, page, region, patch, data,
-                      *, appearance=None, style=None):
+                      *, appearance=None, style=None, revision=None):
     old_path = Path(old_path)
     path = old_path.with_name(f"{old_path.stem.split('.lettering-')[0]}.lettering-{uuid4().hex}.png")
     metadata_path = path.with_suffix(".lettering.json")
+    clean_path = path.with_suffix(".clean.png")
     canvas = page.translated.copy()
-    x0, y0, x1, y1 = region.bounds
+    x0, y0, x1, y1 = revision.bounds if revision is not None else region.bounds
     canvas[y0:y1, x0:x1] = patch
     metadata = dict(page.metadata, last_output_path=str(path), prior_lettering_output=str(old_path))
     metadata["regions"] = list(page.metadata["regions"])
     metadata["regions"][region.index] = data
     try:
+        if revision is not None:
+            for merged in revision.merged:
+                metadata["regions"][merged] = dict(metadata["regions"][merged], reader_merged_into=region.index)
+            if revision.cleaned is not None:
+                cleaned = page.clean.copy()
+                cleaned[y0:y1, x0:x1] = revision.cleaned
+                Image.fromarray(cleaned).save(clean_path)
+                metadata["reader_clean_background"] = clean_path.name
         Image.fromarray(canvas).save(path)
         metadata_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         with database() as db:
@@ -251,5 +603,6 @@ def publish_lettering(chapter, work, language, index, old_path, page, region, pa
     except BaseException:
         path.unlink(missing_ok=True)
         metadata_path.unlink(missing_ok=True)
+        clean_path.unlink(missing_ok=True)
         raise
     return path
