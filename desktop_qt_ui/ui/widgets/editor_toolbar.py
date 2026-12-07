@@ -21,17 +21,20 @@ from qfluentwidgets import (
     PushButton,
     RoundMenu,
     SingleDirectionScrollArea,
-    Slider,
     ToolButton,
     VerticalSeparator,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
 )
+from qfluentwidgets.components.widgets.menu import MenuAnimationManager
 
 from services import get_i18n_manager
+from ui.widgets.motion_widgets import Slider
+from ui.widgets.motion_feedback import ToolbarPlate
 from ui.fluent_icon import themed_fluent_svg_icon
 from ui.widgets.hover_hint import set_hover_hint
+from ui.widgets.spring_popup import SpringPopupMotion
 
 
 class _LeadingIndicatorMenuStyle(QProxyStyle):
@@ -95,7 +98,13 @@ class _ScreenBoundMenuMixin:
         return pos
 
     def exec(self, pos, ani=True, aniType=MenuAnimationType.DROP_DOWN):
-        super().exec(self._safe_popup_position(pos), ani, aniType)
+        positioner = MenuAnimationManager.make(self, aniType)
+        self.move(positioner._endPosition(self._safe_popup_position(pos)))
+        if not hasattr(self, "motion"):
+            self.motion = SpringPopupMotion(self, self.view)
+        if ani:
+            self.motion.enter(aniType == MenuAnimationType.PULL_UP)
+        self.show()
 
 
 class _IconCheckableMenu(_ScreenBoundMenuMixin, CheckableMenu):
@@ -271,6 +280,10 @@ class EditorToolbar(CardWidget):
         self.fit_window_button.setIcon(FIF.FIT_PAGE)
         set_hover_hint(self.fit_window_button, self._t("Fit to Window"))
         layout.addWidget(self.fit_window_button)
+        self._tool_plate = ToolbarPlate(self.content_widget, (
+            self.menu_button, self.display_mode_button, self.arrange_button,
+            self.save_button, self.export_button, self.fit_window_button,
+        ))
 
         layout.addWidget(self._create_separator())
 

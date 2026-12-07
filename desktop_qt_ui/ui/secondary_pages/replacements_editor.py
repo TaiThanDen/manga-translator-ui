@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import Callable, List, Optional
 
@@ -13,10 +14,14 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QTableWidgetItem,
+    QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
+    CaptionLabel,
+    PlainTextEdit,
     PushButton as QPushButton,
+    SimpleCardWidget,
     TableWidget as QTableWidget,
 )
 
@@ -26,6 +31,15 @@ from ui.secondary_pages.base_rule_editor import (
     _fixed_width_font,
 )
 
+
+# Existing installations can still have the original bundled notes.
+_LEGACY_DEFAULT_COMMENTS = {
+    "统一中点符号": "Normalize middle dots",
+    "三个英文句号转换为一个省略号": "Replace three periods with an ellipsis",
+    "竖排多余空白压缩为单个": "Collapse repeated whitespace in vertical text",
+    "方块括号竖排形字形覆盖差，归一回全角走旋转": "Use full-width square brackets for rotation when vertical glyph coverage is poor",
+    "六点变三点省略号": "Replace six dots with a three-dot ellipsis",
+}
 
 def _get_replacements_path() -> str:
     """获取 text_replacements.yaml 的路径"""
@@ -39,6 +53,96 @@ class ReplacementsEditorPanel(BaseYamlRuleEditorPanel):
 
     COL_REPLACE = 2
 
+    def _init_table_footer(self, layout: QVBoxLayout) -> None:
+        self.test_toggle = QPushButton(self._t("Test Rule"))
+        layout.addWidget(self.test_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.test_card = SimpleCardWidget()
+        form = QVBoxLayout(self.test_card)
+        fields = QHBoxLayout()
+        self.test_input = PlainTextEdit()
+        self.test_output = PlainTextEdit()
+        self.test_output.setReadOnly(True)
+        self.test_labels = {}
+        for editor, key in ((self.test_input, "Before"), (self.test_output, "After")):
+            column = QVBoxLayout()
+            label = CaptionLabel(self._t(key))
+            self.test_labels[key] = label
+            column.addWidget(label)
+            editor.setPlaceholderText(self._t(key))
+            editor.setFixedHeight(80)
+            column.addWidget(editor)
+            fields.addLayout(column, 1)
+        form.addLayout(fields)
+        self.test_status = CaptionLabel()
+        self.test_status.setWordWrap(True)
+        self.test_run = QPushButton(self._t("Run Test"))
+        footer = QHBoxLayout()
+        footer.addWidget(self.test_status, 1)
+        footer.addWidget(self.test_run)
+        form.addLayout(footer)
+        layout.addWidget(self.test_card)
+        self.test_card.hide()
+        self._refresh_test_labels()
+        self.test_toggle.clicked.connect(self._toggle_test)
+        self.test_run.clicked.connect(self._run_test)
+        self.test_input.textChanged.connect(self._clear_test_result)
+        self.data_changed.connect(self._clear_test_result)
+
+    def _toggle_test(self) -> None:
+        self.test_card.setVisible(self.test_card.isHidden())
+        self._refresh_test_labels()
+        if not self.test_card.isHidden():
+            self.test_input.setFocus()
+
+    def _refresh_test_labels(self) -> None:
+        self.test_toggle.setText(self._t("Test Rule" if self.test_card.isHidden() else "Hide Test"))
+        self.test_run.setText(self._t("Run Test"))
+        for editor, key in ((self.test_input, "Before"), (self.test_output, "After")):
+            self.test_labels[key].setText(self._t(key))
+            editor.setAccessibleName(self._t(key))
+            editor.setPlaceholderText(self._t(key))
+
+    def _clear_test_result(self) -> None:
+        self.test_output.clear()
+        self.test_status.clear()
+
+    def _on_selection_changed_extra(self, selected_rows: List[int]) -> None:
+        self._clear_test_result()
+        self.test_run.setEnabled(len(selected_rows) == 1)
+        if len(selected_rows) != 1:
+            self.test_status.setText(self._t("Select one rule to test"))
+
+    def _refresh_ui_texts_extra(self) -> None:
+        self._refresh_test_labels()
+        self._on_selection_changed_extra(self._get_selected_rows())
+
+    def _run_test(self) -> None:
+        from manga_translator.rendering.text_replacements import _compile_rule, apply_replacements
+
+        rows = self._get_selected_rows()
+        if len(rows) != 1:
+            return
+        rule = self._extract_row_data(self._current_table(), rows[0])
+        self._clear_test_result()
+        if not rule or not rule["pattern"]:
+            self.test_status.setText(self._t("Enter a search pattern"))
+            return
+        try:
+            compiled = _compile_rule({**rule, "enabled": True})
+        except OverflowError:
+            compiled = None
+        if not compiled:
+            self.test_status.setText(self._t("Invalid regular expression"))
+            return
+        original = self.test_input.toPlainText()
+        try:
+            result = apply_replacements(original, 0, {"common": [compiled]})
+        except (re.error, IndexError) as exc:
+            self.test_status.setText(str(exc))
+            return
+        self.test_output.setPlainText(result)
+        self.test_status.setText(self._t("No changes" if original == result else "Replacement preview"))
+
     def _get_file_path(self) -> str:
         return _get_replacements_path()
 
@@ -47,7 +151,7 @@ class ReplacementsEditorPanel(BaseYamlRuleEditorPanel):
             self._t("Enabled"),
             self._t("Pattern"),
             self._t("Replace"),
-            self._t("Regex"),
+            self._t("Rule Regex Column"),
             self._t("Comment"),
         ]
 
@@ -110,7 +214,7 @@ class ReplacementsEditorPanel(BaseYamlRuleEditorPanel):
         regex_item.setFlags(regex_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         table.setItem(row, self.COL_REGEX, regex_item)
 
-        table.setItem(row, self.COL_COMMENT, QTableWidgetItem(comment))
+        table.setItem(row, self.COL_COMMENT, QTableWidgetItem(_LEGACY_DEFAULT_COMMENTS.get(comment, comment)))
         if not is_enabled:
             self._set_row_dimmed(table, row, True)
 

@@ -5,6 +5,8 @@ from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QWidget
 from qfluentwidgets import CardWidget, FluentStyleSheet
 from qframelesswindow import FramelessDialog
 
+from ui.frameless_resize import FramelessResizeMixin
+
 
 def normalize_dialog_parent(parent):
     """把任意控件父级归一化为其所属顶层窗口。
@@ -57,7 +59,7 @@ def center_dialog_on_owner(dialog: QWidget, owner: QWidget | None = None) -> Non
     dialog.move(_centered_window_position(dialog.size(), anchor, available))
 
 
-class FluentSecondaryDialog(FramelessDialog):
+class FluentSecondaryDialog(FramelessResizeMixin, FramelessDialog):
     """Shared Fluent shell for secondary dialogs.
 
     - 父级自动归一化到顶层窗口（parent=None 时回退 activeWindow）；

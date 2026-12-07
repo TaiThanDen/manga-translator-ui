@@ -13,7 +13,15 @@ from shapely.geometry import Polygon
 from tqdm import tqdm
 
 from ..config import Config, Renderer
-from ..reader_text import ReaderBalloons
+from ..reader_text import (
+    READER_ART_LETTERING_COLOR,
+    READER_ART_OUTLINE_COLOR,
+    READER_ART_OUTLINE_WIDTH,
+    ReaderBalloons,
+    READER_LETTERING_STYLES,
+    reader_lettering_sample,
+    set_reader_lettering_style,
+)
 
 # 只使用 Qt 离屏渲染器
 from ..utils import (
@@ -26,6 +34,7 @@ from ..utils import (
 from . import text_render
 from .auto_linebreak import (
     _is_chinese_lang,
+    _is_vietnamese_lang,
     _solve_unified_no_br_layout,
     layout_vietnamese_words,
     solve_no_br_layout,
@@ -42,7 +51,7 @@ from .chinese_linebreak import (
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
 from .text_render_eng import apply_manga2eng_line_breaks
-from .vietnamese_rich import prepare_dialogue_styles, wrap_styled_dialogue
+from .vietnamese_rich import prepare_dialogue_styles, repair_thousands_separator_spacing, wrap_styled_dialogue
 from .rich_text import (
     ensure_rich_text_document,
     has_content as rich_text_has_content,
@@ -1507,6 +1516,14 @@ def _layout_regions_to_font_size(
                 dst_points_list.append(region.min_rect)
                 continue
 
+            repair_vietnamese_numbers = (
+                not skip_font_scaling and not config.render.disable_auto_wrap
+                and _is_vietnamese_lang(region.target_lang)
+                and (_resolve_region_render_horizontal(region) or config.render.bubble_layout_english)
+            )
+            if repair_vietnamese_numbers:
+                repair_thousands_separator_spacing(region)
+
             _apply_default_english_case_preferences(region, config)
             prepare_text_replacements_for_layout(
                 [region],
@@ -1522,6 +1539,8 @@ def _layout_regions_to_font_size(
             )
             if reader_dialogue:
                 prepare_dialogue_styles(region, region.font_size, uppercase=not config.render.lowercase)
+                if repair_vietnamese_numbers and region.translation_rich is not None:
+                    repair_thousands_separator_spacing(region)
                 region._reader_unwrapped = (region.translation, region.translation_rich)
 
             # 判断是否需要气泡内居中：开启设置 且 区域确实在检测到的气泡内
@@ -2471,6 +2490,23 @@ def _layout_regions_to_font_size(
     return dst_points_list, anchor_modes, debug_img
 
 
+def apply_reader_outline_style(region, source, cleaned, samples=None):
+    if region.target_lang != 'VIN' or not region.adjust_bg_color or region.default_stroke_width <= 0:
+        return
+    use_extended_styles = any(kind not in {"plain_gray", "outlined_gray"} for kind in samples or ())
+    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors,
+                                         extended=use_extended_styles)
+    style = (samples or {}).get(appearance)
+    if style in READER_LETTERING_STYLES:
+        set_reader_lettering_style(region, style)
+    elif appearance == "plain_gray":
+        region.default_stroke_width = 0.0
+    elif appearance == "outlined_gray":
+        region.fg_colors = READER_ART_LETTERING_COLOR
+        region.bg_colors = READER_ART_OUTLINE_COLOR
+        region.default_stroke_width = max(region.default_stroke_width, READER_ART_OUTLINE_WIDTH)
+
+
 async def dispatch(
     img: np.ndarray,
     text_regions: List[TextBlock],
@@ -2512,6 +2548,16 @@ async def dispatch(
 
     text_render.set_font(getattr(config.render, 'font_family', None) or text_render.DEFAULT_FONT_FAMILY)
     text_regions = list(filter(lambda region: _region_render_value(region), text_regions))
+
+    reader_lettering = (
+        config.render.mangat_reader_dialogue_style and not skip_font_scaling
+        and original_img is not None and original_img.shape == img.shape
+    )
+    if reader_lettering and not (
+        config.render.disable_font_border or config.render.font_color_fg or config.render.font_color_bg
+    ):
+        for region in text_regions:
+            apply_reader_outline_style(region, original_img, img, config.render.mangat_reader_lettering_samples)
 
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
         img,
@@ -2556,8 +2602,7 @@ async def dispatch(
             dst_points_list[index] = quad_arr
 
     reader_layers = {}
-    if (config.render.mangat_reader_dialogue_style and not skip_font_scaling
-            and original_img is not None and original_img.shape == img.shape):
+    if reader_lettering:
         reader_layers = _plan_reader_lettering(
             img, original_img, text_regions, dst_points_list, config, bubble_mask, reader_cleanup_mask,
         )
@@ -2704,7 +2749,8 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
     return layers
 
 
-def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical):
+def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical, *, max_lines=None,
+                          preferred_center=None):
     rx, ry, w, h = find_largest_inscribed_rect(safe)
     if min(w, h) < 6:
         return None
@@ -2717,6 +2763,8 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
     if fixed > 0:
         floor = cap = fixed
     center = (x + rx + w / 2, y + ry + h / 2)
+    if preferred_center is not None:
+        center = tuple(np.asarray(center)*.35 + np.asarray(preferred_center)*.65)
     origin = _native_render_rect_points(center, w, h, 0)
     letter_spacing = _resolve_letter_spacing_multiplier(region, config)
     line_spacing = _resolve_line_spacing_multiplier(region, config)
@@ -2727,6 +2775,8 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
     def try_size(size, wrap_width, spacing):
         region.font_size = size
         wrapped = '\n'.join(layout_vietnamese_words(size, plain, wrap_width, letter_spacing)[0]) if can_wrap else plain
+        if max_lines is not None and wrapped.count('\n') >= max_lines:
+            return None
         if rich is not None:
             document = wrap_styled_dialogue(ensure_rich_text_document(rich), wrapped)
             region.set_translation_rich(document, sync_plain=True)

@@ -11,27 +11,33 @@
 from __future__ import annotations
 
 import os
+import re
+from difflib import SequenceMatcher
+from html import escape
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
     QMessageBox,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel,
     CaptionLabel,
     CardWidget,
-    CheckBox,
+    PrimaryPushButton,
     PushButton,
-    ScrollArea,
     SimpleCardWidget,
     StrongBodyLabel,
     TableView,
+    TextEdit,
+    isDarkTheme,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -40,6 +46,8 @@ from qfluentwidgets import (
 from services import batch_edit_engine as engine
 from services import batch_edit_schemes as scheme_store
 from services import get_config_service, get_i18n_manager
+from ui.mangat_reader_controls import DARK_READER_BACKGROUND
+from ui.widgets.motion_widgets import SegmentedWidget, SwitchButton
 from services.batch_edit_service import (
     CHANNEL_APPLY,
     CHANNEL_RESTORE,
@@ -178,6 +186,10 @@ class BatchMatchTableModel(QAbstractTableModel):
     def clear_matches(self) -> None:
         self.set_matches([])
 
+    def selected_count(self) -> int:
+        count = len(self._checked_exceptions)
+        return len(self._matches) - count if self._checked_default else count
+
     def set_all_checked(self, checked: bool) -> None:
         checked = bool(checked)
         if checked == self._checked_default and not self._checked_exceptions:
@@ -210,12 +222,13 @@ class BatchEditPanel(CardWidget):
 
     data_changed = pyqtSignal()
     _AUTOSAVE_DELAY_MS = 600
+    _WORKSPACE_SIZES = (560, 940)
 
     COL_CHECK, COL_IMAGE, COL_REGION, COL_BEFORE, COL_AFTER, COL_SUMMARY = range(6)
 
     def __init__(self, t_func: Callable = None, parent=None):
         super().__init__(parent)
-        self._t = t_func or (lambda value, **kwargs: value)
+        self._t = t_func or (lambda value, **kwargs: value.format(**kwargs) if kwargs else value)
         self.config_service = get_config_service()
         self.i18n = get_i18n_manager()
 
@@ -224,10 +237,12 @@ class BatchEditPanel(CardWidget):
         self._loading = False
         self._json_by_file: dict[str, str] = {}
         self._matches: list = []
+        self._preview_complete = False
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
         self._pending_editor_reload: Optional[str] = None
         self._progress = None
+        self._compact = False
 
         self._service = BatchEditService(self)
         self._service.scan_ready.connect(
@@ -258,24 +273,43 @@ class BatchEditPanel(CardWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
+        root.addWidget(self._build_scheme_bar(self))
 
-        scroll = ScrollArea(self)
+        self.compact_tabs = SegmentedWidget(self)
+        self.compact_tabs.addItem("rules", self._t("Rule setup"))
+        self.compact_tabs.addItem("preview", self._t("Preview changes"))
+        self.compact_tabs.setCurrentItem("rules")
+        self.compact_tabs.currentItemChanged.connect(self._update_workspace_panes)
+        self.compact_tabs.hide()
+        root.addWidget(self.compact_tabs)
+
+        self.workspace = QSplitter(Qt.Orientation.Horizontal, self)
+        self.workspace.setChildrenCollapsible(False)
+        self.workspace.setHandleWidth(10)
+        self.workspace.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+
+        self.rules_scroll = scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(ScrollArea.Shape.NoFrame)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        content = QWidget()
+        self.rules_content = content = QWidget(objectName="batchRulesContent")
+        content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 8, 0)
         layout.setSpacing(10)
 
-        layout.addWidget(self._build_scheme_bar(content))
         layout.addWidget(self._build_conditions_card(content))
         layout.addWidget(self._build_actions_card(content))
-        layout.addWidget(self._build_preview_card(content), 1)
+        layout.addStretch()
 
         scroll.setWidget(content)
-        scroll.enableTransparentBackground()
-        root.addWidget(scroll, 1)
+        self.workspace.addWidget(scroll)
+        self.preview_card = self._build_preview_card(self.workspace)
+        self.workspace.addWidget(self.preview_card)
+        self.workspace.setStretchFactor(0, 1)
+        self.workspace.setStretchFactor(1, 2)
+        self.workspace.setSizes(self._WORKSPACE_SIZES)
+        root.addWidget(self.workspace, 1)
 
         status_card = SimpleCardWidget(self)
         status_layout = QHBoxLayout(status_card)
@@ -286,6 +320,60 @@ class BatchEditPanel(CardWidget):
         self.scope_label = CaptionLabel("")
         status_layout.addWidget(self.scope_label)
         root.addWidget(status_card)
+        self._resize_workspace_timer = QTimer(self)
+        self._resize_workspace_timer.setSingleShot(True)
+        self._resize_workspace_timer.timeout.connect(self._fit_workspace)
+        for pane in (self.rules_content, self.preview_card):
+            pane.installEventFilter(self)
+        self._apply_rules_background()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_workspace()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.LayoutRequest and watched in (
+            getattr(self, "rules_content", None), getattr(self, "preview_card", None),
+        ):
+            self._resize_workspace_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def _fit_workspace(self):
+        # Reserve the vertical gutter even when the list is short so expanding a
+        # rule never pushes the value or remove buttons beneath the scrollbar.
+        scrollbar_width = self.rules_scroll.verticalScrollBar().sizeHint().width()
+        rules_width = self.rules_content.minimumSizeHint().width() + scrollbar_width
+        preview_width = self.preview_card.minimumSizeHint().width()
+        compact = self.width() < rules_width + preview_width + self.workspace.handleWidth()
+        self.rules_scroll.setMinimumWidth(0 if compact else rules_width)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self._update_workspace_panes()
+        if not compact:
+            self.workspace.setSizes(self._WORKSPACE_SIZES)
+
+    def _update_workspace_panes(self, *_args):
+        self.compact_tabs.setVisible(self._compact)
+        route = self.compact_tabs.currentRouteKey()
+        self.workspace.widget(0).setVisible(not self._compact or route == "rules")
+        self.workspace.widget(1).setVisible(not self._compact or route == "preview")
+        self._update_comparison_view()
+
+    def _apply_rules_background(self):
+        dark = isDarkTheme()
+        track = DARK_READER_BACKGROUND if dark else "#edf0f4"
+        thumb = "#737980" if dark else "#a0a9b5"
+        self.rules_scroll.setStyleSheet(f"""
+            QScrollBar:vertical {{ width: 12px; background: {track}; }}
+            QScrollBar::handle:vertical {{ min-height: 24px; margin: 0 3px; border-radius: 3px; background: {thumb}; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+        """)
+        self.rules_content.setStyleSheet(
+            f"QWidget#batchRulesContent {{ background-color: {DARK_READER_BACKGROUND}; }}"
+            if dark else ""
+        )
 
     def _build_scheme_bar(self, parent: QWidget) -> QWidget:
         card = SimpleCardWidget(parent)
@@ -295,7 +383,9 @@ class BatchEditPanel(CardWidget):
 
         self.scheme_label = CaptionLabel(self._t("Scheme:"), card)
         self.scheme_combo = ComboBox(card)
-        self.scheme_combo.setMinimumWidth(200)
+        self.scheme_combo.setMinimumWidth(188)
+        self.scheme_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.scheme_combo.currentTextChanged.connect(self.scheme_combo.setToolTip)
         self.scheme_combo.currentIndexChanged.connect(self._on_scheme_selected)
         self.new_button = PushButton(self._t("New"), card, FIF.ADD)
         self.rename_button = PushButton(self._t("Rename"), card, FIF.EDIT)
@@ -307,12 +397,11 @@ class BatchEditPanel(CardWidget):
         self.delete_button.clicked.connect(self._on_delete_scheme)
 
         layout.addWidget(self.scheme_label)
-        layout.addWidget(self.scheme_combo)
+        layout.addWidget(self.scheme_combo, 1)
         layout.addWidget(self.new_button)
         layout.addWidget(self.rename_button)
         layout.addWidget(self.duplicate_button)
         layout.addWidget(self.delete_button)
-        layout.addStretch()
         return card
 
     def _build_conditions_card(self, parent: QWidget) -> QWidget:
@@ -337,7 +426,6 @@ class BatchEditPanel(CardWidget):
         header_layout.addWidget(self.conditions_title)
         header_layout.addWidget(self.logic_combo)
         header_layout.addStretch()
-        header_layout.addWidget(self.add_condition_button)
         layout.addWidget(header)
 
         self.conditions_hint = CaptionLabel(
@@ -351,6 +439,7 @@ class BatchEditPanel(CardWidget):
         self._conditions_layout.setContentsMargins(0, 0, 0, 0)
         self._conditions_layout.setSpacing(6)
         layout.addWidget(self._conditions_host)
+        layout.addWidget(self.add_condition_button, alignment=Qt.AlignmentFlag.AlignLeft)
         return card
 
     def _build_actions_card(self, parent: QWidget) -> QWidget:
@@ -368,6 +457,8 @@ class BatchEditPanel(CardWidget):
             ),
             card,
         )
+        self.actions_hint.setToolTip(self.actions_hint.text())
+        self.actions_hint.setText(self._t("Properties → Text replacement → Text styling"))
         self.actions_hint.setWordWrap(True)
         layout.addWidget(self.actions_hint)
 
@@ -390,36 +481,44 @@ class BatchEditPanel(CardWidget):
         card = SimpleCardWidget(parent)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setSpacing(7)
 
         header = QWidget(card)
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(8)
+        self.preview_title = StrongBodyLabel(self._t("Preview changes"), header)
         self.preview_button = PushButton(self._t("Preview matches"), header, FIF.SEARCH)
         self.preview_button.clicked.connect(self._on_preview)
         self.select_all_button = PushButton(self._t("Select All"), header, FIF.CHECKBOX)
         self.select_none_button = PushButton(self._t("Select None"), header)
         self.select_all_button.clicked.connect(lambda: self._set_all_checked(True))
         self.select_none_button.clicked.connect(lambda: self._set_all_checked(False))
-        self.match_summary = BodyLabel("", header)
-        self.backup_box = CheckBox(self._t("Back up each file before writing"), header)
-        self.backup_box.setChecked(True)
-        self.backup_box.setToolTip(self._t("Writes a .bak next to each modified JSON"))
+        header_layout.addWidget(self.preview_title, 1)
         header_layout.addWidget(self.preview_button)
-        header_layout.addWidget(self.select_all_button)
-        header_layout.addWidget(self.select_none_button)
-        header_layout.addWidget(self.match_summary, 1)
-        header_layout.addWidget(self.backup_box)
         layout.addWidget(header)
+
+        selection = QHBoxLayout()
+        self.match_summary = CaptionLabel()
+        self.match_summary.setWordWrap(True)
+        selection.addWidget(self.match_summary, 1)
+        self.compare_button = PushButton()
+        self.compare_button.setCheckable(True)
+        self.compare_button.toggled.connect(self._update_comparison_view)
+        self.compare_button.hide()
+        selection.addWidget(self.compare_button)
+        selection.addWidget(self.select_all_button)
+        selection.addWidget(self.select_none_button)
+        layout.addLayout(selection)
 
         self.table = TableView(card)
         self._table_model = BatchMatchTableModel(self._table_headers(), self.table)
         self.table.setModel(self._table_model)
+        self._table_model.dataChanged.connect(self._refresh_selection)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setMinimumHeight(220)
+        self.table.setMinimumHeight(84)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -440,10 +539,39 @@ class BatchEditPanel(CardWidget):
             self.COL_SUMMARY, QHeaderView.ResizeMode.Interactive
         )
         self.table.setColumnWidth(self.COL_CHECK, 40)
-        self.table.setColumnWidth(self.COL_IMAGE, 180)
-        self.table.setColumnWidth(self.COL_REGION, 70)
-        self.table.setColumnWidth(self.COL_SUMMARY, 140)
+        self.table.setColumnWidth(self.COL_IMAGE, 140)
+        self.table.setColumnWidth(self.COL_REGION, 58)
+        self.table.setColumnWidth(self.COL_SUMMARY, 195)
         layout.addWidget(self.table, 1)
+
+        self.comparison = QWidget(card)
+        comparison = QVBoxLayout(self.comparison)
+        comparison.setAlignment(Qt.AlignmentFlag.AlignTop)
+        comparison.setContentsMargins(0, 0, 0, 0)
+        comparison.setSpacing(5)
+        self.comparison_summary = StrongBodyLabel()
+        self.comparison_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.comparison_summary.setWordWrap(True)
+        comparison.addWidget(self.comparison_summary)
+        versions = QHBoxLayout()
+        self.comparison_titles = []
+        self.comparison_editors = []
+        for key in ("Before", "After"):
+            column = QVBoxLayout()
+            title = CaptionLabel(self._t(key))
+            editor = TextEdit()
+            editor.setReadOnly(True)
+            editor.setAccessibleName(title.text())
+            editor.setFixedHeight(58)
+            column.addWidget(title)
+            column.addWidget(editor)
+            versions.addLayout(column, 1)
+            self.comparison_titles.append(title)
+            self.comparison_editors.append(editor)
+        comparison.addLayout(versions)
+        layout.addWidget(self.comparison)
+        self.comparison.hide()
+        self.table.selectionModel().currentChanged.connect(self._refresh_comparison)
 
         footer = QWidget(card)
         footer_layout = QHBoxLayout(footer)
@@ -457,10 +585,14 @@ class BatchEditPanel(CardWidget):
         self.restore_button.clicked.connect(self._on_restore)
         footer_layout.addWidget(self.restore_button)
         footer_layout.addStretch()
-        self.apply_button = PushButton(self._t("Apply to selected"), footer, FIF.ACCEPT)
+        self.backup_box = SwitchButton(self._t("Back up before writing"), card)
+        self.backup_box.setChecked(True)
+        self.backup_box.setToolTip(self._t("Writes a .bak next to each modified JSON"))
+        self.apply_button = PrimaryPushButton(self._t("Apply to selected"), footer, FIF.ACCEPT)
         self.apply_button.setEnabled(False)
         self.apply_button.clicked.connect(self._on_apply)
         footer_layout.addWidget(self.apply_button)
+        layout.addWidget(self.backup_box, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addWidget(footer)
         return card
 
@@ -513,12 +645,17 @@ class BatchEditPanel(CardWidget):
             self._schemes = [scheme_store.new_scheme(self._t("New scheme"))]
         self._refresh_scheme_combo(0)
 
+    def _scheme_display_name(self, name: str) -> str:
+        if name == scheme_store.DEFAULT_SCHEME_NAME:
+            return self._t(scheme_store.DEFAULT_SCHEME_NAME)
+        return name
+
     def _refresh_scheme_combo(self, index: int) -> None:
         self._loading = True
         try:
             self.scheme_combo.clear()
             for scheme in self._schemes:
-                self.scheme_combo.addItem(scheme["name"])
+                self.scheme_combo.addItem(self._scheme_display_name(scheme["name"]))
             index = max(0, min(index, len(self._schemes) - 1))
             self.scheme_combo.setCurrentIndex(index)
         finally:
@@ -620,7 +757,7 @@ class BatchEditPanel(CardWidget):
             return
         self._save_current_scheme()
         source = self._schemes[self._current_index]
-        name = self._ask_name(self._t("Duplicate"), f"{source['name']} 2")
+        name = self._ask_name(self._t("Duplicate"), f"{self._scheme_display_name(source['name'])} 2")
         if not name:
             return
         clone = scheme_store.normalize_scheme({**source, "name": name})
@@ -633,10 +770,9 @@ class BatchEditPanel(CardWidget):
     def _on_rename_scheme(self) -> None:
         if not (0 <= self._current_index < len(self._schemes)):
             return
-        name = self._ask_name(
-            self._t("Rename"), self._schemes[self._current_index]["name"]
-        )
-        if not name:
+        display_name = self._scheme_display_name(self._schemes[self._current_index]["name"])
+        name = self._ask_name(self._t("Rename"), display_name)
+        if not name or name == display_name:
             return
         self._schemes[self._current_index]["name"] = name
         self._refresh_scheme_combo(self._current_index)
@@ -645,7 +781,7 @@ class BatchEditPanel(CardWidget):
     def _on_delete_scheme(self) -> None:
         if not (0 <= self._current_index < len(self._schemes)):
             return
-        name = self._schemes[self._current_index]["name"]
+        name = self._scheme_display_name(self._schemes[self._current_index]["name"])
         if (
             themed_question(
                 self,
@@ -719,9 +855,55 @@ class BatchEditPanel(CardWidget):
 
     def _clear_matches(self) -> None:
         self._matches = []
+        self._preview_complete = False
         self._table_model.clear_matches()
-        self.match_summary.setText("")
-        self.apply_button.setEnabled(False)
+        self._refresh_selection()
+        self._refresh_comparison(QModelIndex())
+
+    def _refresh_selection(self, *_args) -> None:
+        total = self._table_model.rowCount()
+        selected = self._table_model.selected_count()
+        if total:
+            summary = self._t("Selected {selected} of {total} regions", selected=selected, total=total)
+        elif self._preview_complete:
+            summary = self._t("No regions matched the current rules.")
+        else:
+            summary = self._t("Run a preview to review the affected regions.")
+        self.match_summary.setText(summary)
+        self.apply_button.setText(
+            self._t("Apply to {count} regions", count=selected) if selected else self._t("Apply to selected")
+        )
+        self.apply_button.setEnabled(bool(selected))
+        self.select_all_button.setEnabled(selected < total)
+        self.select_none_button.setEnabled(bool(selected))
+
+    def _refresh_comparison(self, current: QModelIndex, *_args) -> None:
+        if not current.isValid() or not 0 <= current.row() < len(self._matches):
+            self.compare_button.setChecked(False)
+            self._update_comparison_view()
+            return
+        item = self._matches[current.row()]
+        self.comparison_summary.setText(f"{item.image_name} · {self._t('Region')} {item.region_index} · {item.summary}")
+        before, after = (re.findall(r"\w+|\s+|[^\w\s]", value) for value in (item.before_text, item.after_text))
+        replacements = [[], []]
+        colors = ("#66343b", "#275641") if isDarkTheme() else ("#ffdde0", "#d1f5df")
+        for tag, a, b, c, d in SequenceMatcher(None, before, after).get_opcodes():
+            for chunks, words, color in zip(replacements, (before[a:b], after[c:d]), colors):
+                value = escape("".join(words))
+                if value and tag != "equal":
+                    value = f'<span style="background-color:{color}; font-weight:600">{value}</span>'
+                chunks.append(value)
+        for editor, chunks in zip(self.comparison_editors, replacements):
+            editor.setHtml('<p style="white-space:pre-wrap">' + "".join(chunks) + '</p>')
+        self._update_comparison_view()
+
+    def _update_comparison_view(self, *_args):
+        valid_row = 0 <= self.table.currentIndex().row() < len(self._matches)
+        comparing = self._compact and valid_row and self.compare_button.isChecked()
+        self.compare_button.setVisible(self._compact and valid_row)
+        self.compare_button.setText(self._t("Back to results" if comparing else "Compare selected region"))
+        self.table.setVisible(not comparing)
+        self.comparison.setVisible(valid_row and (not self._compact or comparing))
 
     def _on_preview(self) -> None:
         json_paths = self._json_paths()
@@ -754,18 +936,16 @@ class BatchEditPanel(CardWidget):
 
     def _on_scan_ready(self, _generation: int, result) -> None:
         self._close_progress()
+        self._preview_complete = True
         self._matches = (
             result.matches if isinstance(result.matches, list) else list(result.matches)
         )
         self._table_model.set_matches(self._matches)
-        self.match_summary.setText(
-            self._t(
-                "{regions} regions in {files} files",
-                regions=len(self._matches),
-                files=result.file_count,
-            )
-        )
-        self.apply_button.setEnabled(bool(self._matches))
+        self._refresh_selection()
+        if self._matches:
+            self.table.setCurrentIndex(self._table_model.index(0, self.COL_BEFORE))
+        else:
+            self._refresh_comparison(QModelIndex())
         detail = self._t(
             "Scanned {regions} regions in {files} files",
             regions=result.scanned_regions,
@@ -1008,6 +1188,10 @@ class BatchEditPanel(CardWidget):
 
     def refresh_ui_texts(self) -> None:
         self.scheme_label.setText(self._t("Scheme:"))
+        self.compact_tabs.setItemText("rules", self._t("Rule setup"))
+        self.compact_tabs.setItemText("preview", self._t("Preview changes"))
+        for index, scheme in enumerate(self._schemes):
+            self.scheme_combo.setItemText(index, self._scheme_display_name(scheme["name"]))
         self.new_button.setText(self._t("New"))
         self.rename_button.setText(self._t("Rename"))
         self.duplicate_button.setText(self._t("Duplicate"))
@@ -1020,19 +1204,25 @@ class BatchEditPanel(CardWidget):
             self._t("No conditions means every region in scope is selected.")
         )
         self.actions_title.setText(self._t("Batch actions"))
-        self.actions_hint.setText(
+        self.actions_hint.setToolTip(
             self._t(
                 "Applied in a fixed order: properties, then text replacement, then rich text. "
                 "Changing the text clears styling on the changed range, so styling must come last. "
                 "Within a block, entries run top to bottom."
             )
         )
+        self.actions_hint.setText(self._t("Properties → Text replacement → Text styling"))
         self.preview_button.setText(self._t("Preview matches"))
+        self.preview_title.setText(self._t("Preview changes"))
         self.select_all_button.setText(self._t("Select All"))
         self.select_none_button.setText(self._t("Select None"))
-        self.backup_box.setText(self._t("Back up each file before writing"))
+        self.backup_box.setLabel(self._t("Back up before writing"))
         self.backup_box.setToolTip(self._t("Writes a .bak next to each modified JSON"))
-        self.apply_button.setText(self._t("Apply to selected"))
+        self._refresh_selection()
+        for key, title, editor in zip(("Before", "After"), self.comparison_titles, self.comparison_editors):
+            title.setText(self._t(key))
+            editor.setAccessibleName(title.text())
+        self._refresh_comparison(self.table.currentIndex())
         self.restore_button.setText(self._t("Restore from backup"))
         self.restore_button.setToolTip(
             self._t("Roll every file in scope back to its .bak, then delete the .bak")
@@ -1051,8 +1241,10 @@ class BatchEditPanel(CardWidget):
     def apply_theme(self) -> None:
         from ui.widgets.color_picker import ColorPickerWidget
 
+        self._apply_rules_background()
         for picker in self.findChildren(ColorPickerWidget):
             picker.refresh_theme()
+        self._refresh_comparison(self.table.currentIndex())
         self.update()
 
     def shutdown(self) -> None:

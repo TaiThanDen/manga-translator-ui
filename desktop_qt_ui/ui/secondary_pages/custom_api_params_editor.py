@@ -20,12 +20,12 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     ScrollArea,
-    SegmentedWidget,
     SimpleCardWidget,
     TitleLabel,
 )
 from qfluentwidgets import FluentIcon as FIF
 
+from ui.widgets.motion_widgets import SegmentedWidget
 from ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
 from ui.theme import (

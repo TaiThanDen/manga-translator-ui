@@ -2,6 +2,7 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from .api_connections import desktop_translation_candidates
 from .api_key_rotation import (
     APIEndpoint,
     get_indexed_env_key,
@@ -141,6 +142,12 @@ def resolve_runtime_api_config(
             candidates=candidates,
             strategy="failover",
         )
+
+    if feature == "translator" and provider == "openai":
+        pool = desktop_translation_candidates(config)
+        if pool:
+            first = pool[0]
+            return RuntimeAPIConfig(first.api_key, first.base_url, first.model_name, pool)
 
     strategy_key = get_strategy_env_key(api_key_env)
     strategy = normalize_rotation_strategy(os.getenv(strategy_key) if strategy_key else None)

@@ -16,6 +16,7 @@ from desktop_qt_ui import mangat_store as store
 class MemoryTest(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"MANGAT_LIBRARY_SETTINGS_DIR": str(self.temp / "settings")}))
         self.enterContext(patch.object(store, "ROOT", self.temp))
 
     def seed(self):

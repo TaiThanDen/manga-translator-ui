@@ -5,17 +5,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar
+from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar, StrongBodyLabel
 
 from services import get_config_service, get_i18n_manager
-from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
+from services.update_service import UpdateChecker, UpdateInfo
 from ui.main_page import dynamic_settings as main_view_dynamic
 from ui.main_page import env_management as main_view_env
 from ui.main_page import layout as layout_parts
 from ui.main_page import runtime as main_view_runtime
 from ui.main_page.pages.about_page import (
-    _on_about_branch_changed,
-    _on_about_mirror_changed,
     _on_about_system_proxy_changed,
     _open_about_directory,
     _open_about_url,
@@ -70,8 +68,6 @@ class MainView(QObject):
     _show_update_dialog = show_update_dialog
     _open_about_directory = _open_about_directory
     _open_about_url = _open_about_url
-    _on_about_mirror_changed = _on_about_mirror_changed
-    _on_about_branch_changed = _on_about_branch_changed
     _on_about_system_proxy_changed = _on_about_system_proxy_changed
     _create_env_page = create_env_page
     _create_prompt_page = create_prompt_page
@@ -118,6 +114,9 @@ class MainView(QObject):
     set_stopping_state = main_view_runtime.set_stopping_state
     _sync_workflow_mode_from_config = main_view_runtime.sync_workflow_mode_from_config
     _on_workflow_mode_changed = main_view_runtime.on_workflow_mode_changed
+    _sync_translation_target = main_view_runtime.sync_translation_target
+    _refresh_translation_target_choices = main_view_runtime.refresh_translation_target_choices
+    _on_translation_target_changed = main_view_runtime.on_translation_target_changed
     _update_workflow_mode_description = main_view_runtime.update_workflow_mode_description
     update_start_button_text = main_view_runtime.update_start_button_text
 
@@ -138,7 +137,6 @@ class MainView(QObject):
         self._active_api_tasks = {}
         self._update_check_in_progress = False
         self._latest_update_info: UpdateInfo | None = None
-        self._update_branch = "main"
         self.update_checker = UpdateChecker(self)
         self.update_checker.check_finished.connect(self._on_update_check_finished)
         self.update_checker.check_failed.connect(self._on_update_check_failed)
@@ -164,12 +162,14 @@ class MainView(QObject):
             "rich_text_rules": self.rich_text_rules_page,
             "batch_edit": self.batch_edit_page,
         }
+        self._apply_workspace_backgrounds()
         # 不在这里调用 _create_dynamic_settings，等待 app_logic.initialize 发送 config_loaded 信号
         # self._create_dynamic_settings()  # 删除这行，避免重复创建
 
         # Connect signals for button state management
         self.controller.state_manager.is_translating_changed.connect(self.on_translation_state_changed, type=Qt.ConnectionType.QueuedConnection)
         self.controller.state_manager.current_config_changed.connect(self.update_start_button_text)
+        self.config_service.config_changed.connect(self._sync_translation_target)
         QTimer.singleShot(100, self.update_start_button_text) # Set initial text
         QTimer.singleShot(100, self._sync_workflow_mode_from_config) # Sync workflow mode dropdown
         QTimer.singleShot(5000, self._maybe_auto_check_updates)
@@ -194,12 +194,15 @@ class MainView(QObject):
 
         self.progress_info_label = BodyLabel("")
         self.progress_info_label.setWordWrap(True)
-        progress_header_layout.addWidget(self.progress_info_label, 1)
+        self.progress_info_label.hide()
 
         self.progress_count_label = CaptionLabel("0/0 (0%)")
+        self.translation_progress_title = StrongBodyLabel(self._t("Task Progress"))
+        progress_header_layout.addWidget(self.translation_progress_title, 1)
         self.progress_count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         progress_header_layout.addWidget(self.progress_count_label)
         progress_layout.addWidget(progress_header)
+        progress_layout.addWidget(self.progress_info_label)
 
         self.progress_bar = ProgressBar()
         self.progress_bar.setMinimum(0)
@@ -207,7 +210,7 @@ class MainView(QObject):
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedHeight(6)
         progress_layout.addWidget(self.progress_bar)
-        layout.addWidget(progress_card, 0)
+        self.translation_sidebar_layout.insertWidget(1, progress_card)
         return interface
     
     def _t(self, key: str, **kwargs) -> str:
@@ -218,16 +221,15 @@ class MainView(QObject):
 
     def _maybe_auto_check_updates(self):
         if bool(self.config_service.get_config().app.auto_check_updates):
-            self.check_for_updates(auto=True)
+            self.check_for_updates()
 
-    def check_for_updates(self, auto: bool = False):
+    def check_for_updates(self):
         if self._update_check_in_progress:
             return
         self._update_check_in_progress = True
-        self._update_check_auto = bool(auto)
         self._set_about_update_status("Checking for Updates Status")
         self._refresh_about_page_texts()
-        self.update_checker.check(self.app_version, branch=self._update_branch)
+        self.update_checker.check(self.app_version)
 
     def _on_update_checking_changed(self, checking: bool):
         self._update_check_in_progress = bool(checking)
@@ -237,22 +239,15 @@ class MainView(QObject):
 
     def _on_update_check_finished(self, info: UpdateInfo):
         self._latest_update_info = info
+        if hasattr(self, "about_open_release_button"):
+            self.about_open_release_button.setVisible(info.is_update_available)
         if info.is_update_available:
-            if info.commits_behind > 0:
-                self._set_about_update_status(
-                    "Commit Update Available Status", count=info.commits_behind
-                )
-            else:
-                self._set_about_update_status(
-                    "Update Available Status", version=info.latest_version
-                )
-            if hasattr(self, "about_open_release_button"):
-                self.about_open_release_button.setVisible(True)
+            self._set_about_update_status("Update Available Status", version=info.latest_version)
             self._show_update_dialog(info)
+        elif info.latest_version:
+            self._set_about_update_status("Already Latest Version", version=info.current_version)
         else:
-            self._set_about_update_status(
-                "Already Latest Version", version=info.current_version
-            )
+            self._set_about_update_status("No Published Release")
 
     def _on_update_check_failed(self, message: str):
         self._set_about_update_status("Update Check Failed", error=message)
@@ -260,18 +255,6 @@ class MainView(QObject):
     def open_latest_release(self):
         if self._latest_update_info:
             QDesktopServices.openUrl(QUrl(self._latest_update_info.release_url))
-
-    def start_update_maintenance(self) -> bool:
-        """Launch the existing packaging/launch.py maintenance workflow."""
-        started = launch_update_maintenance(self._update_branch)
-        if started:
-            self._set_about_update_status("Update Process Started")
-            parent = self._dialog_parent()
-            if parent is not None:
-                QTimer.singleShot(300, parent.close)
-        else:
-            self._set_about_update_status("Update Process Failed")
-        return started
 
     def _dialog_parent(self) -> QWidget | None:
         """返回可用作对话框/控件父级的 QWidget。
@@ -284,6 +267,7 @@ class MainView(QObject):
 
     def apply_fluent_theme(self, theme: str | None = None):
         del theme
+        self._apply_workspace_backgrounds()
         if hasattr(self, "prompt_preview_panel") and self.prompt_preview_panel:
             self.prompt_preview_panel.apply_theme()
         if hasattr(self, "replacements_editor_panel") and self.replacements_editor_panel:
@@ -297,31 +281,20 @@ class MainView(QObject):
         self.file_list.refresh_empty_state_text()
         self.progress_bar.update()
 
+    def _apply_workspace_backgrounds(self):
+        from ui.theme import apply_charcoal_workspace
+
+        for key in ("translation", "prompts", "replacements", "rich_text_rules", "batch_edit", "about"):
+            if key in self.page_widgets:
+                apply_charcoal_workspace(self.page_widgets[key])
+
     @pyqtSlot(dict)
     def set_parameters(self, config: dict):
         main_view_dynamic.set_parameters(self, config)
 
-    def _show_setting_description(self, key: str, name: str, description: str):
-        """更新右侧描述面板"""
-        if hasattr(self, 'settings_desc_name'):
-            self.settings_desc_name.setText(name)
-        if hasattr(self, 'settings_desc_key'):
-            self.settings_desc_key.setText(self._t("Settings Desc Key", config_key=key))
-        if hasattr(self, 'settings_desc_text'):
-            self.settings_desc_text.setText(description or self._t("Settings Desc No Description"))
-
     def refresh_tab_titles(self):
-        """刷新标签页标题（用于语言切换）。"""
-        tab_title_by_route = getattr(self, "settings_tab_title_key_by_route", None)
-        if tab_title_by_route:
-            for route_key, title_key in tab_title_by_route.items():
-                self.settings_tabs.setItemText(route_key, self._t(title_key))
-            return
-
-        tab_titles = ["Application Settings", "Basic Settings", "Advanced Settings", "Options"]
-        routes = getattr(self, "settings_tab_routes", [])
-        for route_key, title_key in zip(routes, tab_titles):
-            self.settings_tabs.setItemText(route_key, self._t(title_key))
+        if hasattr(self, "settings_page"):
+            self.settings_page.refresh_texts()
 
 
     def _translated_setting_label(self, full_key: str) -> str:
@@ -354,6 +327,10 @@ class MainView(QObject):
                 continue
             for index in range(layout.count()):
                 widget = layout.itemAt(index).widget()
+                if widget is not None:
+                    heading = widget.findChild(StrongBodyLabel, "settingsGroupTitle")
+                    if heading is not None:
+                        heading.setText(self._t(heading.property("settingsTitleKey")))
                 full_key = getattr(widget, "_full_key", None)
                 if not full_key or not hasattr(widget, "setText"):
                     continue
@@ -367,14 +344,9 @@ class MainView(QObject):
                         if hasattr(child, "setText"):
                             child.setText(self._t("Edit"))
 
-        highlighted_rows = list(getattr(self, "_highlighted_rows", []))
-        if highlighted_rows:
-            row = highlighted_rows[-1]
-            if hasattr(row, "_activate"):
-                try:
-                    row._activate()
-                except RuntimeError:
-                    pass
+        selected_row = self.settings_page.selected_setting
+        if selected_row is not None:
+            selected_row._activate()
 
     def refresh_ui_texts(self):
         """刷新所有UI文本（用于语言切换）。"""
@@ -409,10 +381,9 @@ class MainView(QObject):
         if hasattr(self, "open_button"):
             self.open_button.setText(self._t("Open"))
 
-        if hasattr(self, "workflow_mode_hint_label"):
-            self.workflow_mode_hint_label.setText(
-                self._t("Choose translation workflow mode before starting the task.")
-            )
+        if hasattr(self, "translation_files_title"):
+            self.translation_files_title.setText(self._t("Input Files"))
+            self.translation_progress_title.setText(self._t("Task Progress"))
         if hasattr(self, "workflow_mode_label"):
             self.workflow_mode_label.setText(self._t("Translation Workflow Mode:"))
         current_index = 0
@@ -422,42 +393,16 @@ class MainView(QObject):
             try:
                 self.workflow_mode_combo.clear()
                 self.workflow_mode_combo.addItems(
-                    [
-                        self._t("Normal Translation"),
-                        self._t("Export Translation"),
-                        self._t("Export Original Text"),
-                        self._t("Translate JSON Only"),
-                        self._t("Import Translation and Render"),
-                        self._t("Colorize Only"),
-                        self._t("Upscale Only"),
-                        self._t("Inpaint Only"),
-                        self._t("Replace Translation"),
-                    ]
+                    [self._t(key) for _, key in main_view_runtime.WORKFLOW_MODES]
                 )
                 self.workflow_mode_combo.setCurrentIndex(current_index)
             finally:
                 self.workflow_mode_combo.blockSignals(False)
         self._update_workflow_mode_description(current_index)
+        self._refresh_translation_target_choices()
 
         self.update_start_button_text()
 
-        if hasattr(self, "export_config_button"):
-            self.export_config_button.setText(self._t("Export Config"))
-        if hasattr(self, "import_config_button"):
-            self.import_config_button.setText(self._t("Import Config"))
-
-        if hasattr(self, "settings_page_title"):
-            self.settings_page_title.setText(self._t("Settings Page Title"))
-        if hasattr(self, "settings_page_subtitle"):
-            self.settings_page_subtitle.setText(self._t("Settings Page Subtitle"))
-        if hasattr(self, "settings_desc_header_label"):
-            self.settings_desc_header_label.setText(self._t("Settings Desc Header"))
-        if hasattr(self, "settings_desc_name"):
-            self.settings_desc_name.setText("")
-        if hasattr(self, "settings_desc_key"):
-            self.settings_desc_key.setText("")
-        if hasattr(self, "settings_desc_text"):
-            self.settings_desc_text.setText(self._t("Settings Desc Placeholder"))
         self._refresh_dynamic_setting_texts()
 
         if hasattr(self, "env_page_title_label"):
@@ -466,6 +411,8 @@ class MainView(QObject):
             self.env_tab_widget.setAccessibleName(self._t("API Connections"))
             for index, title_key in enumerate(self.env_tab_title_keys):
                 self.env_tab_widget.setTabText(index, self._t(title_key))
+            self.api_connections_page.refresh_texts()
+            self.embedding_connections_page.refresh_texts()
         if hasattr(self, "_refresh_api_feature_selectors"):
             self._refresh_api_feature_selectors()
 
@@ -485,7 +432,12 @@ class MainView(QObject):
         if hasattr(self, "prompt_open_dir_button"):
             self.prompt_open_dir_button.setText(self._t("Open Directory"))
         if hasattr(self, "prompt_apply_button"):
-            self.prompt_apply_button.setText(self._t("Apply Selected Prompt"))
+            self.prompt_apply_button.setText(self._t("Apply"))
+        if hasattr(self, "prompt_menu_button"):
+            self.prompt_menu_button.setAccessibleName(self._t("Prompt Actions"))
+            self.prompt_menu_button.setToolTip(self._t("Prompt Actions"))
+            self._prompt_manager_signature = None
+            self._refresh_prompt_manager()
         if hasattr(self, "prompt_new_button"):
             self.prompt_new_button.setText(self._t("New"))
         if hasattr(self, "prompt_copy_button"):
@@ -494,6 +446,9 @@ class MainView(QObject):
             self.prompt_rename_button.setText(self._t("Rename"))
         if hasattr(self, "prompt_delete_button"):
             self.prompt_delete_button.setText(self._t("Delete"))
+        if hasattr(self, "_prompt_status_message"):
+            key, values = self._prompt_status_message
+            layout_parts._set_prompt_status(self, key, **values)
         if hasattr(self, "prompt_preview_panel") and hasattr(self.prompt_preview_panel, "refresh_ui_texts"):
             self.prompt_preview_panel.refresh_ui_texts()
 
@@ -508,10 +463,8 @@ class MainView(QObject):
 
         if hasattr(self, "rich_text_rules_page_title_label"):
             self.rich_text_rules_page_title_label.setText(self._t("Rich Text Rules"))
-        if hasattr(self, "rich_text_rules_page_subtitle_label"):
-            self.rich_text_rules_page_subtitle_label.setText(
-                self._t("Automatically style text matched after replacement rules are applied")
-            )
+        if hasattr(self, "refresh_rich_text_rules_page_texts"):
+            self.refresh_rich_text_rules_page_texts()
         if hasattr(self, "rich_text_rules_editor_panel"):
             self.rich_text_rules_editor_panel.refresh_ui_texts()
 

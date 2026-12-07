@@ -5,6 +5,7 @@ from difflib import SequenceMatcher
 import cv2
 import numpy as np
 
+from .lettering_weight import dark_lettering_appearance
 from .utils import Quadrilateral
 
 
@@ -36,6 +37,200 @@ class ReaderBalloons:
         x, y, w, h, _ = self.stats[label]
         sl = np.s_[y:y + h, x:x + w]
         return (x, y), sl, self.labels[sl] == label
+
+
+READER_ART_LETTERING_COLOR = (67, 67, 67)
+READER_ART_OUTLINE_COLOR = (255, 255, 255)
+READER_ART_OUTLINE_WIDTH = .15
+
+READER_LETTERING_STYLES = {
+    "white_outline": (READER_ART_LETTERING_COLOR, READER_ART_OUTLINE_COLOR, READER_ART_OUTLINE_WIDTH),
+    "soft_outline": ((82, 82, 82), (255, 255, 255), .10),
+    "strong_outline": ((37, 37, 37), (255, 255, 255), .19),
+    "gray_plain": ((105, 105, 105), (255, 255, 255), 0.),
+    "black_plain": ((20, 20, 20), (255, 255, 255), 0.),
+    "white_ink": ((252, 252, 252), (19, 19, 19), .13),
+    "black_white_outline": ((24, 24, 24), (255, 255, 255), .14),
+    "white_plain": ((252, 252, 252), (19, 19, 19), 0.),
+    "source_color": (None, (255, 255, 255), .12),
+    "black_bold": ((20, 20, 20), (255, 255, 255), 0.),
+    "black_bold_italic": ((20, 20, 20), (255, 255, 255), 0.),
+    "black_italic": ((20, 20, 20), (255, 255, 255), 0.),
+}
+
+
+def gray_lettering_has_white_outline(source, cleaned, lines, foreground):
+    """Find bright source pixels removed next to gray ink during cleanup."""
+    darkest, lightest = min(foreground), max(foreground)
+    if not 95 <= darkest <= lightest <= 170 or lightest - darkest >= 10 or not len(lines):
+        return False
+
+    polygons = np.rint(lines).astype(np.int32).reshape(-1, 4, 2)
+    x, y, w, h = cv2.boundingRect(polygons.reshape(-1, 2))
+    left, top = max(0, x - 6), max(0, y - 6)
+    patch = np.s_[top:y + h + 6, left:x + w + 6]
+    original = source[patch]
+    background = cleaned[patch]
+    if not original.size:
+        return False
+
+    mask = np.zeros(original.shape[:2], np.uint8)
+    cv2.fillPoly(mask, polygons - (left, top), 1)
+    near_lines = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    original_gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    background_gray = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    ink = (
+        near_lines & (abs(original_gray - np.mean(foreground)) < 32)
+        & (background_gray - original_gray > 25)
+    )
+    ink_count = np.count_nonzero(ink)
+    if ink_count < 24:
+        return False
+    near_ink = cv2.dilate(ink.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    outline = near_lines & near_ink & (original_gray >= 237) & (original_gray - background_gray >= 19)
+    return np.count_nonzero(outline) >= max(24, .35 * ink_count)
+
+
+def gray_lettering_needs_no_outline(source, cleaned, lines, foreground):
+    """Confirm mid-gray source ink on light paper before dropping a dark halo."""
+    darkest, lightest = min(foreground), max(foreground)
+    if darkest < 115 or lightest > 155 or lightest - darkest >= 10 or not len(lines):
+        return False
+
+    polygons = np.rint(lines).astype(np.int32).reshape(-1, 4, 2)
+    x, y, w, h = cv2.boundingRect(polygons.reshape(-1, 2))
+    left, top = max(0, x - 2), max(0, y - 2)
+    right, bottom = min(source.shape[1], x + w + 2), min(source.shape[0], y + h + 2)
+    if left >= right or top >= bottom:
+        return False
+
+    patch = np.s_[top:bottom, left:right]
+    mask = np.zeros((bottom - top, right - left), np.uint8)
+    cv2.fillPoly(mask, polygons - (left, top), 1)
+    if np.count_nonzero(mask) < 50:
+        return False
+
+    line_pixels = source[patch][mask > 0].min(axis=1)
+    nearby = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    source_pixels = source[patch][nearby].min(axis=1)
+    paper_pixels = cleaned[patch][nearby].min(axis=1)
+    low, high = np.percentile(paper_pixels, (5, 95))
+    ink = source_pixels[source_pixels <= lightest + 20]
+    return (
+        low >= lightest + 90 and high - low <= 12
+        and np.percentile(line_pixels, 5) <= lightest + 20
+        and np.count_nonzero(ink < darkest - 12) < .025 * len(ink)
+    )
+
+
+def _extended_lettering_sample(source, cleaned, lines, foreground):
+    """Confirm strong source ink and its edge against the actual cleaned area."""
+    darkest, lightest = min(foreground), max(foreground)
+    colored = lightest - darkest >= 28
+    dark = lightest <= 80
+    light = darkest >= 185
+    if not (colored or dark or light) or not len(lines):
+        return None
+
+    polygons = np.rint(lines).astype(np.int32).reshape(-1, 4, 2)
+    x, y, w, h = cv2.boundingRect(polygons.reshape(-1, 2))
+    left, top = max(0, x - 6), max(0, y - 6)
+    patch = np.s_[top:y + h + 6, left:x + w + 6]
+    original, background = source[patch], cleaned[patch]
+    if not original.size:
+        return None
+    mask = np.zeros(original.shape[:2], np.uint8)
+    cv2.fillPoly(mask, polygons - (left, top), 1)
+    inside = mask > 0
+    area = np.count_nonzero(inside)
+    if area < 50:
+        return None
+    if colored:
+        rgb = original.astype(np.int16)
+        ink = (np.ptp(rgb, axis=2) >= 28) & (abs(rgb - foreground).max(axis=2) <= 34)
+        removed = (abs(rgb - background).max(axis=2) >= 42) & inside
+        return "colored_ink" if np.count_nonzero(ink & removed) >= max(30, .055 * area) else None
+
+    original_gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    background_gray = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    change = original_gray - background_gray
+    if light:
+        ink = inside & (original_gray >= 232) & (change >= 38)
+        opposite_edge = (original_gray <= 112) & (change <= -20)
+    else:
+        ink = inside & (original_gray <= 80) & (change <= -32)
+        opposite_edge = (original_gray >= 235) & (change >= 20)
+    count = np.count_nonzero(ink)
+    if count < max(32, .055 * area):
+        return None
+    edge_near_ink = cv2.dilate(ink.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    edge_count = np.count_nonzero(opposite_edge & edge_near_ink)
+    background_values = background_gray[inside]
+    if light and edge_count < max(16, .08 * count) and np.percentile(background_values, 90) <= 155:
+        return "plain_white"
+    if dark and edge_count >= max(28, .70 * count) and np.median(background_values) <= 230:
+        return "outlined_black"
+    if dark and np.percentile(background_values, 10) >= 225:
+        styles = []
+        for polygon in polygons:
+            x, y, w, h = cv2.boundingRect(polygon - (left, top))
+            if x < 0 or y < 0 or h < 12 or w < 2.8 * h:
+                continue
+            result = dark_lettering_appearance(ink[y:y + h, x:x + w], h)
+            if result:
+                styles.append(result[0])
+        if styles and len(styles) >= len(polygons) / 2:
+            if styles.count("bold_italic") >= len(styles) * .75:
+                return "bold_italic"
+            if styles.count("plain_italic") >= len(styles) * .75:
+                return "plain_italic"
+            if styles.count("plain_black") == len(polygons) and edge_count < max(16, .08 * count):
+                # Every source row must look like ordinary upright lettering.
+                # Missing or mixed rows are too ambiguous for this broad rule.
+                return "plain_black"
+            if styles.count("bold") + styles.count("bold_italic") >= len(polygons) / 2:
+                return "bold"
+    return None
+
+
+def reader_lettering_sample(source, cleaned, lines, foreground, *, extended=True):
+    """Classify visible source lettering with enough evidence to reuse a correction."""
+    if gray_lettering_needs_no_outline(source, cleaned, lines, foreground):
+        return "plain_gray"
+    if gray_lettering_has_white_outline(source, cleaned, lines, foreground):
+        return "outlined_gray"
+    return _extended_lettering_sample(source, cleaned, lines, foreground) if extended else None
+
+
+def set_reader_lettering_style(region, style, *, source_ink=None):
+    foreground, outline, width = READER_LETTERING_STYLES[style]
+    if foreground is None:
+        foreground = tuple(map(int, region.fg_colors if source_ink is None else source_ink))
+        luminance = sum(channel * weight for channel, weight in zip(foreground, (.299, .587, .114)))
+        outline = (19, 19, 19) if luminance >= 155 else (255, 255, 255)
+    region.fg_colors, region.bg_colors, region.default_stroke_width = foreground, outline, width
+    region.adjust_bg_color = False
+    if style in ("black_bold", "black_bold_italic", "black_italic"):
+        _set_lettering_emphasis(region, bold=style != "black_italic", italic=style != "black_bold")
+
+
+def _set_lettering_emphasis(region, *, bold, italic):
+    from .rendering.rich_text import (
+        RubyRun, TcyRun, ensure_rich_text_document, legacy_line_breaks_to_document,
+    )
+
+    document = (ensure_rich_text_document(region.translation_rich) if region.translation_rich
+                else legacy_line_breaks_to_document(region.translation))
+    for paragraph in document.blocks:
+        for run in paragraph.inlines:
+            text_runs = run.base if isinstance(run, RubyRun) else (
+                run.content if isinstance(run, TcyRun) else [run]
+            )
+            for text_run in text_runs:
+                text_run.style.bold = bold
+                if italic and not text_run.style.italic:
+                    text_run.style.italic = 12
+    region.set_translation_rich(document)
 
 
 def group_dialogue_lines(lines, balloons):

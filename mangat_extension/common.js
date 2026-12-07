@@ -4,9 +4,10 @@ const MT = (() => {
   const HOST = 'com.mangat.library';
   const HEX = '[0-9a-f]';
   const UUID = HEX + '{8}-' + HEX + '{4}-' + HEX + '{4}-' + HEX + '{4}-' + HEX + '{12}';
+  const ID = new RegExp('^' + UUID + '$');
   const PAGE = new RegExp('^https://mangadex[.]org/(title|chapter)/(' + UUID + ')(?:[/?#]|$)', 'i');
   const API = 'https://api.mangadex.org';
-  const DEFAULTS = {theme: 'auto', language: 'vi', limit: 200, gapMs: 1000};
+  const DEFAULTS = {theme: 'app', language: 'vi', limit: 200, gapMs: 1000};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   class MtError extends Error {
@@ -101,6 +102,32 @@ const MT = (() => {
     return Number.isFinite(n) ? n : null;
   };
 
+  function chapterCount(items, group = '') {
+    const numbers = new Set();
+    for (const row of items) {
+      if ((group && row.group !== group) || row.unavailable || row.isUnavailable) continue;
+      const raw = typeof row.chapter === 'string' ? row.chapter.trim() : '';
+      if (!/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) continue;
+      const [whole, fraction = ''] = raw.split('.');
+      const decimal = fraction.replace(/0+$/, '');
+      numbers.add(whole.replace(/^0+(?=[0-9])/, '') + (decimal ? '.' + decimal : ''));
+    }
+    return numbers.size;
+  }
+
+  async function syncChapterTotal(id) {
+    if (typeof id !== 'string' || !ID.test(id)) return null;
+    const result = await apiGet('/manga/' + id + '/aggregate', {retries: 0, timeout: 6500});
+    if (result?.result !== 'ok' || !result.volumes || typeof result.volumes !== 'object') return null;
+    const volumes = Object.values(result.volumes);
+    if (volumes.some(volume => !volume?.chapters || typeof volume.chapters !== 'object')) return null;
+    const rows = volumes.flatMap(volume => Object.values(volume.chapters));
+    if (rows.some(row => !row || (row.chapter !== null && typeof row.chapter !== 'string'))) return null;
+    const total = chapterCount(rows);
+    const saved = await sendNative({kind: 'chapter-total', id, total}).then(() => true, () => false);
+    return {total, saved};
+  }
+
   function normalizeFeedItem(item) {
     const a = (item && item.attributes) || {};
     const groups = ((item && item.relationships) || []).filter(r => r.type === 'scanlation_group')
@@ -146,9 +173,12 @@ const MT = (() => {
       const data = r.data || [];
       for (const it of data) out.push(normalizeFeedItem(it));
       if (o.onProgress) o.onProgress(out.length, r.total || out.length);
-      if (!data.length || offset + data.length >= r.total) break;
+      if (Number.isInteger(r.total) && offset + data.length >= r.total && (data.length || offset === 0)) {
+        return {items: out, complete: true};
+      }
+      if (!data.length) break;
     }
-    return out;
+    return {items: out, complete: false};
   }
 
   const clamp = (v, lo, hi, d) => {
@@ -161,7 +191,7 @@ const MT = (() => {
     const r = raw && typeof raw === 'object' ? raw : {};
     const lang = typeof r.language === 'string' ? r.language.trim().toLowerCase() : '';
     return {
-      theme: ['auto', 'light', 'dark'].includes(r.theme) ? r.theme : DEFAULTS.theme,
+      theme: ['app', 'system', 'light', 'dark'].includes(r.theme) ? r.theme : DEFAULTS.theme,
       language: /^[a-z]{2,3}(-[a-z]{2,4})?$/.test(lang) ? lang : DEFAULTS.language,
       limit: clamp(r.limit, 10, 1000, DEFAULTS.limit),
       gapMs: clamp(r.gapMs, 500, 5000, DEFAULTS.gapMs)
@@ -224,7 +254,8 @@ const MT = (() => {
   }
 
   return {HOST, DEFAULTS, MtError, parsePage, chapterId, retryDelay, apiGet, describePage, describeManga,
-    normalizeFeedItem, selectSeries, fetchFeed, cleanSettings, loadSettings, saveSettings, sendNative,
+    normalizeFeedItem, selectSeries, fetchFeed, chapterCount, syncChapterTotal,
+    cleanSettings, loadSettings, saveSettings, sendNative,
     nativeCode, registerCommand, describe, sleep};
 })();
 if (typeof module !== 'undefined') module.exports = MT;

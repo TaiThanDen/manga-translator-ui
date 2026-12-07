@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from dotenv.parser import parse_stream
+from manga_translator.api_connections import CONNECTIONS_ENV, LEGACY_KEY, LEGACY_PROVIDERS, ConnectionStore
 from manga_translator.api_key_rotation import (
     env_has_any_indexed_value,
     get_rotation_env_keys,
@@ -41,6 +42,7 @@ from manga_translator.utils.openai_compat import resolve_openai_compatible_api_k
 from core.config_models import AppSettings
 
 PRESET_SPECIAL_ENV_VARS = [
+    CONNECTIONS_ENV,
     "OCR_OPENAI_API_KEY",
     "OCR_OPENAI_MODEL",
     "OCR_OPENAI_API_BASE",
@@ -176,6 +178,7 @@ class ConfigService(QObject):
 
         self.config_path = None  # This will hold the path of a loaded file
         self.current_config: AppSettings = AppSettings()
+        self.first_run_settings_applied = False
 
         # Set the correct default config path
         self.default_config_path = self.get_default_config_path()
@@ -302,6 +305,17 @@ class ConfigService(QObject):
                 env_keys.append(key)
 
         current_env_vars = self.load_env_vars()
+        for key in current_env_vars:
+            matched = LEGACY_KEY.fullmatch(key)
+            if not matched or matched[2] not in LEGACY_PROVIDERS:
+                continue
+            scope, provider, _, index = matched.groups()
+            prefix = f"{scope}_{provider}" if scope else provider
+            suffix = f"_{index}" if index else ""
+            for name in (key, f"{prefix}_API_BASE{suffix}", f"{prefix}_MODEL{suffix}"):
+                if name not in seen:
+                    seen.add(name)
+                    env_keys.append(name)
         for api_key_env, api_base_env, model_env in API_ROTATION_ENV_GROUPS:
             slots = get_rotation_slot_count(
                 current_env_vars,
@@ -358,6 +372,12 @@ class ConfigService(QObject):
             requirement = RUNTIME_API_REQUIREMENTS.get(feature_name)
             if not requirement:
                 continue
+            if section == "translator" and feature_name in {"openai", "openai_hq", "gemini", "gemini_hq"}:
+                if ConnectionStore.read(merged_env_vars).candidates(merged_env_vars) and not any(
+                    getattr(config.translator, key, None)
+                    for key in ("user_api_key", "user_api_base", "user_api_model", "translator_chain", "selective_translation")
+                ):
+                    continue
 
             accepted_env_vars = list(requirement.get("accepted_env_vars", []))
             if any(
@@ -995,27 +1015,25 @@ class ConfigService(QObject):
             self.load_config_file(self.user_config_path)
             self.config_path = self.user_config_path
         else:
-            self.logger.info(f"User configuration does not exist: {self.user_config_path}")
-            # 如果用户配置不存在，从默认配置创建一份
-            if os.path.exists(self.default_config_path):
-                self.logger.info("Creating user configuration from defaults")
-                try:
-                    # 复制默认配置到用户配置位置
-                    os.makedirs(os.path.dirname(self.user_config_path), exist_ok=True)
-                    with open(self.default_config_path, "r", encoding="utf-8") as src:
-                        config_data = json.load(src)
-                    with open(self.user_config_path, "w", encoding="utf-8") as dst:
-                        json.dump(config_data, dst, indent=2, ensure_ascii=False)
-                    self.logger.info(f"User configuration created: {self.user_config_path}")
-                    self.config_path = self.user_config_path
-                except Exception as e:
-                    self.logger.error(f"Failed to create user configuration: {e}")
-                    self.config_path = self.default_config_path
-            else:
-                self.config_path = self.user_config_path
+            self._create_initial_user_config()
 
         # 3. 同步用户配置（添加新字段、删除旧字段）
         self._sync_user_config()
+
+    def _create_initial_user_config(self) -> None:
+        from utils.device_defaults import apply_device_defaults, detect_device_capacity
+
+        settings = self.current_config.model_copy(deep=True)
+        self.config_path = self.user_config_path
+        try:
+            apply_device_defaults(settings, detect_device_capacity())
+            payload = json.dumps(settings.model_dump(mode="json"), indent=2, ensure_ascii=False)
+            self._atomic_write_text(self.user_config_path, payload + "\n")
+        except Exception as exc:
+            self.logger.error("Could not initialize device settings: %s", exc)
+            return
+        self.current_config = settings
+        self.first_run_settings_applied = True
 
     def _sync_user_config(self):
         """

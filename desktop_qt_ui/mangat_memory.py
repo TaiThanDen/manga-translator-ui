@@ -1,6 +1,7 @@
 """Extract sourced project context from a reference release's local OCR."""
 
 import asyncio
+from contextlib import nullcontext
 import json
 from pathlib import Path
 
@@ -15,7 +16,10 @@ TASK = (
     "with a notes array. Each entry has kind (short, long, address, term, or style), subject, "
     "value, page (integer), quote (short exact excerpt copied from that page). "
     "Short notes summarize immediate events. Long notes cover stable relationships or facts. "
-    "For address, name speaker → listener and distinguish self-reference from address; "
+    "For address, name speaker → listener and state the observed self-reference, form of "
+    "address and situation separately in value; leave an unobserved form unspecified and "
+    "keep the reverse direction separate. For terms, name the source expression in subject "
+    "and put its observed rendering in value. "
     "omit uncertain speaker/listener assignments. Preserve attested terms and speech style "
     "in the reference's language; never invent an original or a prior translation. "
     "Skip advertisements, OCR noise and weak inferences. Cite only literal evidence and "
@@ -23,11 +27,12 @@ TASK = (
 )
 
 
-def read_pages(paths, *, include_translation=False):
+def page_sidecars(paths):
     from manga_translator.utils.path_manager import find_json_path
 
-    result = {}
     for index, image in enumerate(paths, 1):
+        if not isinstance(image, (str, Path)):
+            continue
         sidecar = find_json_path(image)
         if not sidecar:
             continue
@@ -42,13 +47,15 @@ def read_pages(paths, *, include_translation=False):
         if not isinstance(data, dict):
             continue
         entry = data if "regions" in data else next(iter(data.values()), {})
-        if not isinstance(entry, dict):
-            continue
-        regions = entry.get("regions")
-        if not isinstance(regions, list):
-            continue
+        if isinstance(entry, dict) and isinstance(entry.get("regions"), list):
+            yield index, entry
+
+
+def read_pages(paths, *, include_translation=False, dialogue=None):
+    result = {}
+    for index, entry in page_sidecars(paths):
         lines = []
-        for row in regions:
+        for row in entry["regions"]:
             if not isinstance(row, dict) or not isinstance(row.get("text"), str):
                 continue
             source_text = row["text"].replace("[BR]", " ").strip()
@@ -56,12 +63,45 @@ def read_pages(paths, *, include_translation=False):
             if not isinstance(translated, str) or not translated.strip():
                 translated = row.get("translation")
             if source_text and include_translation and isinstance(translated, str) and translated.strip():
-                source_text += "\n→ " + translated.replace("[BR]", " ").strip()
+                translated = translated.replace("[BR]", " ").strip()
+                if dialogue is not None:
+                    dialogue.setdefault(index, []).append((source_text, translated))
+                source_text += "\n→ " + translated
             lines.append(source_text)
         block = "\n".join(line for line in lines if line)[:1800]
         if block.strip():
             result[index] = block
     return result
+
+
+def saved_address_observations(paths, target):
+    from manga_translator.reader_address import FIELDS, checked_note
+
+    observations = {}
+    for page, entry in page_sidecars(paths):
+        history = entry.get("mangat_page_context")
+        if not isinstance(history, list):
+            continue
+        matches = {}
+        for row in entry["regions"]:
+            if not isinstance(row, dict):
+                continue
+            source = row.get("text")
+            translation = row.get("translation_pre_layout") or row.get("translation")
+            if isinstance(source, str) and isinstance(translation, str):
+                matches.setdefault((source, translation), []).append(row.get("target_lang"))
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            source, translation = row.get("text"), row.get("translation")
+            if not isinstance(source, str) or not isinstance(translation, str):
+                continue
+            if matches.get((source, translation)) != [target]:
+                continue
+            if note := checked_note(row.get("address_decision"), translation):
+                key = tuple(note[field].casefold() for field in FIELDS)
+                observations.setdefault(key, dict(note, page=str(page), quote=source[:200]))
+    return list(observations.values())
 
 
 def normalize(text):
@@ -123,7 +163,7 @@ def batches(pages):
         yield current
 
 
-def save_notes(chapter, target, notes, provider, model, origin=None):
+def save_notes(chapter, target, notes, provider, model, origin=None, *, connection=None):
     """Store notes whose quotes were checked against source OCR.
 
     origin: ocr_verified (extracted from a human reference release and quote-checked),
@@ -132,7 +172,7 @@ def save_notes(chapter, target, notes, provider, model, origin=None):
     if origin is None:
         origin = "ocr_verified" if chapter.get("reference") else "machine_generated"
     count = 0
-    with database() as db:
+    with (database() if connection is None else nullcontext(connection)) as db:
         for kind, subject, value, page, quote in notes:
             duplicate = db.execute("""
                 SELECT 1 FROM memory JOIN memory_sources ON memory.id=memory_sources.memory_id
@@ -154,11 +194,11 @@ def save_notes(chapter, target, notes, provider, model, origin=None):
     return count
 
 
-async def request_notes(translator, provider, payload):
+async def request_notes(translator, provider, payload, *, instruction=TASK):
     if provider.startswith("openai"):
         response = await translator.client.chat.completions.create(
             model=translator.model, messages=[
-                {"role": "system", "content": TASK},
+                {"role": "system", "content": instruction},
                 {"role": "user", "content": payload},
             ], stream=False,
         )
@@ -167,7 +207,7 @@ async def request_notes(translator, provider, payload):
     from google.genai import types
 
     config = types.GenerateContentConfig(
-        system_instruction=TASK, response_mime_type="application/json",
+        system_instruction=instruction, response_mime_type="application/json",
     )
     if getattr(translator, "_use_curl_cffi", False):
         response = await translator.client.models.generate_content(

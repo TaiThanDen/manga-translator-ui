@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from desktop_qt_ui import mangat_store
+from desktop_qt_ui.ui.mangat_i18n import language_name
 
 
 MEMORY_KINDS = {
@@ -18,6 +19,7 @@ MEMORY_KINDS = {
 }
 KIND_NAMES = MEMORY_KINDS | {
     "summary": "Tóm tắt chương",
+    "recent_address": "Xưng hô gần đây",
     "fact": "Chi tiết truyện",
     "reference_example": "Ví dụ tham khảo",
     "external_style_example": "Mẫu văn phong ngoài truyện",
@@ -34,7 +36,6 @@ ORIGINS = {
     "image_ocr": "Đã đối chiếu OCR",
     "image_candidate": "Chưa xác nhận bằng OCR",
 }
-LANGUAGES = {"vi": "Tiếng Việt", "VIN": "Tiếng Việt", "en": "Tiếng Anh", "ENG": "Tiếng Anh"}
 LOCAL_SOURCES = Path(__file__).resolve().parents[1] / "config" / "context-sources.local.json"
 
 
@@ -47,6 +48,7 @@ class LinkedNote:
     known_from: str
     target: str
     evidence: str
+    origin: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,7 @@ def source_label(chapter, page=None, language=None):
     return " · ".join(filter(None, (
         f"Chương {chapter}" if chapter else "",
         f"Trang {page}" if page else "",
-        LANGUAGES.get(language, language),
+        language_name(language),
     )))
 
 
@@ -133,7 +135,7 @@ def memory_entries(db, work, *, source=""):
         if source:
             linked = LinkedNote(work, source, row["id"], row["kind"], row["known_from"],
                                 row["target_language"] if "target_language" in columns else "",
-                                row["evidence"])
+                                row["evidence"], origin)
         entries.append(ContextEntry(
             ("linked" if source else "memory", row["id"]), "memory", kind, row["subject"], kind,
             location or "Ghi chú đã lưu", row["value"], citation,
@@ -237,14 +239,22 @@ def work_context(work):
         saved_notes = []
         for note in notes:
             kind = KIND_NAMES.get(note.get("kind"), "Ngữ cảnh")
-            heading = " · ".join(filter(None, (kind, note.get("subject"),
-                                               source_label(note.get("known_from")),
+            subject, value = note.get("subject"), note.get("value") or ""
+            page = None
+            if note.get("kind") == "recent_address":
+                subject = f"{note.get('speaker', '')} → {note.get('listener', '')}"
+                page = note.get("page")
+                value = (f"Cảnh · {note.get('scene', '')}\n"
+                         f"Tự xưng · {note.get('self') or '—'}\n"
+                         f"Gọi người nghe · {note.get('address') or '—'}")
+            heading = " · ".join(filter(None, (kind, subject,
+                                               source_label(note.get("known_from"), page),
                                                ORIGINS.get(note.get("origin")))))
-            saved_notes.append(f"{heading}\n{note.get('value') or ''}")
+            saved_notes.append(f"{heading}\n{value}")
         date = f"{row['created']} UTC" if row["created"] else ""
         entries.append(ContextEntry(("run", row["id"]), "runs", chapter, chapter,
                                     f"{len(notes)} mục", " · ".join(filter(None, (
-                                        LANGUAGES.get(row["target"], row["target"]), date,
+                                            language_name(row["target"]), date,
                                     ))), "\n\n".join(saved_notes) or
                                     "Lượt này không có mục ngữ cảnh để hiển thị."))
     return entries

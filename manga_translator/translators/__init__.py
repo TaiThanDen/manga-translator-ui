@@ -2,6 +2,7 @@ from typing import List, Optional
 
 import py3langid as langid
 
+from ..api_connections import uses_desktop_connections
 from ..config import Config, Translator, TranslatorChain, TranslatorConfig
 from ..utils import Context
 from .common import *
@@ -30,6 +31,11 @@ translator_cache = {}
 NON_CACHED_TRANSLATORS = {
     key for key in TRANSLATORS.keys() if key not in {Translator.none, Translator.original}
 }
+
+def get_configured_translator(key: Translator, config) -> CommonTranslator:
+    if key in (Translator.gemini, Translator.gemini_hq) and uses_desktop_connections(config):
+        key = Translator.openai_hq if key == Translator.gemini_hq else Translator.openai
+    return get_translator(key)
 
 def get_translator(key: Translator, *args, **kwargs) -> CommonTranslator:
     if key not in TRANSLATORS:
@@ -60,7 +66,7 @@ async def dispatch(chain: TranslatorChain, queries: List[str], config: Config, u
             #if text_lang == lang:
                 #translator = get_translator(key)
             #if translator is None:
-            translator = get_translator(chain.translators[flag])
+            translator = get_configured_translator(chain.translators[flag], config)
             translator.parse_args(config)
             queries = await translator.translate('auto', chain.langs[flag], queries, use_mtpe)
             flag+=1
@@ -68,7 +74,7 @@ async def dispatch(chain: TranslatorChain, queries: List[str], config: Config, u
     if args is not None:
         args['translations'] = {}
     for key, tgt_lang in chain.chain:
-        translator = get_translator(key)
+        translator = get_configured_translator(key, config)
         translator.parse_args(config)
         if key.value in ["gemini_hq", "openai_hq"]:
             queries = await translator.translate('auto', tgt_lang, queries, ctx=args)

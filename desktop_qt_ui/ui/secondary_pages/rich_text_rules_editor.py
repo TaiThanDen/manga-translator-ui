@@ -7,8 +7,10 @@ import json
 from typing import Callable, Dict, Optional
 
 import yaml
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
@@ -23,18 +25,16 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    CheckBox,
-    DoubleSpinBox,
     PlainTextEdit,
     PopUpAniStackedWidget,
+    PrimaryPushButton,
     PushButton,
-    SegmentedWidget,
     SimpleCardWidget,
     SingleDirectionScrollArea,
-    SpinBox,
     SubtitleLabel,
     TableWidget,
     ToolButton,
+    isDarkTheme,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -49,7 +49,10 @@ from editor.rich_text_editing import (
     text_style_to_control_values,
 )
 from services import get_config_service, get_i18n_manager
-from ui.secondary_pages.fluent_dialog import DialogCode, FluentSecondaryDialog
+from ui.widgets.motion_widgets import SwitchButton, DoubleSpinBox, SegmentedWidget, SpinBox
+from ui.widgets.motion_curves import motion_enabled
+from ui.widgets.toggle_switch import ToggleSwitch
+from ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 from ui.secondary_pages.base_rule_editor import (
     BaseYamlRuleEditorPanel,
     YamlHighlighter,
@@ -115,18 +118,76 @@ def _style_summary(style: dict, empty_text: str) -> str:
     return " ".join(summary)
 
 
+def _paint_style_sample(widget: QWidget, text: str, style: dict, size: int) -> None:
+    font = QFont(widget.font())
+    if style.get("fontFamily"):
+        font.setFamily(style["fontFamily"])
+    font.setPixelSize(size)
+    font.setBold(bool(style.get("bold")))
+    font.setItalic(bool(style.get("italic")))
+    font.setUnderline(bool(style.get("underline")))
+    font.setStrikeOut(bool(style.get("strikethrough")))
+    path = QPainterPath()
+    path.addText(QPointF(), font, text)
+    bounds = path.boundingRect()
+    if bounds.isEmpty():
+        return
+    painter = QPainter(widget)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(QRectF(widget.rect()).center())
+    fit = min(1, (widget.width() - 22) / bounds.width(), (widget.height() - 16) / bounds.height())
+    if fit <= 0:
+        return
+    painter.scale(fit, fit)
+    painter.translate(-bounds.center())
+    glow = style.get("glow") or {}
+    if glow.get("blur"):
+        color = QColor(glow["color"])
+        for spread in (3, 2, 1):
+            color.setAlpha(35)
+            painter.strokePath(path, QPen(color, min(size / 2, size * glow["blur"] * spread)))
+    for key in ("outerStroke", "stroke"):
+        stroke = style.get(key) or {}
+        if stroke.get("width"):
+            painter.strokePath(path, QPen(QColor(stroke["color"]), min(size / 2, size * stroke["width"] * 2)))
+    painter.fillPath(path, QColor(style.get("color") or ("#f4f4f5" if isDarkTheme() else "#222326")))
+
+
+class _RuleStyleButton(PushButton):
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        style = self.property("richStyle") or {}
+        if style:
+            _paint_style_sample(self, self.property("sampleText"), normalize_text_style(style), 18)
+
+
+class _StyleSample(SimpleCardWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.text = ""
+        self.style_data = {}
+        self.setFixedHeight(100)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        size = self.style_data.get("fontSize") or 30
+        scale = self.style_data.get("scale") or 1
+        _paint_style_sample(self, self.text, self.style_data, round(max(8, min(80, size * scale))))
+
+
 class _OptionalStyleField(QWidget):
     def __init__(self, key: str, editor: QWidget, parent=None):
         super().__init__(parent)
         self.key = key
-        self.enabled = CheckBox(self)
+        self.enabled = ToggleSwitch(self)
+        self.enabled.setAccessibleName(key)
         self.editor = editor
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(self.enabled)
         layout.addWidget(editor, 1)
-        self.enabled.toggled.connect(editor.setEnabled)
+        self.enabled.checkedChanged.connect(editor.setEnabled)
         editor.setEnabled(False)
 
     def set_active(self, active: bool):
@@ -163,11 +224,11 @@ class RichTextStyleControls(SimpleCardWidget):
         self._refresh_saved_style_combo()
         add_form_row("Saved rich text style:", self.saved_style_combo)
 
-        self.bold = CheckBox(self._t("Bold"))
-        self.underline = CheckBox(self._t("Underline"))
-        self.strikethrough = CheckBox(self._t("Strikethrough"))
-        self.emphasis = CheckBox(self._t("Emphasis"))
-        self.tcy = CheckBox(self._t("Vertical-in-Horizontal (TCY)"))
+        self.bold = SwitchButton(self._t("Bold"))
+        self.underline = SwitchButton(self._t("Underline"))
+        self.strikethrough = SwitchButton(self._t("Strikethrough"))
+        self.emphasis = SwitchButton(self._t("Emphasis"))
+        self.tcy = SwitchButton(self._t("Vertical-in-Horizontal (TCY)"))
         switches = QWidget(self)
         switch_layout = QGridLayout(switches)
         switch_layout.setContentsMargins(0, 0, 0, 0)
@@ -175,10 +236,10 @@ class RichTextStyleControls(SimpleCardWidget):
         switch_layout.setVerticalSpacing(4)
         switch_layout.addWidget(self.bold, 0, 0)
         switch_layout.addWidget(self.underline, 0, 1)
-        switch_layout.addWidget(self.strikethrough, 0, 2)
-        switch_layout.addWidget(self.emphasis, 1, 0)
-        switch_layout.addWidget(self.tcy, 1, 1, 1, 2)
-        switch_layout.setColumnStretch(2, 1)
+        switch_layout.addWidget(self.strikethrough, 1, 0)
+        switch_layout.addWidget(self.emphasis, 1, 1)
+        switch_layout.addWidget(self.tcy, 2, 0, 1, 2)
+        switch_layout.setColumnStretch(1, 1)
         add_form_row("Switches", switches)
 
         ruby_editor = FluentLineEdit(self)
@@ -389,11 +450,11 @@ class RichTextStyleControls(SimpleCardWidget):
 
     def refresh_ui_texts(self) -> None:
         self.font_family.editor.refresh_ui_texts()
-        self.bold.setText(self._t("Bold"))
-        self.underline.setText(self._t("Underline"))
-        self.strikethrough.setText(self._t("Strikethrough"))
-        self.emphasis.setText(self._t("Emphasis"))
-        self.tcy.setText(self._t("Vertical-in-Horizontal (TCY)"))
+        self.bold.setLabel(self._t("Bold"))
+        self.underline.setLabel(self._t("Underline"))
+        self.strikethrough.setLabel(self._t("Strikethrough"))
+        self.emphasis.setLabel(self._t("Emphasis"))
+        self.tcy.setLabel(self._t("Vertical-in-Horizontal (TCY)"))
         self.ruby.editor.setPlaceholderText(self._t("Ruby text"))
         for label, key in self._form_label_keys.items():
             if hasattr(label, "setText"):
@@ -549,6 +610,126 @@ class RichTextStyleDialog(FluentSecondaryDialog):
         return copy.deepcopy(self._result_style)
 
 
+class _RuleStyleSheet(QWidget):
+    applied = pyqtSignal(dict)
+    dismissed = pyqtSignal()
+
+    def __init__(self, t_func: Callable, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("ruleStyleSheet")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._t = t_func
+        self._slide = QPropertyAnimation(self, b"geometry", self)
+        self._slide.setDuration(200)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._preview_timer = QTimer(self, singleShot=True, interval=30)
+        self._preview_timer.timeout.connect(self._update_preview)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        self.title = SubtitleLabel()
+        layout.addWidget(self.title)
+        self.sample = _StyleSample(self)
+        layout.addWidget(self.sample)
+        self.sample_input = FluentLineEdit(self)
+        self.sample_input.textChanged.connect(self._queue_preview)
+        layout.addWidget(self.sample_input)
+
+        scroll = SingleDirectionScrollArea(self, orient=Qt.Orientation.Vertical)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(SingleDirectionScrollArea.Shape.NoFrame)
+        scroll.enableTransparentBackground()
+        self.controls = RichTextStyleControls(self._t, scroll)
+        self.controls.layout().setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        scroll.setWidget(self.controls)
+        self.scroll = scroll
+        layout.addWidget(scroll, 1)
+
+        footer = QHBoxLayout()
+        self.reset = PushButton()
+        self.cancel = PushButton()
+        self.save = PrimaryPushButton()
+        footer.addWidget(self.reset)
+        footer.addStretch()
+        footer.addWidget(self.cancel)
+        footer.addWidget(self.save)
+        layout.addLayout(footer)
+        self.reset.clicked.connect(self.controls.reset)
+        self.cancel.clicked.connect(self.dismissed)
+        self.save.clicked.connect(self._apply)
+        escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        escape.activated.connect(self.dismissed)
+
+        for editor_type, signal_name in (
+            (QAbstractSpinBox, "valueChanged"), (SwitchButton, "checkedChanged"),
+            (FluentLineEdit, "textChanged"), (ComboBox, "currentIndexChanged"),
+            (ColorPickerWidget, "color_changed"),
+        ):
+            for editor in self.controls.findChildren(editor_type):
+                getattr(editor, signal_name).connect(self._queue_preview)
+        self.refresh_ui_texts()
+        self.apply_theme()
+        self.hide()
+
+    def refresh_ui_texts(self) -> None:
+        self.title.setText(self._t("Edit Rich Text Style"))
+        self.sample_input.setAccessibleName(self._t("Sample Text"))
+        self.sample_input.setPlaceholderText(self._t("Sample Text"))
+        self.reset.setText(self._t("Reset"))
+        self.cancel.setText(self._t("Cancel"))
+        self.save.setText(self._t("Apply Style"))
+        self.controls.refresh_ui_texts()
+
+    def apply_theme(self) -> None:
+        background = "#27282a" if isDarkTheme() else "#f7f7f8"
+        border = "#414246" if isDarkTheme() else "#d8d8db"
+        self.setStyleSheet(f"#ruleStyleSheet {{ background: {background}; border-left: 1px solid {border}; }}")
+        self.sample.update()
+
+    def _queue_preview(self) -> None:
+        self._preview_timer.start()
+
+    def _update_preview(self) -> None:
+        self.sample.text = (self.sample_input.text() or self._t("Rule Style Sample"))[:120]
+        self.sample.style_data = self.controls.style()
+        self.sample.update()
+
+    def _apply(self) -> None:
+        try:
+            style = self.controls.style()
+        except ValueError as exc:
+            themed_warning(self, self._t("Invalid Style"), str(exc))
+            return
+        self.applied.emit(style)
+
+    def _target_geometry(self) -> QRect:
+        parent = self.parentWidget()
+        width = min(parent.width(), 570) if parent.width() >= 720 else parent.width()
+        return QRect(parent.width() - width, 0, width, parent.height())
+
+    def fit(self) -> None:
+        self._slide.stop()
+        self.setGeometry(self._target_geometry())
+
+    def open_style(self, style: dict) -> None:
+        self.controls.refresh_saved_styles()
+        self.controls.load_style(style)
+        self.sample_input.clear()
+        self._update_preview()
+        self.scroll.verticalScrollBar().setValue(0)
+        self.fit()
+        self.show()
+        self.raise_()
+        self.sample_input.setFocus()
+        if motion_enabled(self):
+            target = self.geometry()
+            self._slide.setStartValue(target.translated(target.width(), 0))
+            self._slide.setEndValue(target)
+            self._slide.start()
+
+
 class RichTextRulesEditorPanel(BaseYamlRuleEditorPanel):
     """富文本规则可视化编辑面板"""
 
@@ -562,7 +743,7 @@ class RichTextRulesEditorPanel(BaseYamlRuleEditorPanel):
             self._t("Enabled"),
             self._t("Pattern"),
             self._t("Rich Text Style"),
-            self._t("Regex"),
+            self._t("Rule Regex Column"),
             self._t("Comment"),
         ]
 
@@ -601,13 +782,12 @@ class RichTextRulesEditorPanel(BaseYamlRuleEditorPanel):
 
     def _create_table(self) -> TableWidget:
         table = super()._create_table()
-        table.horizontalHeader().setSectionResizeMode(
-            self.COL_STYLE, QHeaderView.ResizeMode.ResizeToContents
-        )
+        table.horizontalHeader().setSectionResizeMode(self.COL_STYLE, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(self.COL_STYLE, 150)
         return table
 
     def _style_button(self, table: TableWidget, row: int, style: dict) -> PushButton:
-        button = PushButton(_style_summary(style, self._t("Edit Style")))
+        button = _RuleStyleButton()
         self._set_button_style(button, style)
         button.clicked.connect(
             lambda checked=False, target=button: self._edit_style(target)
@@ -615,13 +795,17 @@ class RichTextRulesEditorPanel(BaseYamlRuleEditorPanel):
         table.setCellWidget(row, self.COL_STYLE, button)
         return button
 
-    @staticmethod
-    def _set_button_style(button: PushButton, style: dict) -> None:
+    def _set_button_style(self, button: PushButton, style: dict) -> None:
         """样式与它的搜索文本一起缓存，过滤时不再逐行序列化 JSON。"""
         button.setProperty("richStyle", copy.deepcopy(style))
         button.setProperty(
             "styleHaystack", json.dumps(style, ensure_ascii=False).lower()
         )
+        button.setProperty("sampleText", self._t("Rule Style Sample"))
+        button.setText("" if style else self._t("Edit Style"))
+        button.setAccessibleName(self._t("Edit Style"))
+        button.setToolTip(_style_summary(style, self._t("Edit Style")))
+        button.update()
 
     def _populate_row(self, table: TableWidget, row: int, rule: dict) -> None:
         for column, value in (
@@ -683,26 +867,49 @@ class RichTextRulesEditorPanel(BaseYamlRuleEditorPanel):
                 self._edit_style(button)
 
     def _edit_style(self, button: PushButton) -> None:
-        dialog = RichTextStyleDialog(button.property("richStyle") or {}, self._t, self)
-        if dialog.exec() == DialogCode.Accepted:
-            style = dialog.style()
-            self._set_button_style(button, style)
-            button.setText(_style_summary(style, self._t("Edit Style")))
+        if not hasattr(self, "_style_sheet"):
+            self._style_sheet = _RuleStyleSheet(self._t, self)
+            self._style_sheet.applied.connect(self._apply_sheet_style)
+            self._style_sheet.dismissed.connect(self._close_style_sheet)
+        self._style_target = button
+        self.workspace.setEnabled(False)
+        self._style_sheet.open_style(button.property("richStyle") or {})
+
+    def _apply_sheet_style(self, style: dict) -> None:
+        if self._style_target is not None:
+            self._set_button_style(self._style_target, style)
             self._mark_modified()
+        self._close_style_sheet()
+
+    def _close_style_sheet(self) -> None:
+        self._style_sheet.fit()
+        self._style_sheet.hide()
+        self.workspace.setEnabled(True)
+        if self._style_target is not None:
+            self._style_target.setFocus()
+        self._style_target = None
+
+    def refresh(self) -> None:
+        if getattr(self, "_style_target", None) is None:
+            super().refresh()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_style_sheet") and not self._style_sheet.isHidden():
+            self._style_sheet.fit()
 
     def _refresh_ui_texts_extra(self) -> None:
         for table in self.tables.values():
             for row in range(table.rowCount()):
                 button = table.cellWidget(row, self.COL_STYLE)
                 if button is not None:
-                    button.setText(
-                        _style_summary(
-                            button.property("richStyle") or {},
-                            self._t("Edit Style"),
-                        )
-                    )
+                    self._set_button_style(button, button.property("richStyle") or {})
+        if hasattr(self, "_style_sheet"):
+            self._style_sheet.refresh_ui_texts()
 
     def _apply_theme_extra(self) -> None:
+        if hasattr(self, "_style_sheet"):
+            self._style_sheet.apply_theme()
         for picker in self.findChildren(ColorPickerWidget):
             picker.refresh_theme()
 

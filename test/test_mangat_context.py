@@ -41,6 +41,7 @@ class ContextSourceTests(TestCase):
         self.root = Path(temporary.name)
         self.active = self.root / "active"
         self.linked = self.root / "linked"
+        self.enterContext(patch.dict("os.environ", {"MANGAT_LIBRARY_SETTINGS_DIR": str(self.root / "settings")}))
         seed_library(self.active, "Active note")
         seed_library(self.linked, "Linked note")
         store_patch = patch.object(mangat_store, "ROOT", self.active)

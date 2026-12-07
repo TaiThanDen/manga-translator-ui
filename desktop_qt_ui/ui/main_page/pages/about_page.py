@@ -4,20 +4,13 @@ import os
 from pathlib import Path
 from typing import Callable
 
-from desktop_qt_ui.core.git_update_helpers import (
-    GIT_MIRRORS,
-    current_commit,
-    git_executable,
-    mirror_index,
-    remote_url,
-    set_origin_url,
-)
+from desktop_qt_ui.core.git_update_helpers import current_commit
+from services.update_service import REPOSITORY_URL as GITHUB_REPOSITORY_URL
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -29,7 +22,6 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    ComboBox,
     IconWidget,
     PrimaryPushButton,
     PushButton,
@@ -37,6 +29,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     SubtitleLabel,
 )
+from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
 from qfluentwidgets import (
     FluentIcon as FIF,
 )
@@ -49,75 +42,15 @@ from utils.app_version import format_version_label
 from utils.resource_helper import resource_path
 
 PROJECT_ROOT = Path(resource_path("."))
-GITHUB_REPOSITORY_URL = "https://github.com/hgmzhn/manga-translator-ui"
 GITHUB_COMMIT_HASH = os.environ.get("GITHUB_SHA") or current_commit(PROJECT_ROOT)
-KOFI_URL = "https://ko-fi.com/hgzmhn"
-WIKI_URL = "https://hgmzhn.github.io/manga-translator-ui/zh/"
+DOCUMENTATION_URL = "https://github.com/TaiThanDen/MangaT/blob/main/docs/README.md"
+SPONSOR_ASSETS = Path(__file__).resolve().parents[2] / "assets" / "sponsor"
 
 
 def _open_about_directory(self, relative_path: str):
     directory = resource_path(relative_path)
     os.makedirs(directory, exist_ok=True)
     QDesktopServices.openUrl(QUrl.fromLocalFile(directory))
-
-
-MIRROR_LABEL_KEYS = ("GitHub Official", "Gitee Mirror", "GitCode Mirror")
-
-
-def _populate_about_mirror_combo(self):
-    self.about_update_mirror_combo.blockSignals(True)
-    try:
-        self.about_update_mirror_combo.clear()
-        for label_key, (_, _, mirror_url) in zip(MIRROR_LABEL_KEYS, GIT_MIRRORS):
-            self.about_update_mirror_combo.addItem(
-                self._t(label_key), userData=mirror_url
-            )
-        current = remote_url(PROJECT_ROOT, executable=git_executable(PROJECT_ROOT))
-        self.about_update_mirror_combo.setCurrentIndex(mirror_index(current))
-    finally:
-        self.about_update_mirror_combo.blockSignals(False)
-
-
-def _on_about_mirror_changed(self, index: int):
-    if index < 0:
-        return
-    mirror_url = self.about_update_mirror_combo.itemData(index)
-    if not mirror_url:
-        return
-    executable = git_executable(PROJECT_ROOT)
-    if set_origin_url(PROJECT_ROOT, mirror_url, executable=executable):
-        self._set_about_update_status(
-            "Update Source Changed",
-            name=self.about_update_mirror_combo.currentText(),
-        )
-    else:
-        self._set_about_update_status("Update Source Switch Failed")
-
-
-BRANCH_LABEL_KEYS = ("Main Branch", "Beta Branch")
-BRANCH_VALUES = ("main", "beta")
-
-
-def _populate_about_branch_combo(self):
-    self.about_update_branch_combo.blockSignals(True)
-    try:
-        self.about_update_branch_combo.clear()
-        for label_key, branch in zip(BRANCH_LABEL_KEYS, BRANCH_VALUES):
-            self.about_update_branch_combo.addItem(self._t(label_key), userData=branch)
-        selected = getattr(self, "_update_branch", "main")
-        index = BRANCH_VALUES.index(selected) if selected in BRANCH_VALUES else 0
-        self.about_update_branch_combo.setCurrentIndex(index)
-    finally:
-        self.about_update_branch_combo.blockSignals(False)
-
-
-def _on_about_branch_changed(self, index: int):
-    if 0 <= index < len(BRANCH_VALUES):
-        self._update_branch = BRANCH_VALUES[index]
-        self._set_about_update_status(
-            "Update Branch Changed",
-            name=self.about_update_branch_combo.currentText(),
-        )
 
 
 def _on_about_system_proxy_changed(self, checked: bool):
@@ -263,44 +196,11 @@ def show_sponsor_dialog(self):
     dialog.textLayout.addWidget(heading)
     dialog.textLayout.addWidget(message)
 
-    international_card = QFrame(dialog)
-    international_card.setObjectName("internationalSponsorCard")
-    international_card.setStyleSheet(
-        """
-        QFrame#internationalSponsorCard {
-            background-color: rgba(41, 171, 224, 24);
-            border: 2px solid #29abe0;
-            border-radius: 12px;
-        }
-        """
-    )
-    international_layout = QHBoxLayout(international_card)
-    international_layout.setContentsMargins(18, 16, 18, 16)
-    international_layout.setSpacing(18)
-
-    international_copy = QVBoxLayout()
-    international_copy.setSpacing(4)
-    international = SubtitleLabel(self._t("International Sponsor"), international_card)
-    international_hint = BodyLabel(
-        self._t("International Sponsor Hint"), international_card
-    )
-    international_hint.setWordWrap(True)
-    international_copy.addWidget(international)
-    international_copy.addWidget(international_hint)
-
-    ko_fi_button = PrimaryPushButton(self._t("Open Ko-fi"), international_card)
-    ko_fi_button.setIcon(FIF.LINK)
-    ko_fi_button.setMinimumSize(170, 44)
-    ko_fi_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(KOFI_URL)))
-    international_layout.addLayout(international_copy, 1)
-    international_layout.addWidget(ko_fi_button, 0, Qt.AlignmentFlag.AlignVCenter)
-    dialog.textLayout.addWidget(international_card)
-
     qr_layout = QHBoxLayout()
     qr_layout.setSpacing(16)
-    for title_key, image_path in (
-        ("WeChat Sponsor", "doc/images/mm_reward_qrcode_1765200960689.png"),
-        ("Alipay Sponsor", "doc/images/IMG_20251223_173711.jpg"),
+    for payment_method, image_path in (
+        ("VietQR", "vietqr.png"),
+        ("OKX", "okx.png"),
     ):
         card = CardWidget(dialog)
         card_layout = QVBoxLayout(card)
@@ -308,16 +208,17 @@ def show_sponsor_dialog(self):
         card_layout.setSpacing(8)
         image_label = QLabel(card)
         image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap(resource_path(image_path))
+        pixmap = QPixmap(str(SPONSOR_ASSETS / image_path))
         image_label.setPixmap(
             pixmap.scaled(
-                220,
-                220,
+                264,
+                264,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                Qt.TransformationMode.FastTransformation,
             )
         )
-        caption = StrongBodyLabel(self._t(title_key), card)
+        image_label.setAccessibleName(payment_method)
+        caption = StrongBodyLabel(payment_method, card)
         caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(image_label)
         card_layout.addWidget(caption)
@@ -326,7 +227,7 @@ def show_sponsor_dialog(self):
 
     dialog.yesButton.hide()
     dialog.cancelButton.setText(self._t("Close"))
-    _apply_flexible_size(dialog, 620, 560)
+    _apply_flexible_size(dialog, 620, 440)
     dialog.exec()
 
 
@@ -501,32 +402,6 @@ def create_about_page(self) -> QWidget:
     self.about_commit_label.setWordWrap(True)
     update_layout.addWidget(self.about_commit_label)
 
-    mirror_row = QHBoxLayout()
-    mirror_row.setSpacing(8)
-    self.about_update_source_label = BodyLabel(self._t("Update Source"))
-    self.about_update_mirror_combo = ComboBox()
-    self.about_update_mirror_combo.setMinimumWidth(210)
-    self.about_update_mirror_combo.currentIndexChanged.connect(
-        self._on_about_mirror_changed
-    )
-    mirror_row.addWidget(self.about_update_source_label)
-    mirror_row.addStretch(1)
-    mirror_row.addWidget(self.about_update_mirror_combo)
-    update_layout.addLayout(mirror_row)
-
-    branch_row = QHBoxLayout()
-    branch_row.setSpacing(8)
-    self.about_update_branch_label = BodyLabel(self._t("Update Branch"))
-    self.about_update_branch_combo = ComboBox()
-    self.about_update_branch_combo.setMinimumWidth(210)
-    self.about_update_branch_combo.currentIndexChanged.connect(
-        self._on_about_branch_changed
-    )
-    branch_row.addWidget(self.about_update_branch_label)
-    branch_row.addStretch(1)
-    branch_row.addWidget(self.about_update_branch_combo)
-    update_layout.addLayout(branch_row)
-
     update_buttons = QHBoxLayout()
     update_buttons.setSpacing(8)
     self.about_check_updates_button = PrimaryPushButton(self._t("Check for Updates"))
@@ -570,7 +445,7 @@ def create_about_page(self) -> QWidget:
     link_buttons = QHBoxLayout()
     link_buttons.setSpacing(8)
     _add_about_link(self, link_buttons, "GitHub Repository", GITHUB_REPOSITORY_URL)
-    _add_about_link(self, link_buttons, "Wiki", WIKI_URL)
+    _add_about_link(self, link_buttons, "Project Documentation", DOCUMENTATION_URL)
     link_buttons.addStretch(1)
     links_layout.addLayout(link_buttons)
     right_resources.addWidget(links_card)
@@ -597,8 +472,6 @@ def create_about_page(self) -> QWidget:
     page_layout.addStretch(1)
     _populate_about_theme_combo(self)
     _populate_about_language_combo(self)
-    _populate_about_mirror_combo(self)
-    _populate_about_branch_combo(self)
     scroll.setWidget(page)
     scroll.enableTransparentBackground()
     return scroll
@@ -635,8 +508,6 @@ def refresh_about_page_texts(self):
     self.about_open_release_button.setText(self._t("Open Release Page"))
     status_key, status_values = self._about_update_status_message
     self.about_update_status.setText(self._t(status_key, **status_values))
-    self.about_update_source_label.setText(self._t("Update Source"))
-    self.about_update_branch_label.setText(self._t("Update Branch"))
     self.about_commit_label.setText(
         self._t("GitHub Commit Hash: {hash}", hash=GITHUB_COMMIT_HASH)
     )
@@ -669,8 +540,6 @@ def refresh_about_page_texts(self):
     self.about_sponsor_button.setText(self._t("Sponsor"))
     _populate_about_theme_combo(self)
     _populate_about_language_combo(self)
-    _populate_about_mirror_combo(self)
-    _populate_about_branch_combo(self)
 
 
 def set_about_update_status(self, key: str, **kwargs):
@@ -681,12 +550,7 @@ def set_about_update_status(self, key: str, **kwargs):
 
 def show_update_dialog(self, info):
     dialog_parent = normalize_dialog_parent(self._dialog_parent())
-    dialog = UpdateDialog(
-        info,
-        self._t,
-        dialog_parent,
-        on_update=self.start_update_maintenance,
-    )
+    dialog = UpdateDialog(info, self._t, dialog_parent)
     dialog.exec()
 
 
@@ -698,7 +562,6 @@ class UpdateDialog:
         info,
         translate: Callable[..., str],
         parent=None,
-        on_update: Callable[[], bool] | None = None,
     ):
         from PyQt6.QtWidgets import QTextBrowser
         from qfluentwidgets import Dialog
@@ -722,24 +585,6 @@ class UpdateDialog:
         summary.setWordWrap(True)
         dialog.textLayout.addWidget(heading)
         dialog.textLayout.addWidget(summary)
-
-        commits_differ = info.current_commit != info.latest_commit
-        if (
-            info.current_commit
-            and info.latest_commit
-            and (commits_differ or info.commits_behind > 0)
-        ):
-            commit_summary = CaptionLabel(
-                translate(
-                    "Update Commit Summary",
-                    current=info.current_commit[:12],
-                    latest=info.latest_commit[:12],
-                    count=info.commits_behind,
-                ),
-                dialog,
-            )
-            commit_summary.setWordWrap(True)
-            dialog.textLayout.addWidget(commit_summary)
 
         log_heading = StrongBodyLabel(translate("Update Log"), dialog)
         dialog.textLayout.addWidget(log_heading)
@@ -766,15 +611,6 @@ class UpdateDialog:
 
         dialog.yesButton.hide()
         dialog.cancelButton.setText(translate("Later"))
-        if on_update is not None:
-            update_button = PrimaryPushButton(
-                translate("Update Now"), dialog.buttonGroup
-            )
-            update_button.clicked.connect(
-                lambda: dialog.accept() if on_update() else None
-            )
-            dialog.buttonLayout.insertWidget(0, update_button, 1)
-
         release_button = PushButton(translate("Open Release Page"), dialog.buttonGroup)
         release_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(info.release_url))

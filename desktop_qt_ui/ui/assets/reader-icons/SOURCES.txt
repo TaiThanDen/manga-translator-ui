@@ -1,0 +1,9 @@
+Feather v4.29.2
+https://github.com/feathericons/feather/tree/v4.29.2/icons
+arrow-left-circle, arrow-right-circle, book-open, file, settings, square, x
+License: FEATHER-LICENSE.txt
+
+Lucide 8e3f283942b76e31d97515695d2cc250db1f2fa4
+https://github.com/lucide-icons/lucide/tree/8e3f283942b76e31d97515695d2cc250db1f2fa4/icons
+Remaining SVG files
+License: LUCIDE-LICENSE.txt

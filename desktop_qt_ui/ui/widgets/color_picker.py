@@ -1,7 +1,7 @@
 
 import logging
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QRegularExpression, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QRegularExpression, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
@@ -37,6 +37,7 @@ from qfluentwidgets import (
 )
 from ui.fluent_icon import themed_fluent_svg_icon
 from ui.widgets.hover_hint import set_hover_hint
+from ui.widgets.jelly_slider import JellyMotion
 from ui.widgets.widget_cleanup import delete_widget
 
 logger = logging.getLogger('manga_translator')
@@ -493,7 +494,10 @@ class _BrightnessSlider(QWidget):
         self._hue = 0.0
         self._saturation = 1.0
         self._value = 1.0
-        self.setFixedHeight(28)
+        self._dragging = False
+        self._motion = JellyMotion(self)
+        self.setFixedHeight(30)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_color(self, color: QColor):
@@ -503,42 +507,53 @@ class _BrightnessSlider(QWidget):
         self._value = max(0.0, min(1.0, value))
         self.update()
 
+    def _track(self):
+        return QRectF(11, self.height() / 2 - 5, max(1, self.width() - 22), 10)
+
     def _set_from_pos(self, pos):
-        rect = self.rect().adjusted(3, 8, -3, -8)
-        value = (max(rect.left(), min(rect.right(), int(pos.x()))) - rect.left()) / max(1, rect.width())
+        rect = self._track()
+        value = max(0.0, min(1.0, (pos.x() - rect.left()) / rect.width()))
         if value == self._value:
             return
         self._value = value
         self.update()
-        self.value_changed.emit(self._value)
+        self.value_changed.emit(value)
 
     def paintEvent(self, _event):
-        rect = self.rect().adjusted(3, 8, -3, -8)
+        rect = self._track()
         end_color = QColor.fromHsvF(self._hue, self._saturation, 1.0)
         gradient = QLinearGradient(rect.left(), 0, rect.right(), 0)
         gradient.setColorAt(0.0, QColor(0, 0, 0))
         gradient.setColorAt(1.0, end_color)
 
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(_fluent_border_color(), 1))
-        p.setBrush(gradient)
-        p.drawRoundedRect(rect, 5, 5)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(_fluent_border_color(), 1))
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(rect, 5, 5)
 
-        x = rect.left() + self._value * rect.width()
-        p.setPen(QPen(QColor(0, 0, 0, 120), 3))
-        p.drawLine(int(x), rect.top() - 4, int(x), rect.bottom() + 4)
-        p.setPen(QPen(QColor(255, 255, 255, 230), 2))
-        p.drawLine(int(x), rect.top() - 4, int(x), rect.bottom() + 4)
-        p.end()
+        x = self._motion.position(rect, rect.left() + self._value * rect.width(),
+                                  self._dragging, self._dragging, hovered=self.underMouse())
+        self._motion.draw(painter, QPointF(x, rect.center().y()), f"{self._value:.0%}", radius=8)
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self._set_from_pos(ev.position())
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._set_from_pos(event.position())
+            self.update()
 
-    def mouseMoveEvent(self, ev):
-        if ev.buttons() & Qt.MouseButton.LeftButton:
-            self._set_from_pos(ev.position())
+    def mouseMoveEvent(self, event):
+        if self._dragging and event.buttons() & Qt.MouseButton.LeftButton:
+            self._set_from_pos(event.position())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.update()
+
+    def hideEvent(self, event):
+        self._dragging = False
+        super().hideEvent(event)
 
 
 class _ColorPaletteView(FlyoutViewBase):

@@ -8,10 +8,13 @@ import subprocess
 import weakref
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QObject, QParallelAnimationGroup, Qt, pyqtSignal
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtCore import QEvent, QObject, QParallelAnimationGroup, QPropertyAnimation, Qt, pyqtSignal
+from PyQt6.QtWidgets import QGraphicsOpacityEffect, QWidget
 from qfluentwidgets import FluentIcon as FIF, InfoBar, InfoBarPosition, PushButton
-from qfluentwidgets.components.widgets.info_bar import InfoBarManager
+from qfluentwidgets.components.widgets.info_bar import BottomInfoBarManager, InfoBarManager
+
+from services import translate_ui
+from .motion_curves import bezier_curve, motion_enabled
 
 
 def _install_infobar_manager_safety_patches():
@@ -185,6 +188,33 @@ def _install_infobar_manager_safety_patches():
 _install_infobar_manager_safety_patches()
 
 
+class _NotificationStack(BottomInfoBarManager):
+    def _createSlideAni(self, infoBar):
+        slide = super()._createSlideAni(infoBar)
+        if not motion_enabled(infoBar):
+            slide.setDuration(0)
+            return slide
+        # Kokonut UI Notification Stack (MIT), via DesignBookmark Motion.
+        curve = bezier_curve(.23, 1, .32, 1)
+        slide.setEasingCurve(curve)
+        effect = QGraphicsOpacityEffect(infoBar)
+        infoBar.setGraphicsEffect(effect)
+        effect.setOpacity(0)
+        fade = QPropertyAnimation(effect, b"opacity", infoBar)
+        fade.setDuration(slide.duration())
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(curve)
+        group = QParallelAnimationGroup(infoBar)
+        group.addAnimation(slide)
+        group.addAnimation(fade)
+        group.finished.connect(lambda: effect.setEnabled(False))
+        return group
+
+
+InfoBarManager.managers[InfoBarPosition.BOTTOM] = _NotificationStack()
+
+
 class ToastNotification(QObject):
     """Thin compatibility wrapper around qfluentwidgets InfoBar."""
 
@@ -209,7 +239,7 @@ class ToastNotification(QObject):
         info_duration = duration if duration > 0 else -1
         content = str(message)
         if self._clickable:
-            content = f"{content}\n点击打开所在文件夹"
+            content = translate_ui("{message}\nClick to open the containing folder", message=content)
 
         factory = InfoBar.success if success else InfoBar.error
         self._bar = factory(
@@ -226,7 +256,7 @@ class ToastNotification(QObject):
         if self._clickable:
             self._bar.setCursor(Qt.CursorShape.PointingHandCursor)
             self._bar.installEventFilter(self)
-            open_button = PushButton("打开", self._bar, FIF.FOLDER)
+            open_button = PushButton(translate_ui("Open"), self._bar, FIF.FOLDER)
             open_button.clicked.connect(self._open_extra_location)
             self._bar.addWidget(open_button)
 
@@ -346,7 +376,7 @@ class ToastNotification(QObject):
             else:
                 subprocess.run(["xdg-open", os.path.dirname(file_path)])
         except Exception as e:
-            print(f"无法打开文件位置: {e}")
+            print(translate_ui("Could not open the file location: {error}", error=e))
 
 
 class ToastManager:

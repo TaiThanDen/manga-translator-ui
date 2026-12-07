@@ -333,6 +333,7 @@ class ConcurrentPipeline:
                     if ctx.textlines:
                         current_stage = 'textline_merge'
                         ctx.text_regions = await self.translator._run_textline_merge(config, ctx)
+                    self.translator._notify_file_progress(ctx, 'preprocessed')
                     
                     self.stats['detection_ocr'] += 1
                     # ✅ 发送状态日志（每完成一张图）
@@ -362,6 +363,7 @@ class ConcurrentPipeline:
                             self.translation_done[ctx.image_name] = []
                             self.inpaint_done[ctx.image_name] = True
                         ctx.text_regions = []
+                        self.translator._notify_file_progress(ctx, 'translated')
                         self.render_queue.put((ctx, config))
                         logger.debug(f"[Detection+OCR] No text in {ctx.image_name}, queuing directly for rendering")
                     

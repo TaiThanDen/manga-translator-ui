@@ -54,7 +54,8 @@ RICH_MODE_FILL = "fill"
 RICH_MODE_REPLACE = "replace"
 RICH_MODES = (RICH_MODE_OVERWRITE, RICH_MODE_FILL, RICH_MODE_REPLACE)
 
-_DEFAULT_SCHEMES_YAML = """# 批量管理方案
+DEFAULT_SCHEME_NAME = "示例：竖排小字压行距"
+_DEFAULT_SCHEMES_YAML = f"""# 批量管理方案
 # 每个方案 = 匹配条件（筛 region）+ 批量动作（改命中的内容）
 #
 # match.logic: all（全部满足）| any（任一满足）
@@ -72,7 +73,7 @@ _DEFAULT_SCHEMES_YAML = """# 批量管理方案
 # 不存在“哪条条件的命中区间才是目标”的歧义。
 
 schemes:
-  - name: "示例：竖排小字压行距"
+  - name: "{DEFAULT_SCHEME_NAME}"
     enabled: false
     comment: "启用前请按自己的需要改条件和动作"
     match:

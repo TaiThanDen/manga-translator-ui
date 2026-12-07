@@ -22,6 +22,7 @@ from services import (
     get_render_parameter_service,
     get_resource_manager,
     get_translation_service,
+    translate_ui,
 )
 
 from .controller_document_service import EditorControllerDocumentService
@@ -401,34 +402,34 @@ class EditorController(QObject):
     ) -> None:
         if task_kind == "ocr":
             if applied_count > 0 and skipped_count == 0 and error_count == 0:
-                self._ocr_finished.emit("success", "识别完成")
+                self._ocr_finished.emit("success", translate_ui("OCR complete"))
             elif applied_count > 0:
                 self._ocr_finished.emit(
                     "warning",
-                    f"识别部分完成，已应用 {applied_count} 项，跳过 {skipped_count + error_count} 项",
+                    translate_ui("OCR partially complete. Applied: {applied}. Skipped: {skipped}.", applied=applied_count, skipped=skipped_count + error_count),
                 )
             elif skipped_count > 0:
-                self._ocr_finished.emit("warning", "识别结果未应用，目标区域已变化")
+                self._ocr_finished.emit("warning", translate_ui("OCR results were discarded because the target regions changed."))
             elif error_count > 0:
-                self._ocr_finished.emit("error", "识别失败")
+                self._ocr_finished.emit("error", translate_ui("OCR failed"))
             else:
-                self._ocr_finished.emit("warning", "未识别到可更新的文本")
+                self._ocr_finished.emit("warning", translate_ui("No recognized text to update."))
             return
 
         if task_kind == "translation":
             if applied_count > 0 and skipped_count == 0:
-                self._translation_finished.emit("success", "翻译完成")
+                self._translation_finished.emit("success", translate_ui("Translation complete"))
             elif applied_count > 0:
                 self._translation_finished.emit(
                     "warning",
-                    f"翻译部分完成，已应用 {applied_count} 项，跳过 {skipped_count} 项",
+                    translate_ui("Translation partially complete. Applied: {applied}. Skipped: {skipped}.", applied=applied_count, skipped=skipped_count),
                 )
             elif skipped_count > 0:
                 self._translation_finished.emit(
-                    "warning", "翻译结果未应用，目标区域已变化"
+                    "warning", translate_ui("Translation results were discarded because the target regions changed.")
                 )
             else:
-                self._translation_finished.emit("warning", "未生成可应用的翻译结果")
+                self._translation_finished.emit("warning", translate_ui("No usable translation was returned."))
 
     def _finalize_progress_toast(
         self, toast_attr: str, status: str, message: str
@@ -531,9 +532,9 @@ class EditorController(QObject):
             return
 
         message = (
-            "正在处理后台任务..."
+            translate_ui("Processing background tasks...")
             if unfinished_count == 1
-            else f"正在处理后台任务（{unfinished_count} 个）"
+            else translate_ui("Processing {count} background tasks...", count=unfinished_count)
         )
         if message == self._export_status_text:
             return
@@ -561,7 +562,7 @@ class EditorController(QObject):
                 self.model.install_inpaint_artifact(outcome.generated_artifact)
             if not outcome.automatic and toast_manager is not None:
                 toast_manager.show_success(
-                    f"导出成功\n{outcome.output_path}",
+                    translate_ui("Exported successfully\n{path}", path=outcome.output_path),
                     5000,
                     outcome.output_path,
                 )
@@ -576,7 +577,7 @@ class EditorController(QObject):
 
         if toast_manager is not None:
             toast_manager.show_error(
-                f"{file_name} 导出失败：{outcome.error or '未知错误'}",
+                translate_ui("Could not export {filename}: {error}", filename=file_name, error=outcome.error or translate_ui("Unknown error")),
                 7000,
             )
 
@@ -2021,7 +2022,7 @@ class EditorController(QObject):
         self._ocr_toast = None
         toast_manager = self.get_toast_manager()
         if toast_manager is not None:
-            self._ocr_toast = toast_manager.show_info("正在识别...", duration=0)
+            self._ocr_toast = toast_manager.show_info(translate_ui("Recognizing text..."), duration=0)
 
         self.async_service.submit_task(
             self._async_ocr_task(image, selected_regions_data, region_ids, ocr_config)
@@ -2151,9 +2152,9 @@ class EditorController(QObject):
             return
 
         if error_count > 0:
-            self._ocr_finished.emit("error", "识别失败")
+            self._ocr_finished.emit("error", translate_ui("OCR failed"))
             return
-        self._ocr_finished.emit("warning", "未识别到可更新的文本")
+        self._ocr_finished.emit("warning", translate_ui("No recognized text to update."))
 
     @pyqtSlot()
     def run_translation_for_selection(self):
@@ -2206,7 +2207,7 @@ class EditorController(QObject):
         self._translation_toast = None
         toast_manager = self.get_toast_manager()
         if toast_manager is not None:
-            self._translation_toast = toast_manager.show_info("正在翻译...", duration=0)
+            self._translation_toast = toast_manager.show_info(translate_ui("Translating..."), duration=0)
 
         # 传递所有区域以提供上下文，但只翻译选中的文本
         self.async_service.submit_task(
@@ -2251,10 +2252,10 @@ class EditorController(QObject):
                 )
                 return
 
-            self._translation_finished.emit("warning", "未生成可应用的翻译结果")
+            self._translation_finished.emit("warning", translate_ui("No usable translation was returned."))
         except Exception as e:
             self.logger.error(f"Translation failed: {e}", exc_info=True)
-            self._translation_finished.emit("error", "翻译失败")
+            self._translation_finished.emit("error", translate_ui("Translation failed"))
 
     @pyqtSlot(list)
     def set_selection_from_list(self, indices: list):

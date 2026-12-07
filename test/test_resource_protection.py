@@ -22,9 +22,12 @@ def test_existing_configs_get_protection_and_limits_are_editable():
     settings = AppSettings.model_validate({'cli': {'use_gpu': False}})
     assert settings.cli.resource_protection is True
     assert (settings.cli.resource_cpu_percent, settings.cli.resource_ram_percent,
-            settings.cli.resource_vram_percent) == (95, 85, 80)
-    settings = AppSettings.model_validate({'cli': {'resource_protection': False, 'resource_ram_percent': 75}})
+            settings.cli.resource_vram_percent) == (85, 85, 80)
+    settings = AppSettings.model_validate({'cli': {
+        'resource_protection': False, 'resource_cpu_percent': 95, 'resource_ram_percent': 75,
+    }})
     assert settings.cli.resource_protection is False
+    assert settings.cli.resource_cpu_percent == 95
     assert settings.cli.resource_ram_percent == 75
     with pytest.raises(ValidationError):
         AppSettings.model_validate({'cli': {'resource_ram_percent': 100}})
@@ -102,7 +105,7 @@ def test_worker_keeps_completed_page_and_automatically_renders_next_page(monkeyp
 
 
 @pytest.mark.parametrize('translator_name', ['original', 'openai_hq'])
-def test_worker_retries_oom_page_and_finishes_chapter_on_cpu(monkeypatch, tmp_path, translator_name):
+def test_worker_retries_oom_page_on_cpu_and_resumes_gpu(monkeypatch, tmp_path, translator_name):
     from desktop_qt_ui.utils import memory_cleanup
     from manga_translator.manga_translator import MangaTranslator
 
@@ -141,7 +144,7 @@ def test_worker_retries_oom_page_and_finishes_chapter_on_cpu(monkeypatch, tmp_pa
 
     monkeypatch.setattr(MangaTranslator, '_run_detection', detect)
     inputs = []
-    for index in (1, 2, 3):
+    for index in (1, 2, 3, 4):
         path = tmp_path / f'page-{index}.png'
         Image.new('RGB', (32, 32), 'white').save(path)
         inputs.append(str(path))
@@ -163,13 +166,15 @@ def test_worker_retries_oom_page_and_finishes_chapter_on_cpu(monkeypatch, tmp_pa
     asyncio.run(worker._do_processing())
 
     assert attempts == [('page-1.png', 'cuda'), ('page-2.png', 'cuda'),
-                        ('page-2.png', 'cpu'), ('page-3.png', 'cpu')]
-    assert [call.kwargs['device'] for call in bubble_detection.call_args_list] == ['cuda', 'cuda', 'cpu', 'cpu']
+                        ('page-2.png', 'cpu'), ('page-3.png', 'cpu'), ('page-4.png', 'cuda')]
+    assert [call.kwargs['device'] for call in bubble_detection.call_args_list] == [
+        'cuda', 'cuda', 'cpu', 'cpu', 'cuda',
+    ]
     assert not errors
-    assert len(completed) == len(finished[0]) == 3
+    assert len(completed) == len(finished[0]) == 4
     assert all(result['success'] and Path(result['output_path']).is_file() for result in finished[0])
-    assert len(statuses) == 1 and 'CUDA hết bộ nhớ' in statuses[0]
-    release.assert_called_once()
+    assert len(statuses) == 2 and 'CUDA hết bộ nhớ' in statuses[0] and 'bằng GPU' in statuses[1]
+    assert release.call_count == 2
     cuda.set_per_process_memory_fraction.assert_called_with(1.0, 0)
 
 
@@ -206,10 +211,10 @@ def test_preprocessing_retry_is_bounded_to_protected_cuda_oom(
 def test_cpu_spikes_do_not_throttle_but_sustained_load_reduces_threads(monkeypatch):
     guard = resource_guard.ResourceGuard({})
     monkeypatch.setattr(resource_guard.psutil, 'virtual_memory', lambda: SimpleNamespace(percent=20))
-    for sample in [97, 98, 96, 97, 30]:
+    for sample in [87, 88, 86, 87, 30]:
         guard._observe_cpu(sample)
         assert guard._read_pressure() is None
-    for sample in [96, 97, 97, 98, 99]:
+    for sample in [85, 87, 87, 88, 89]:
         guard._observe_cpu(sample)
 
     set_threads = Mock()
@@ -220,7 +225,7 @@ def test_cpu_spikes_do_not_throttle_but_sustained_load_reduces_threads(monkeypat
     asyncio.run(guard.wait_for_capacity(notify))
     set_threads.assert_called_once_with(4)
     assert [call.args for call in notify.call_args_list] == [
-        ('waiting', resource_guard.ResourcePressure('CPU', 99, 95)), ('resumed', None),
+        ('waiting', resource_guard.ResourcePressure('CPU', 89, 85)), ('resumed', None),
     ]
 
 
@@ -259,31 +264,111 @@ def test_cuda_budget_accounts_for_shared_usage_and_restores_previous_limit(monke
     cuda = Mock()
     cuda.current_device.return_value = 0
     cuda.get_per_process_memory_fraction.return_value = 0.9
-    cuda.mem_get_info.side_effect = ((free * resource_guard.MIB, total * resource_guard.MIB)
-                                    for free, total in [(3000, 4000), (750, 4000)])
+    cuda.mem_get_info.side_effect = ((free * resource_guard.MIB, 4000 * resource_guard.MIB)
+                                    for free in [3000, 750, 1100, 1250, 1600])
     cuda.memory_reserved.return_value = 0
     torch = SimpleNamespace(cuda=cuda, backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
     monkeypatch.setattr(resource_guard.psutil, 'virtual_memory', lambda: SimpleNamespace(percent=20))
     assert guard._configure_cuda(torch)
-    cuda.set_per_process_memory_fraction.assert_called_once_with(0.55, 0)
+    cuda.set_per_process_memory_fraction.assert_called_once_with(0.518, 0)
     use_cpu, notify = Mock(), Mock()
     asyncio.run(guard.wait_for_capacity(notify, use_cpu=use_cpu))
     use_cpu.assert_called_once()
     notify.assert_called_once_with('cpu_fallback', resource_guard.ResourcePressure('VRAM', 81, 80))
     assert guard._read_pressure() is None
+    use_gpu = Mock()
+    for _ in range(3):  # One CPU page, then samples above the recovery threshold and below headroom.
+        guard.resume_cuda_for_next_page(notify, use_gpu)
+        use_gpu.assert_not_called()
+    guard.resume_cuda_for_next_page(notify, use_gpu)
+    use_gpu.assert_called_once()
+    notify.assert_called_with('gpu_resumed', resource_guard.ResourcePressure('VRAM', 60, 70))
     guard.restore()
-    cuda.set_per_process_memory_fraction.assert_called_with(0.9, 0)
+    assert [call.args for call in cuda.set_per_process_memory_fraction.call_args_list] == [
+        (0.518, 0), (0.168, 0), (0.9, 0),
+    ]
 
 
-def test_cuda_with_too_little_free_budget_is_rejected():
+def test_job_started_on_cpu_can_resume_cuda_when_memory_frees(monkeypatch):
     guard = resource_guard.ResourceGuard({})
     cuda = Mock()
+    cuda.current_device.return_value = 0
     cuda.get_per_process_memory_fraction.return_value = 1.0
     cuda.mem_get_info.return_value = (950 * resource_guard.MIB, 4000 * resource_guard.MIB)
     cuda.memory_reserved.return_value = 0
     torch = SimpleNamespace(cuda=cuda, backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setattr(resource_guard.psutil, 'virtual_memory', lambda: SimpleNamespace(percent=20))
     assert not guard._configure_cuda(torch)
     cuda.set_per_process_memory_fraction.assert_not_called()
+    use_gpu, notify = Mock(), Mock()
+    cuda.mem_get_info.return_value = (2500 * resource_guard.MIB, 4000 * resource_guard.MIB)
+    guard.resume_cuda_for_next_page(notify, use_gpu)
+    use_gpu.assert_called_once()
+    cuda.set_per_process_memory_fraction.assert_called_once_with(0.393, 0)
+
+
+def test_repeated_fallbacks_back_off_before_loading_cuda_models_again(monkeypatch):
+    guard = resource_guard.ResourceGuard({})
+    cuda = Mock()
+    cuda.get_per_process_memory_fraction.return_value = 1.0
+    cuda.mem_get_info.return_value = (3000 * resource_guard.MIB, 4000 * resource_guard.MIB)
+    cuda.memory_reserved.return_value = 0
+    torch = SimpleNamespace(cuda=cuda, backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setattr(resource_guard.psutil, 'virtual_memory', lambda: SimpleNamespace(percent=20))
+    assert guard._configure_cuda(torch)
+    notify, use_cpu, use_gpu = Mock(), Mock(), Mock()
+    for delay in (1, 2, 4, 8, 8):
+        use_gpu.reset_mock()
+        guard.fallback_to_cpu(notify, use_cpu)
+        for _ in range(delay):
+            guard.resume_cuda_for_next_page(notify, use_gpu)
+            use_gpu.assert_not_called()
+        guard.resume_cuda_for_next_page(notify, use_gpu)
+        use_gpu.assert_called_once()
+
+
+@pytest.mark.parametrize('reclaim_frees_vram', [False, True])
+def test_detection_preflight_reclaims_and_rechecks_before_inference(reclaim_frees_vram):
+    guard = resource_guard.ResourceGuard({})
+    cuda = Mock()
+    cuda.get_per_process_memory_fraction.return_value = 1.0
+    cuda.mem_get_info.return_value = (2200 * resource_guard.MIB, 4000 * resource_guard.MIB)
+    cuda.memory_reserved.return_value = 0
+    cuda.memory_allocated.return_value = 0
+    cuda.max_memory_allocated.return_value = 1800 * resource_guard.MIB
+    torch = SimpleNamespace(cuda=cuda, backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+    assert guard._configure_cuda(torch)
+    notify, use_cpu = Mock(), Mock()
+
+    def reclaim():
+        if reclaim_frees_vram:
+            cuda.mem_get_info.return_value = (3000 * resource_guard.MIB, 4000 * resource_guard.MIB)
+
+    with guard.protect_detection((1850, 1300, 3), 2048, cold=True, auxiliary=True,
+                                 notify=notify, reclaim=reclaim, use_cpu=use_cpu):
+        assert use_cpu.call_count == int(not reclaim_frees_vram)
+    if reclaim_frees_vram:
+        notify.assert_not_called()
+        pixels = guard.detection_work_pixels((1850, 1300, 3), 2048)
+        assert guard._detection_peaks[pixels, True, True] == 1800 * resource_guard.MIB
+    else:
+        notify.assert_called_once_with('cpu_fallback_preflight', None)
+
+
+def test_reader_batch_shrinks_under_pressure_and_can_grow_again(monkeypatch):
+    guard = resource_guard.ResourceGuard({})
+    ram = SimpleNamespace(total=8192 * resource_guard.MIB, available=4096 * resource_guard.MIB, percent=50)
+    monkeypatch.setattr(resource_guard.psutil, 'virtual_memory', lambda: ram)
+    assert guard.reader_batch_limit(10) == 9
+    ram.available = 2048 * resource_guard.MIB
+    ram.percent = 75
+    assert guard.reader_batch_limit(10) == 1
+    ram.available = 4096 * resource_guard.MIB
+    ram.percent = 50
+    assert guard.reader_batch_limit(3) == 3
+    for _ in range(5):
+        guard._observe_cpu(90)
+    assert guard.reader_batch_limit(3) == 1
 
 
 def test_guard_reduces_parallel_work_and_uses_cpu_when_vram_budget_is_unavailable(monkeypatch):

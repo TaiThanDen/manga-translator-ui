@@ -18,6 +18,7 @@ class TranslatorSettings(BaseModel):
     # 相对路径，后端会用 BASE_PATH 拼接（打包后=app.exe 同级，开发时=项目根目录）
     high_quality_prompt_path: Optional[str] = "dict/prompt_example.yaml"
     extract_glossary: bool = False
+    mangat_review_untracked_pronouns: bool = False
     max_requests_per_minute: int = 0
     remove_trailing_period: bool = False
     convert_to_traditional: bool = False
@@ -67,7 +68,7 @@ class InpainterSettings(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
     inpainter: str = "lama_mpe"
-    inpainting_size: int = 2048
+    inpainting_size: int = 1280
     inpainting_precision: str = "fp32"
     force_use_torch_inpainting: bool = False
     solid_fill_pure_bubbles: bool = False
@@ -147,7 +148,7 @@ class CliSettings(BaseModel):
     use_gpu: bool = True
     disable_onnx_gpu: bool = False  # 禁用 ONNX Runtime GPU 加速（强制 ONNX 走 CPU）
     resource_protection: bool = True
-    resource_cpu_percent: int = Field(default=95, ge=1, le=99)
+    resource_cpu_percent: int = Field(default=85, ge=1, le=99)
     resource_ram_percent: int = Field(default=85, ge=1, le=99)
     resource_vram_percent: int = Field(default=80, ge=1, le=99)
     context_size: int = 3
@@ -161,7 +162,9 @@ class CliSettings(BaseModel):
     template: bool = False
     save_quality: int = 100
     batch_size: int = 1
+    reader_adaptive_batch: bool = False
     batch_concurrent: bool = False
+    free_translation: bool = False
     generate_and_export: bool = False
     colorize_only: bool = False
     upscale_only: bool = False  # 仅超分模式

@@ -312,6 +312,13 @@ def get_i18n_manager() -> Optional[I18nManager]:
     """获取国际化管理器的便捷函数"""
     return ServiceManager.get_i18n_manager()
 
+def translate_ui(key: str, **values) -> str:
+    """Translate a desktop UI message that is not owned by a view."""
+    manager = get_i18n_manager()
+    if manager is not None:
+        return manager.translate(key, **values)
+    return key.format(**values) if values else key
+
 def get_preset_service() -> Optional[PresetService]:
     """获取预设服务的便捷函数"""
     return ServiceManager.get_preset_service()

@@ -28,7 +28,7 @@ class LibraryLocationCard(CardWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(StrongBodyLabel(TITLE, self))
         hint = BodyLabel(
-            "Lưu truyện, ảnh và dữ liệu đọc của Reader và Companion. "
+            "Lưu truyện, ảnh và dữ liệu đọc của trình đọc và tiện ích trình duyệt. "
             "Bản dịch tệp thông thường vẫn dùng mục Thư mục đầu ra.", self
         )
         hint.setWordWrap(True)

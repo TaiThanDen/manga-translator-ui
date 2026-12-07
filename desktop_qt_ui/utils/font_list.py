@@ -27,20 +27,15 @@ from manga_translator.rendering.text_render import (
 )
 from PyQt6.QtCore import (
     QAbstractListModel,
-    QEasingCurve,
     QEvent,
     QLocale,
     QModelIndex,
-    QObject,
     QPoint,
-    QPropertyAnimation,
-    QRect,
     QSignalBlocker,
     QSize,
     QSortFilterProxyModel,
     Qt,
     QTimer,
-    pyqtProperty,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -48,7 +43,6 @@ from PyQt6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QRawFont,
-    QRegion,
     QWheelEvent,
 )
 from PyQt6.QtWidgets import QListView, QVBoxLayout, QWidget
@@ -60,7 +54,8 @@ from qfluentwidgets.components.widgets.menu import (
 )
 from qfluentwidgets.components.widgets.scroll_bar import SmoothScrollDelegate
 
-from ui.widgets.wheel_filter import TopLevelComboBox, _stop_popup_animation
+from ui.widgets.spring_popup import SpringPopupMotion
+from ui.widgets.wheel_filter import TopLevelComboBox
 
 from .resource_helper import resource_path
 
@@ -816,16 +811,6 @@ class _FontMenuListView(QListView):
         return self._filter_model.mapToSource(index).row()
 
 
-class _FontMenuRevealAnimation(QObject):
-    """Fluent-duration reveal that keeps the search field anchored."""
-
-    def __init__(self, menu):
-        super().__init__(menu)
-        self.ani = QPropertyAnimation(menu, b"revealProgress", menu)
-        self.ani.setDuration(250)
-        self.ani.setEasingCurve(QEasingCurve.Type.OutQuad)
-
-
 class _FontComboBoxMenu(ComboBoxMenu):
     """Fluent searchable menu backed by a full model and virtualized view."""
 
@@ -846,7 +831,6 @@ class _FontComboBoxMenu(ComboBoxMenu):
         self._opens_upward: bool | None = None
         self._content_opens_upward: bool | None = None
         self._application_filter_installed = False
-        self._reveal_progress = 1.0
         super().__init__(parent)
         old_view = self.view
         self.hBoxLayout.removeWidget(old_view)
@@ -872,6 +856,7 @@ class _FontComboBoxMenu(ComboBoxMenu):
         self.view.entered.connect(self._on_index_entered)
         self.view.clicked.connect(self._on_index_clicked)
         self._apply_view_style()
+        self.motion = SpringPopupMotion(self, self._container)
 
     def _apply_view_style(self):
         self.view.setStyleSheet(
@@ -969,9 +954,11 @@ class _FontComboBoxMenu(ComboBoxMenu):
     def _follow_anchor(self) -> None:
         if self._anchor is None or not self.isVisible():
             return
-        _stop_popup_animation(self)
-        self.clearMask()
-        self._layout_for_anchor()
+        if self.motion.closing:
+            self.close()
+        else:
+            self.motion.settle()
+            self._layout_for_anchor()
 
     def _detach_anchor(self) -> None:
         if self._application_filter_installed:
@@ -998,12 +985,11 @@ class _FontComboBoxMenu(ComboBoxMenu):
 
     def _on_index_clicked(self, index):
         row = self.view.source_row(index)
-        if not 0 <= row < len(self._font_entries):
+        if self.motion.closing or not 0 <= row < len(self._font_entries):
             return
-        # Commit before closing: WA_DeleteOnClose may destroy this menu while
-        # closeEvent is running, so no signal may safely follow _hideMenu().
+        # Start dismissal before emitting a signal that may close the editor.
+        self.motion.dismiss()
         self.fontSelected.emit(row)
-        self._hideMenu(False)
 
     def leaveEvent(self, event):
         self.fontHovered.emit("")
@@ -1023,47 +1009,11 @@ class _FontComboBoxMenu(ComboBoxMenu):
             hint.height() + margins.top() + margins.bottom(),
         )
 
-    def _set_reveal_progress(self, progress: float) -> None:
-        self._reveal_progress = max(0.0, min(1.0, float(progress)))
-        if self._reveal_progress >= 1.0:
-            self.clearMask()
-            return
-        search_top = self.search_edit.mapTo(self, QPoint()).y()
-        search_bottom = search_top + self.search_edit.height()
-        if self._opens_upward:
-            start_top = max(0, search_top - self.layout().contentsMargins().top())
-            top = round(start_top * (1.0 - self._reveal_progress))
-            visible = QRect(0, top, self.width(), self.height() - top)
-        else:
-            margins = self.layout().contentsMargins()
-            start_bottom = min(
-                self.height(),
-                search_bottom + self._content_layout.spacing() + margins.top(),
-            )
-            bottom = round(
-                start_bottom + (self.height() - start_bottom) * self._reveal_progress
-            )
-            visible = QRect(0, 0, self.width(), bottom)
-        self.setMask(QRegion(visible))
-
-    def _get_reveal_progress(self) -> float:
-        return self._reveal_progress
-
-    revealProgress = pyqtProperty(
-        float, fget=_get_reveal_progress, fset=_set_reveal_progress
-    )
-
     def show_for_anchor(self) -> None:
-        self.aniManager = _FontMenuRevealAnimation(self)
-        animation = self.aniManager.ani
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.finished.connect(self.clearMask)
-        self._set_reveal_progress(0.0)
+        self.motion.enter(self._opens_upward)
         self.show()
         self.raise_()
         self.activateWindow()
-        animation.start()
         QTimer.singleShot(0, self.search_edit.setFocus)
 
     @staticmethod
@@ -1118,13 +1068,12 @@ class _FontComboBoxMenu(ComboBoxMenu):
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
-            self._hideMenu(True)
+            self.motion.dismiss()
             return
         super().keyPressEvent(e)
 
     def closeEvent(self, event):
         self._detach_anchor()
-        _stop_popup_animation(self)
         super().closeEvent(event)
 
 

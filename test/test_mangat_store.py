@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import mangat_store as store
+from desktop_qt_ui.mangat_catalog import read_catalog
 
 WORK = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
@@ -96,6 +97,87 @@ class EnqueueTests(StoreCase):
                 else:
                     store.enqueue(*args)
         store.enqueue("pair", EN, metadata={"reference": VI})
+
+
+class DownloadProgressTests(StoreCase):
+    def test_progress_counts_written_pages_and_reuses_partial_downloads(self):
+        client = store.MangaDex()
+        self.addCleanup(client.http.close)
+        chapter = {"id": EN, "attributes": {"chapter": "1"},
+                   "relationships": [{"type": "manga", "id": WORK}]}
+        delivery = {"baseUrl": "https://mangadex.network",
+                    "chapter": {"hash": "a" * 32, "data": ["p1.png", "p2.png"]}}
+        progress = mock.Mock()
+        fail_second = True
+        fetched = []
+
+        def save_image(url, path):
+            if path.is_file():
+                return
+            if fail_second and url.endswith("p2.png"):
+                raise OSError("download interrupted")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            fetched.append(path)
+
+        with store.database() as db:
+            db.execute("INSERT INTO works(id) VALUES(?)", (WORK,))
+        with mock.patch.object(client, "api", side_effect=[{"data": chapter}, delivery] * 2), \
+                mock.patch.object(client, "work"), mock.patch.object(client, "image", side_effect=save_image):
+            with self.assertRaises(OSError):
+                client.chapter(EN, "translate", None, progress)
+            self.assertEqual(progress.call_args_list, [mock.call(0, 2), mock.call(1, 2)])
+            with store.database() as db:
+                self.assertEqual(db.execute("SELECT pages FROM chapters WHERE id=?", (EN,)).fetchone()[0], "[]")
+            fail_second = False
+            progress.reset_mock()
+            self.assertEqual(client.chapter(EN, "translate", None, progress), WORK)
+            self.assertEqual(progress.call_args_list, [mock.call(0, 2), mock.call(1, 2), mock.call(2, 2)])
+        with store.database() as db:
+            stored = db.execute("SELECT pages FROM chapters WHERE id=?", (EN,)).fetchone()[0]
+        self.assertEqual(store.available_pages(stored), [str(path) for path in fetched])
+
+
+class ChapterTotalTests(StoreCase):
+    def test_translated_count_requires_all_pages_in_the_selected_language(self):
+        output = store.ROOT / "translated.png"
+        source = json.dumps(["page-1.png", "page-2.png"])
+        with store.database() as db:
+            output.touch()
+            store.save_chapter_total(db, WORK, 3)
+            db.execute("INSERT INTO works(id) VALUES(?)", (WORK,))
+            db.executemany("INSERT INTO chapters(id,work,number,pages) VALUES(?,?,?,?)", [
+                (EN, WORK, "1", source),
+                (VI, WORK, "01.00", source),
+                (OTHER, WORK, "2", source),
+            ])
+            db.executemany("INSERT INTO translations VALUES(?,?,?,?)", [
+                (EN, "VIN", 0, str(output)), (EN, "VIN", 1, str(output)),
+                (VI, "VIN", 0, str(output)), (VI, "VIN", 1, str(output)),
+                (OTHER, "VIN", 0, str(output)), (OTHER, "VIN", 1, str(output.with_name("missing.png"))),
+                (OTHER, "ENG", 1, str(output)),
+            ])
+            work, = read_catalog(db, "VIN")
+            self.assertEqual((work.translated, work.chapter_total), (1, 3))
+            work, = read_catalog(db, "ENG")
+            self.assertEqual(work.translated, 0)
+
+    def test_desktop_catalog_saves_unique_total_only_after_complete_feed(self):
+        client = store.MangaDex()
+        self.addCleanup(client.http.close)
+        items = [
+            {"id": item, "attributes": {"chapter": number}, "relationships": []}
+            for item, number in ((EN, "1"), (VI, "1.0"), (OTHER, "2.5"))
+        ]
+        with store.database() as db:
+            db.execute("INSERT INTO works(id) VALUES(?)", (WORK,))
+        with mock.patch.object(client, "api", return_value={"data": items, "total": len(items)}):
+            client.catalog(WORK)
+        with mock.patch.object(client, "api", side_effect=[{"data": items[:1], "total": 50}, OSError()]):
+            with self.assertRaises(OSError):
+                client.catalog(WORK)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT total FROM mangadex_chapter_totals").fetchone()[0], 2)
 
 
 class DatabaseTests(StoreCase):

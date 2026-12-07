@@ -3,11 +3,12 @@ Fluent toggle switch adapter used by settings forms.
 """
 
 from PyQt6.QtWidgets import QWidget
-from qfluentwidgets import SwitchButton
+
+from ui.widgets.motion_widgets import SwitchButton
 
 
 class ToggleSwitch(SwitchButton):
-    """Compact qfluentwidgets switch used by settings forms."""
+    """Label-free DesignBookmark switch for settings with an external caption."""
 
     def __init__(self, parent: QWidget | None = None, checked: bool = False):
         super().__init__(parent)
@@ -16,7 +17,8 @@ class ToggleSwitch(SwitchButton):
         self.setOffText("")
         self.label.hide()
         self.setSpacing(0)
-        self.setFixedSize(44, 24)
+        self.hBox.setContentsMargins(0, 0, 0, 0)
+        self.setFixedSize(self.TRACK_SIZE)
         self.setCheckedSilently(checked)
 
     def setCheckedSilently(self, checked: bool):

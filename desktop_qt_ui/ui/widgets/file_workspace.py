@@ -8,7 +8,7 @@ from PyQt6.QtCore import (
     QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QRect,
     QSignalBlocker, QSize, Qt, pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFontMetrics, QPixmap
+from PyQt6.QtGui import QColor, QFontMetrics, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QListView, QStackedWidget, QStyle,
     QStyleOptionButton, QStyleOptionViewItem, QStyledItemDelegate, QVBoxLayout, QWidget,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import FluentIcon as FIF, isDarkTheme, setFont, themeColor
 
 from services.file_list_data_service import KIND_FOLDER, KIND_IMAGE, canonical_path_key
+from ui.widgets.motion_feedback import FileDropCue
 from ui.widgets.file_list_view import (
     KIND_ROLE, NODE_ROLE, PATH_ROLE, THUMBNAIL_ROLE, FileListView, _single_shot,
 )
@@ -241,6 +242,7 @@ class _WorkspaceView(QListView):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
+        self._drop_cue = FileDropCue(self)
         self.setDragEnabled(False)
         self.workspace_model.modelReset.connect(self._restore_state)
         self.workspace_model.rowsRemoved.connect(self._restore_state)
@@ -361,6 +363,10 @@ class _WorkspaceView(QListView):
             self._activate(index)
             event.accept()
             return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            if self.tree.paste_paths_from_clipboard():
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _schedule_thumbnails(self, *_args):
@@ -423,6 +429,9 @@ class FileWorkspace(QWidget):
 
     def selected_paths(self):
         return [index.data(PATH_ROLE) for index in self.view.selectionModel().selectedRows()]
+
+    def paste_paths_from_clipboard(self) -> bool:
+        return self.tree.paste_paths_from_clipboard()
 
     def _update_selection_count(self, *_args):
         self.selection_count_changed.emit(len(self.selected_paths()))

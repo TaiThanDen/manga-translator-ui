@@ -64,7 +64,7 @@ def test_maintenance_fetch_disables_git_credential_prompts(monkeypatch):
     assert captured["env"]["GCM_INTERACTIVE"] == "Never"
 
 
-def test_maintenance_fetch_failure_keeps_mirror_fallback(monkeypatch):
+def test_maintenance_fetch_failure_offers_migration_to_mangat(monkeypatch):
     launch = load_module("launch_git_mirror_test", "packaging/launch.py")
     prompts = []
 
@@ -83,7 +83,7 @@ def test_maintenance_fetch_failure_keeps_mirror_fallback(monkeypatch):
 
     assert not launch.git_fetch_with_mirror_prompt()
     assert prompts
-    assert "Gitee 镜像" in prompts[0]
+    assert "MangaT GitHub" in prompts[0]
     assert "并重试" in prompts[0]
 
 

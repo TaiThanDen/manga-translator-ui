@@ -115,6 +115,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.append(project_root)
 
+# Record the desktop session before any translation modules are imported.
+import desktop_qt_ui.utils.translation_source
+
 # 让运行时模块在导入阶段也读取桌面端实际使用的 .env。
 if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
     env_dir = os.path.dirname(sys.executable)
@@ -340,6 +343,8 @@ def main():
             True,
         )
     
+    # Share the Reader's rendering context with the lazily imported WebEngine.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     # 1. 创建 QApplication 实例
     app = QApplication(sys.argv)
     app.setApplicationName("Manga Translator UI")
@@ -496,6 +501,7 @@ def main():
     # 只调度一次：250ms 后的第二轮完整激活序列对已显示窗口毫无必要，
     # 且是启动阶段窗口闪烁的来源
     QTimer.singleShot(0, finalize_window_activation)
+    QTimer.singleShot(0, main_window.show_first_run_device_settings)
 
     # 4. 启动事件循环
     ret = app.exec()
@@ -520,6 +526,14 @@ def main():
         shutdown_queue_logging()
     except Exception as e:
         print(f"关闭日志处理器时出错: {e}", file=sys.stderr)
+    library_lock.close()
+    if main_window.restart_requested:
+        from PyQt6.QtCore import QProcess
+
+        started, _ = QProcess.startDetached(sys.executable, sys.orig_argv[1:], os.getcwd())
+        if not started:
+            print("Could not reopen MangaT. Start it again from the desktop launcher.", file=sys.stderr)
+            return 1
     return ret
 
 if __name__ == '__main__':

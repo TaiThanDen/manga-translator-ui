@@ -15,6 +15,7 @@ from unittest import mock
 import mangat_native as native
 import mangat_store as store
 from desktop_qt_ui.mangat_library_location import move_library
+from theme_registry import companion_theme_path, save_companion_theme
 
 EN = "33333333-3333-3333-3333-333333333333"
 VI = "44444444-4444-4444-4444-444444444444"
@@ -49,7 +50,8 @@ class NativeCase(unittest.TestCase):
         runtime = self.tmp / "runtime"
         (runtime / "mangat_extension").mkdir(parents=True)
         (runtime / "mangat_extension/manifest.json").write_text(
-            json.dumps({"key": base64.b64encode(KEY).decode()}))
+            json.dumps({"key": base64.b64encode(KEY).decode(), "name": "MangaT · Gửi truyện"},
+                       ensure_ascii=False), encoding="utf-8")
         for target, value in ((native, "RUNTIME"), (store, "ROOT")):
             patcher = mock.patch.object(target, value, runtime if value == "RUNTIME" else self.tmp / "lib")
             patcher.start()
@@ -191,6 +193,19 @@ class HandleTests(NativeCase):
         self.assertEqual([(r["kind"], r["item"], r["role"], r["state"]) for r in rows],
                          [("chapter", EN, "reference", "pending")])
 
+    def test_chapter_total_can_arrive_before_import_and_ignores_invalid_updates(self):
+        message = {"kind": "chapter-total", "id": EN, "total": 21}
+        result, launch = self.run_handle(frame(message))
+        self.assertEqual(result, {"ok": True})
+        launch.assert_not_called()
+        for total in (True, -1, "21", 100001):
+            with self.subTest(total=total), self.assertRaises(ValueError):
+                self.run_handle(frame({**message, "total": total}))
+        with store.database() as db:
+            self.assertEqual(tuple(db.execute("SELECT work,total FROM mangadex_chapter_totals").fetchone()),
+                             (EN, 21))
+        self.assertEqual(self.inbox(), [])
+
     def test_pair_success_and_duplicate(self):
         message = {"kind": "pair", "id": EN, "role": "translate", "metadata": {"reference": VI}}
         self.run_handle(frame(message))
@@ -282,6 +297,66 @@ class BrowserCaptureTests(NativeCase):
         with mock.patch.object(native, "write_reply"), self.assertRaises(ValueError):
             self.run_handle(b"".join(map(frame, (capture, chunk, page, finish))))
 
+    def test_recapture_updates_legacy_title_and_cover_without_replacing_chapter(self):
+        from PIL import Image
+
+        capture, chunk, page, finish = self.capture_frames()
+        capture = dict(capture, mode="rendered", source="https://reader.example/manga/chapter-11")
+        image = io.BytesIO()
+        Image.new("RGB", (200, 300), "blue").save(image, "JPEG")
+        cover = base64.b64encode(image.getvalue()).decode()
+
+        def receive(**metadata):
+            packets = (capture, chunk, page, dict(finish, **metadata))
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, packets)))[0]
+
+        self.assertEqual(receive(), {"ok": True, "pages": 1})
+        with store.database() as db:
+            db.execute("UPDATE works SET title='Ga Đêm · Ảnh từ tab'")
+            db.execute("UPDATE chapters SET resume=8")
+            original = tuple(db.execute("SELECT id, work, pages, resume FROM chapters").fetchone())
+
+        self.assertEqual(receive(cover=cover), {"ok": True, "pages": 1})
+        self.assertEqual(receive(cover="invalid"), {"ok": True, "pages": 1})
+        with store.database() as db:
+            work, = db.execute("SELECT id, title, cover, original_lang FROM works").fetchall()
+            chapter, = db.execute("SELECT id, work, pages, resume FROM chapters").fetchall()
+        self.assertEqual(work["title"], "Ga Đêm")
+        self.assertIsNone(work["original_lang"])
+        path = Path(work["cover"])
+        self.assertEqual(path.parent, store.ROOT / "covers" / work["id"])
+        self.assertEqual(path.read_bytes(), image.getvalue())
+        self.assertEqual(tuple(chapter), original)
+
+    def test_reader_batch_groups_catalog_chapters_and_keeps_completed_jobs(self):
+        series = "https://reader.example/manga/abc"
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+        messages = [
+            dict(capture, mode="rendered", source=f"{series}/chapter-{number}", chapter=str(number),
+                 seriesSource=series, batchCapture=True)
+            for number in (2, 3)
+        ]
+
+        def receive(message):
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, (message, chunk, page, finish))))[0]
+
+        for message in messages:
+            self.assertEqual(receive(message), {"ok": True, "pages": 1})
+        with store.database() as db:
+            chapters = db.execute("SELECT work, number FROM chapters ORDER BY number").fetchall()
+            work, = db.execute("SELECT id,description FROM works").fetchall()
+            db.execute("UPDATE inbox SET state='done'")
+        self.assertEqual(work["description"], series)
+        self.assertEqual([tuple(chapter) for chapter in chapters], [(work["id"], "2"), (work["id"], "3")])
+        self.assertEqual(receive(messages[0]), {"ok": True, "pages": 1})
+        self.assertEqual([job["state"] for job in self.inbox()], ["done", "done"])
+
+        with self.assertRaisesRegex(ValueError, "cùng website"):
+            receive(dict(messages[0], seriesSource="https://other.example/manga/xyz"))
+
 
 class StatusAndDuplicateTests(NativeCase):
     def put(self, state, error="", kind="chapter", role="translate", item=EN, metadata=None):
@@ -291,6 +366,30 @@ class StatusAndDuplicateTests(NativeCase):
 
     def send(self, payload, **kwargs):
         return self.run_handle(frame(payload), **kwargs)
+
+    def save_chapter(self, item):
+        page = self.tmp / (item + ".png")
+        page.touch()
+        with store.database() as db:
+            db.execute("INSERT OR IGNORE INTO works(id,title) VALUES(?,?)", (EN, "Ga Đêm"))
+            db.execute("INSERT INTO chapters(id,work,pages) VALUES(?,?,?)",
+                       (item, EN, json.dumps([str(page)])))
+        return page
+
+    def test_targeted_status_reports_saved_pages_and_keeps_old_job_visible(self):
+        self.put("processing")
+        with store.database() as db:
+            db.execute("INSERT INTO inbox_progress SELECT id,2,3 FROM inbox")
+        for index in range(native.STATUS_LIMIT + 1):
+            self.put("pending", item="%08d-0000-0000-0000-000000000000" % index)
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        job = result["jobs"][0]
+        self.assertEqual((job["item"], job["state"], job["completed"], job["total"]),
+                         (EN, "processing", 2, 3))
+        with store.database() as db:
+            db.execute("UPDATE inbox SET state='pending' WHERE item=?", (EN,))
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertNotIn("total", result["jobs"][0])
 
     def test_status_is_read_only_and_does_not_launch(self):
         self.put("failed", "MangaDex đang giới hạn yêu cầu. Thử lại sau.")
@@ -311,6 +410,18 @@ class StatusAndDuplicateTests(NativeCase):
         self.assertEqual(result["jobs"], [])
         with self.assertRaises(ValueError):
             self.send({"kind": "status"}, caller="chrome-extension://evil/")
+
+    def test_status_reports_current_desktop_theme_and_ignores_invalid_state(self):
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
+        for mode, accent in (("dark", "#59B86D"), ("light", "#4A8EE0")):
+            save_companion_theme(mode, accent)
+            result, launch = self.send({"kind": "status"}, python=False)
+            self.assertEqual(result["appearance"], {"mode": mode, "accent": accent})
+            launch.assert_not_called()
+        companion_theme_path().write_text("dark invalid-accent\n", encoding="ascii")
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
 
     def test_status_shows_cataloged_chapter_number_and_keeps_unknown_jobs(self):
         self.put("done", item=EN)
@@ -355,10 +466,24 @@ class StatusAndDuplicateTests(NativeCase):
 
     def test_done_is_not_requeued_without_force(self):
         self.put("done")
+        self.save_chapter(EN)
         result, launch = self.send({"kind": "chapter", "id": EN, "role": "translate"})
         self.assertEqual(result, {"ok": True, "duplicate": "done"})
         launch.assert_not_called()
         self.assertEqual(self.inbox()[0]["state"], "done")
+
+    def test_missing_saved_page_clears_completion_and_allows_reimport(self):
+        self.put("done")
+        page = self.save_chapter(EN)
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertEqual(result["jobs"][0]["state"], "done")
+        page.unlink()
+        result, _ = self.send({"kind": "status", "chapter": EN})
+        self.assertEqual(result["jobs"][0]["state"], "failed")
+        result, launch = self.send({"kind": "chapter", "id": EN, "role": "translate"})
+        self.assertEqual(result, {"ok": True})
+        launch.assert_called_once()
+        self.assertEqual(self.inbox()[0]["state"], "pending")
 
     def test_force_requeues_done(self):
         self.put("done")
@@ -380,6 +505,7 @@ class StatusAndDuplicateTests(NativeCase):
 
     def test_batch_counts_duplicates_and_launches_once(self):
         self.put("done", item=VI)
+        self.save_chapter(VI)
         result, launch = self.send({"kind": "batch", "ids": [EN, VI, ID3, EN], "role": "translate"})
         self.assertEqual(result, {"ok": True, "queued": 2, "duplicate": 1})
         launch.assert_called_once()

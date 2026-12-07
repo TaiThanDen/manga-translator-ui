@@ -9,13 +9,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 from qfluentwidgets import BodyLabel, FluentIcon as FIF, LineEdit, ListWidget, PrimaryPushButton, PushButton
+from services import translate_ui
 from ui.secondary_pages.fluent_dialog import DialogCode, FluentSecondaryDialog
-
-
-def _default_t(text: str, **kwargs) -> str:
-    if kwargs:
-        return text.format(**kwargs)
-    return text
 
 
 class ModelSelectorDialog(FluentSecondaryDialog):
@@ -26,23 +21,23 @@ class ModelSelectorDialog(FluentSecondaryDialog):
     def __init__(
         self,
         models: list[str],
-        title: str = "选择模型",
-        prompt: str = "可用模型：",
+        title: str | None = None,
+        prompt: str | None = None,
         parent=None,
         t_func: Callable[..., str] | None = None,
     ):
         super().__init__(parent)
         self.models = models
         self.selected_model = None
-        self._t = t_func or _default_t
+        self._t = t_func or translate_ui
 
-        self.setWindowTitle(title)
+        self.setWindowTitle(title if title is not None else self._t("Select Model"))
         self.setMinimumWidth(520)
         self.setMinimumHeight(420)
         self.setModal(True)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
 
-        self._setup_ui(prompt)
+        self._setup_ui(prompt if prompt is not None else self._t("Available models:"))
         self._populate_list()
 
     def _setup_ui(self, prompt: str):
@@ -118,8 +113,8 @@ class ModelSelectorDialog(FluentSecondaryDialog):
     @staticmethod
     def get_model(
         models: list[str],
-        title: str = "选择模型",
-        prompt: str = "可用模型：",
+        title: str | None = None,
+        prompt: str | None = None,
         parent=None,
         t_func: Callable[..., str] | None = None,
     ) -> tuple[str | None, bool]:

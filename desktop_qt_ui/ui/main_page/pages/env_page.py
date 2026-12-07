@@ -1,4 +1,4 @@
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QVariantAnimation
+from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRectF, Qt, QVariantAnimation
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QBoxLayout, QGraphicsOpacityEffect, QStackedWidget, QStyle, QTabBar, QVBoxLayout, QWidget,
@@ -6,6 +6,11 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     HorizontalSeparator, PrimaryPushButton, ScrollArea, ThemeColor, TitleLabel,
     isDarkTheme, qconfig, setCustomStyleSheet, themeColor,
+)
+
+from desktop_qt_ui.ui.mangat_reader_controls import (
+    DARK_CARD_BACKGROUND, DARK_READER_BACKGROUND, DARK_READER_BORDER, DARK_READER_INK,
+    DARK_READER_MUTED,
 )
 
 
@@ -90,6 +95,51 @@ class ApiTabBar(QTabBar):
         painter.drawRoundedRect(self.indicator, 1.5, 1.5)
 
 
+class ApiTabStack(QStackedWidget):
+    """Slide the selected scroll area inside the stack's clipped bounds."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(200)
+        self._slide.setEndValue(0)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide.valueChanged.connect(self._position_page)
+
+    def slide_to(self, index):
+        previous = self.currentIndex()
+        if index == previous or self.widget(index) is None:
+            return
+        self._finish_slide()
+        self.setCurrentIndex(index)
+        if previous < 0 or not self.isVisible() or not api_motion_enabled(self):
+            return
+
+        distance = min(64, self.width() // 5)
+        forward = (index > previous) != self.isRightToLeft()
+        offset = distance if forward else -distance
+        self._slide.setStartValue(offset)
+        self._position_page(offset)
+        self._slide.start()
+
+    def _position_page(self, offset):
+        if page := self.currentWidget():
+            page.move(self.contentsRect().topLeft() + QPoint(offset, 0))
+
+    def _finish_slide(self):
+        if self._slide.state() == self._slide.State.Running:
+            self._slide.stop()
+            self._position_page(0)
+
+    def hideEvent(self, event):
+        self._finish_slide()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._finish_slide()
+
+
 class ApiActionButton(PrimaryPushButton):
     def __init__(self, text):
         super().__init__()
@@ -168,19 +218,24 @@ class ApiPage(QWidget):
 
     def apply_theme(self):
         dark = isDarkTheme()
-        fg, muted = ("#eaf2fc", "#b4c6db") if dark else ("#152337", "#4b5d75")
+        fg, muted = (DARK_READER_INK, DARK_READER_MUTED) if dark else ("#152337", "#4b5d75")
         accent = themeColor().name() if dark else ThemeColor.DARK_2.name()
-        pale = "#263b53" if dark else "#e7f1fd"
-        canvas, surface, border = ("#1a222d", "#212c3b", "#384b62") if dark else ("#f6f9fd", "#ffffff", "#d8e5f4")
+        shade = themeColor()
+        shade.setAlpha(40 if dark else 26)
+        pale = shade.name(QColor.NameFormat.HexArgb)
+        canvas = DARK_READER_BACKGROUND if dark else "#f6f9fd"
+        surface, border = (DARK_CARD_BACKGROUND, DARK_READER_BORDER) if dark else ("#ffffff", "#d8e5f4")
         self.setStyleSheet(f"""
             QWidget[apiWorkspace="true"], QWidget#apiViewport, QWidget#apiTabContent {{ background: {canvas}; }}
             QLabel#apiPageTitle {{ color: {fg}; }}
             QTabBar#apiTabs::tab {{ background: transparent; color: {muted};
-                padding: 10px 18px 12px; border: 1px solid transparent; border-radius: 6px; }}
+                padding: 11px 19px 13px; border: 0; }}
             QTabBar#apiTabs::tab:selected {{ color: {accent}; font-weight: 600; }}
-            QTabBar#apiTabs::tab:hover {{ background: {pale}; }}
-            QTabBar#apiTabs::tab:focus {{ border-color: {accent}; }}
             QWidget#apiPanel {{ background: {surface}; border: 1px solid {border}; border-radius: 9px; }}
+            QFrame#apiRouteNode {{ background: {canvas}; border: 1px solid {border}; border-radius: 7px; }}
+            QFrame#apiRouteNode[primaryRoute="true"] {{ background: {pale}; border-color: {accent}; }}
+            QLabel#apiRouteDetail, QLabel#apiTableCaption {{ color: {muted}; }}
+            QFrame#apiTableRule {{ background: {border}; border: 0; }}
             QWidget#apiTableHeader {{ background: {pale}; border-radius: 5px; }}
             QWidget#apiNoticeIcon {{ background: {pale}; border-radius: 10px; }}
             QLabel#apiStatus {{ background: {pale}; color: {muted}; border-radius: 6px; padding: 3px 7px; }}
@@ -209,6 +264,9 @@ def _create_scroll_page():
 
 
 def create_env_page(self) -> QWidget:
+    from .api_connections_page import ApiConnectionsPage
+    from .embedding_connections_page import EmbeddingConnectionsPage
+
     page = ApiPage()
     layout = QVBoxLayout(page)
     layout.setContentsMargins(24, 20, 24, 16)
@@ -224,11 +282,18 @@ def create_env_page(self) -> QWidget:
 
     self.env_tab_widget = ApiTabBar(page)
     self.env_tab_widget.setAccessibleName(self._t("API Connections"))
-    self.env_stack = QStackedWidget(page)
-    self.env_tab_title_keys = ("Translation", "OCR", "Colorization", "Render")
+    self.env_stack = ApiTabStack(page)
+    self.env_tab_title_keys = ("All API keys", "Translation", "OCR", "Colorization", "Render", "Embedding")
     layout.addWidget(self.env_tab_widget)
     layout.addWidget(HorizontalSeparator())
     layout.addWidget(self.env_stack, 1)
+
+    key_page, key_layout = _create_scroll_page()
+    self.api_connections_page = ApiConnectionsPage(self, key_page.widget())
+    key_layout.addWidget(self.api_connections_page)
+    key_layout.addStretch()
+    self.env_stack.addWidget(key_page)
+    self.env_tab_widget.addTab(self._t(self.env_tab_title_keys[0]))
 
     for title_key, page_attr, layout_attr in (
         ("Translation", "env_translation_page", "env_group_container_layout"),
@@ -242,11 +307,19 @@ def create_env_page(self) -> QWidget:
         self.env_stack.addWidget(tab_page)
         self.env_tab_widget.addTab(self._t(title_key))
 
+    embedding_scroll, embedding_layout = _create_scroll_page()
+    self.embedding_connections_page = EmbeddingConnectionsPage(self)
+    embedding_layout.addWidget(self.embedding_connections_page)
+    embedding_layout.addStretch()
+    self.env_stack.addWidget(embedding_scroll)
+    self.env_tab_widget.addTab(self._t("Embedding"))
+
     def switch_tab(index):
-        self.env_stack.setCurrentIndex(index)
+        self.env_stack.slide_to(index)
+        if index == 0:
+            self.api_connections_page.refresh()
         for update in getattr(self, "_api_slot_summaries", ()):
             update()
-        reveal_api_content(self.env_stack.currentWidget().widget())
 
     self.env_tab_widget.currentChanged.connect(switch_tab)
     return page

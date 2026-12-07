@@ -1,6 +1,11 @@
 import _bootstrap  # noqa: F401, I001
 import builtins
 import importlib.util
+import io
+import json
+from urllib.error import HTTPError
+
+import pytest
 from desktop_qt_ui.core import git_update_helpers
 from services import update_service
 from services.update_service import UpdateInfo, compare_versions
@@ -44,79 +49,60 @@ def test_git_commands_use_no_window_creation_flags_and_disable_prompts(monkeypat
 
 
 def test_update_info_reports_only_newer_release_as_available():
-    newer = UpdateInfo("2.2.10", "2.2.11", "https://example.test", "", "")
-    same = UpdateInfo("2.2.10", "2.2.10", "https://example.test", "", "")
-    unknown = UpdateInfo("unknown", "unknown", "https://example.test", "", "")
+    newer = UpdateInfo("2.2.10", "2.2.11", "https://example.test", "")
+    same = UpdateInfo("2.2.10", "2.2.10", "https://example.test", "")
+    unknown = UpdateInfo("unknown", "unknown", "https://example.test", "")
     assert newer.is_update_available
     assert not same.is_update_available
     assert not unknown.is_update_available
 
 
-def test_update_info_reports_remote_commit_gap_without_version_change():
-    info = UpdateInfo(
-        "2.2.10",
-        "2.2.10",
-        "https://example.test/commit/remote",
-        "",
-        "",
-        current_commit="local",
-        latest_commit="remote",
-        commits_behind=2,
-    )
+def test_fetch_latest_release_reads_published_fork_release(monkeypatch):
+    def fake_urlopen(request, *, timeout):
+        assert request.full_url == (
+            "https://api.github.com/repos/TaiThanDen/manga-translator-ui/releases/latest"
+        )
+        assert timeout == 10
+        release = {"tag_name": "v2.2.10", "body": "MangaT release notes"}
+        return io.BytesIO(json.dumps(release).encode())
+
+    monkeypatch.setattr(update_service, "urlopen", fake_urlopen)
+
+    info = update_service.fetch_latest_release("2.2.9")
+
     assert info.is_update_available
-
-
-def test_fetch_latest_release_reads_matching_remote_changelog(monkeypatch):
-    requested_files = []
-
-    def fake_remote_file(_root, _branch, relative_path, **_kwargs):
-        requested_files.append(relative_path)
-        return {
-            "packaging/VERSION": "v2.2.10",
-            "doc/CHANGELOG_v2.2.10.md": "# v2.2.10 更新日志\n\n- 修复更新流程",
-        }[relative_path]
-
-    monkeypatch.setattr(update_service, "git_executable", lambda _root: "git")
-    monkeypatch.setattr(
-        update_service, "current_commit", lambda _root, **_kwargs: "local-commit"
-    )
-    monkeypatch.setattr(update_service, "fetch_origin", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        update_service,
-        "remote_commit",
-        lambda _root, _branch, **_kwargs: "remote-commit",
-    )
-    monkeypatch.setattr(update_service, "remote_file", fake_remote_file)
-    monkeypatch.setattr(update_service, "commits_behind", lambda *_args, **_kwargs: 1)
-
-    info = update_service.fetch_latest_release("2.2.9", branch="main")
-
-    assert requested_files == [
-        "packaging/VERSION",
-        "doc/CHANGELOG_v2.2.10.md",
-    ]
-    assert info.release_notes.startswith("# v2.2.10 更新日志")
+    assert info.release_notes == "MangaT release notes"
     assert info.release_url == (
-        "https://github.com/hgmzhn/manga-translator-ui/releases/tag/v2.2.10"
+        "https://github.com/TaiThanDen/manga-translator-ui/releases/tag/v2.2.10"
     )
 
 
-def test_launch_update_maintenance_passes_confirmed_branch_without_environment_flags(
-    monkeypatch,
-):
-    captured = {}
+@pytest.mark.parametrize("flag", ["draft", "prerelease"])
+def test_unpublished_or_prerelease_build_does_not_offer_update(monkeypatch, flag):
+    release = {"tag_name": "v99.0", flag: True}
+    monkeypatch.setattr(
+        update_service, "urlopen",
+        lambda *_args, **_kwargs: io.BytesIO(json.dumps(release).encode()),
+    )
 
-    def fake_popen(args, **kwargs):
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        return object()
+    assert not update_service.fetch_latest_release("2.2.9").is_update_available
 
-    monkeypatch.setattr(update_service.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(update_service.sys, "platform", "win32")
 
-    assert update_service.launch_update_maintenance("beta")
-    assert captured["args"][-3:] == ["--auto-update", "--branch", "beta"]
-    assert "env" not in captured["kwargs"]
+def test_missing_release_does_not_offer_update_but_other_http_errors_surface(monkeypatch):
+    status = 404
+
+    def fake_urlopen(request, *, timeout):
+        raise HTTPError(request.full_url, status, "HTTP error", {}, None)
+
+    monkeypatch.setattr(update_service, "urlopen", fake_urlopen)
+
+    info = update_service.fetch_latest_release("2.2.9")
+    assert info.latest_version == ""
+    assert not info.is_update_available
+
+    status = 503
+    with pytest.raises(HTTPError):
+        update_service.fetch_latest_release("2.2.9")
 
 
 def test_automatic_full_update_skips_confirmation(monkeypatch):
@@ -154,6 +140,8 @@ def test_restart_desktop_ui_uses_current_maintenance_interpreter(monkeypatch):
 
     monkeypatch.setattr(maintenance_launch.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(maintenance_launch.sys, "platform", "win32")
+    monkeypatch.setattr(maintenance_launch.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(maintenance_launch.subprocess, "DETACHED_PROCESS", 0x8, raising=False)
 
     assert maintenance_launch.restart_desktop_ui()
     assert captured["args"] == [

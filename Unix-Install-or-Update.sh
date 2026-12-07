@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
-REPO_URL="${MANGAT_REPO_URL:-https://github.com/hgmzhn/manga-translator-ui.git}"
+REPO_URL="${MANGAT_REPO_URL:-https://github.com/TaiThanDen/manga-translator-ui.git}"
 ENV_DIR="$SCRIPT_DIR/.venv"
 ENV_PYTHON="$ENV_DIR/bin/python"
 UV=""

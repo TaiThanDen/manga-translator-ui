@@ -16,7 +16,6 @@ from qfluentwidgets import (
     PopUpAniStackedWidget,
     PrimaryPushButton,
     PushButton,
-    SegmentedWidget,
     SimpleCardWidget,
     ToolButton,
 )
@@ -28,6 +27,7 @@ from editor.editor_controller import EditorController
 from editor.editor_logic import EditorLogic
 from editor.editor_model import EditorModel
 from services import get_config_service, get_i18n_manager
+from ui.widgets.motion_widgets import SegmentedWidget
 from ui.widgets.editor_toolbar import EditorToolbar
 from ui.widgets.file_list_view import FileListView
 from ui.widgets.hover_hint import set_hover_hint
@@ -832,6 +832,8 @@ class EditorView(QWidget):
         self.rich_text_editor.move(x, y)
 
     def hideEvent(self, event):
+        if getattr(self, "lettering", None) and self.lettering.key is not None:
+            self.lettering.cancel()
         editor = self.rich_text_editor
         if editor is not None:
             # Preserve only an actually visible popup. If the user previously
@@ -1201,6 +1203,10 @@ class EditorView(QWidget):
         file_buttons_layout.addStretch()
         right_layout.addWidget(file_button_widget)
 
+        from ui.editor.lettering import EditorLettering
+
+        self.lettering = EditorLettering(self, right_layout)
+
         # 文件列表
         file_list_card = CardWidget()
         file_list_layout = QVBoxLayout(file_list_card)
@@ -1229,8 +1235,10 @@ class EditorView(QWidget):
 
     def _apply_editor_style(self, theme: str | None = None):
         """刷新画布和自定义颜色控件的主题。"""
+        from ui.theme import apply_charcoal_workspace
         from ui.widgets.color_picker import ColorPickerWidget
 
+        apply_charcoal_workspace(self)
         if self.toolbar is not None:
             self.toolbar.refresh_theme()
         if self.graphics_view is not None:

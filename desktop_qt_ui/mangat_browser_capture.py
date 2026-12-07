@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
 import mangat_store as store
@@ -24,8 +24,8 @@ def field(message, key, limit):
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
-def rendered_source(request):
-    value = field(request, "source", 1600)
+def rendered_source(request, key="source"):
+    value = field(request, key, 1600)
     if not value or re.search(r"[\x00-\x20\x7f\\]", value):
         raise ValueError("Địa chỉ trang đọc không hợp lệ.")
     parts = urlsplit(value)
@@ -35,13 +35,50 @@ def rendered_source(request):
     return parts.geturl()
 
 
+def cache_cover(encoded, work):
+    from io import BytesIO
+
+    from PIL import Image
+
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= MAX_CHUNK_BYTES * 4 // 3:
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+            if image.width > 256 or image.height > 384:
+                return None
+            image.load()
+        folder = store.library_root() / "covers" / work
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (hashlib.sha256(data).hexdigest() + ".jpg")
+        if not path.is_file():
+            with NamedTemporaryFile(dir=folder, delete=False) as output:
+                temp = Path(output.name)
+                try:
+                    output.write(data)
+                    output.close()
+                    temp.replace(path)
+                finally:
+                    temp.unlink(missing_ok=True)
+        return str(path)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
 def receive(request, read, reply):
     from PIL import Image
 
     mode = request.get("mode", "mangadex")
+    series_url = ""
     if mode == "rendered":
         source_url = rendered_source(request)
         edition_key = source_url + "\n" + field(request, "chapter", 40)
+        if request.get("seriesSource"):
+            series_url = rendered_source(request, "seriesSource")
+            chapter_site, series_site = urlsplit(source_url), urlsplit(series_url)
+            if (chapter_site.scheme, chapter_site.netloc.lower()) != (series_site.scheme, series_site.netloc.lower()):
+                raise ValueError("Danh sách chương phải nằm trên cùng website với chương.")
+            edition_key += "\nseries:" + series_url
     elif mode == "mangadex":
         edition_key = store.identifier(request.get("id"))
         source_url = f"https://mangadex.org/chapter/{edition_key}"
@@ -109,7 +146,8 @@ def receive(request, read, reply):
             digest.update(f":{page_size}:{number}:".encode())
             reply({"ok": True})
 
-        if read().get("kind") != "finish":
+        finish = read()
+        if finish.get("kind") != "finish":
             raise ValueError("Lượt gửi ảnh chưa hoàn tất.")
         identity = digest.hexdigest()
         (folder / "capture.json").write_text(json.dumps({
@@ -124,14 +162,16 @@ def receive(request, read, reply):
             if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not destination.is_dir():
                 raise
         pages = [str(destination / name) for name in names]
-        return register_capture(request, edition_key, source_url, identity, pages, numbers)
+        return register_capture(request, edition_key, source_url, identity, pages, numbers, series_url,
+                                cover_data=finish.get("cover"))
 
 
-def register_capture(request, edition_key, source_url, identity, pages, numbers):
-    edition = hashlib.sha256(edition_key.encode()).hexdigest()[:20]
+def register_capture(request, edition_key, source_url, identity, pages, numbers, series_url="", *, cover_data=None):
+    work_key = "series:" + series_url if series_url else edition_key
+    edition = hashlib.sha256(work_key.encode()).hexdigest()[:20]
     work = "local-work-tab-" + edition
     chapter = "local-tab-" + identity[:24]
-    name = field(request, "title", 400) or urlsplit(source_url).hostname
+    name = field(request, "title", 400)
     number = field(request, "chapter", 40)
     title = f"Chương {number} · Ảnh từ tab" if number else "Ảnh từ tab"
     language = field(request, "language", 10).lower()
@@ -142,20 +182,22 @@ def register_capture(request, edition_key, source_url, identity, pages, numbers)
     elif len(numbers) > 1:
         title += f" · {len(numbers)} trang"
 
+    cover = cache_cover(cover_data, work)
     with store.database() as db:
         db.execute(
-            "INSERT INTO works(id,title,original_lang,description) VALUES(?,?,NULL,?) "
-            "ON CONFLICT(id) DO UPDATE SET updated=CURRENT_TIMESTAMP",
-            (work, name + " · Ảnh từ tab", source_url),
+            "INSERT INTO works(id,title,cover,original_lang,description) VALUES(?,?,?,NULL,?) "
+            "ON CONFLICT(id) DO UPDATE SET title=coalesce(?,works.title), "
+            "cover=coalesce(excluded.cover,works.cover), updated=CURRENT_TIMESTAMP",
+            (work, name or urlsplit(source_url).hostname, cover, series_url or source_url, name or None),
         )
         db.execute(
             "INSERT OR IGNORE INTO chapters(id,work,number,title,language,groups_text,pages) "
             "VALUES(?,?,?,?,?,?,?)",
             (chapter, work, number, title, language, field(request, "group", 300), json.dumps(pages)),
         )
+        conflict = "DO NOTHING" if request.get("batchCapture") is True else "DO UPDATE SET state='pending', error=''"
         db.execute(
             "INSERT INTO inbox(kind,item,role,metadata) VALUES('browser',?,'translate',NULL) "
-            "ON CONFLICT(kind,item,role) DO UPDATE SET state='pending', error=''",
-            (chapter,),
+            "ON CONFLICT(kind,item,role) " + conflict, (chapter,)
         )
     return {"ok": True, "pages": len(pages)}

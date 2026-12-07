@@ -154,6 +154,7 @@ class Upscaler(str, Enum):
 
 class RenderConfig(BaseModel):
     mangat_reader_dialogue_style: bool = False
+    mangat_reader_lettering_samples: dict[str, str] = Field(default_factory=dict)
     renderer: Renderer = Renderer.default
     """Rendering engine selection."""
     force_strict_layout: bool = False
@@ -268,6 +269,7 @@ class UpscaleConfig(BaseModel):
 class TranslatorConfig(BaseModel):
     mangat_context: list[dict[str, str]] = Field(default_factory=list)
     mangat_page_continuity: bool = False
+    mangat_review_untracked_pronouns: bool = False
     mangat_scene_translation: bool = False
     mangat_rag_work: str = ""
     translator: Translator = Translator.openai_hq
@@ -376,7 +378,7 @@ class InpainterConfig(BaseModel):
 
     inpainter: Inpainter = Inpainter.lama_large
     """Inpainting model to use"""
-    inpainting_size: int = 2048
+    inpainting_size: int = 1280
     """Size of image used for inpainting (too large will result in OOM)"""
     inpainting_precision: InpaintPrecision = InpaintPrecision.bf16
     """Inpainting precision for lama, use bf16 while you can."""

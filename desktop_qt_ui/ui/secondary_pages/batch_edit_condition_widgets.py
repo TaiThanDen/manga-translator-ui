@@ -10,13 +10,10 @@ from __future__ import annotations
 import copy
 from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt, pyqtSignal
+from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget, QWIDGETSIZE_MAX
 from qfluentwidgets import (
     CaptionLabel,
-    CheckBox,
-    DoubleSpinBox,
-    SpinBox,
     FluentIcon as FIF,
     LineEdit,
     PushButton,
@@ -24,6 +21,8 @@ from qfluentwidgets import (
     ToolButton,
 )
 
+from ui.widgets.motion_widgets import SwitchButton, DoubleSpinBox, SpinBox
+from ui.widgets.motion_curves import motion_enabled
 from services.batch_edit_engine import (
     FIELDS,
     FIELDS_BY_KEY,
@@ -99,12 +98,18 @@ class _TextValueEditor(_ValueEditor):
 
 
 class _EnumValueEditor(_ValueEditor):
-    def __init__(self, spec: FieldSpec, parent=None):
+    _LABELS = {
+        "h": "Horizontal", "v": "Vertical", "auto": "Auto",
+        "left": "alignment_left", "center": "alignment_center", "right": "alignment_right",
+    }
+
+    def __init__(self, spec: FieldSpec, t_func: Callable, parent=None):
         super().__init__(parent)
+        self._t = t_func
         self._field_key = spec.key
         self._combo = ComboBox(self)
         for choice in spec.choices:
-            self._combo.addItem(choice, userData=choice)
+            self._combo.addItem(self._t(self._LABELS.get(choice, choice)), userData=choice)
         self._combo.currentIndexChanged.connect(self.changed)
         _row(self).addWidget(self._combo, 1)
 
@@ -117,15 +122,31 @@ class _EnumValueEditor(_ValueEditor):
         index = self._combo.findData(str(value or ""))
         self._combo.setCurrentIndex(index if index >= 0 else 0)
 
+    def refresh_ui_texts(self) -> None:
+        for index in range(self._combo.count()):
+            choice = self._combo.itemData(index)
+            self._combo.setItemText(index, self._t(self._LABELS.get(choice, choice)))
+
+
+class _LineSpacingSpinBox(DoubleSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        # Let the enclosing scroll area handle the gesture, even while editing.
+        event.ignore()
+
 
 class _NumberValueEditor(_ValueEditor):
-    def __init__(self, integer: bool, parent=None):
+    def __init__(self, spec: FieldSpec, parent=None):
         super().__init__(parent)
-        if integer:
+        if spec.integer:
             self._spin = SpinBox(self)
             self._spin.setRange(-100000, 100000)
         else:
-            self._spin = DoubleSpinBox(self)
+            spin_type = _LineSpacingSpinBox if spec.key == "line_spacing" else DoubleSpinBox
+            self._spin = spin_type(self)
             self._spin.setRange(-100000.0, 100000.0)
             self._spin.setDecimals(3)
             self._spin.setSingleStep(0.05)
@@ -144,11 +165,11 @@ class _NumberValueEditor(_ValueEditor):
 
 
 class _RangeValueEditor(_ValueEditor):
-    def __init__(self, integer: bool, t_func: Callable, parent=None):
+    def __init__(self, spec: FieldSpec, t_func: Callable, parent=None):
         super().__init__(parent)
         self._t = t_func
-        self._low = _NumberValueEditor(integer, self)
-        self._high = _NumberValueEditor(integer, self)
+        self._low = _NumberValueEditor(spec, self)
+        self._high = _NumberValueEditor(spec, self)
         self._separator = CaptionLabel(self._t("to"), self)
         self._low.changed.connect(self.changed)
         self._high.changed.connect(self.changed)
@@ -273,10 +294,10 @@ def build_value_editor(
     if op in VALUELESS_OPS:
         return None
     if spec.kind == KIND_NUMBER:
-        editor = _RangeValueEditor(spec.integer, t_func, parent) if op == "between" \
-            else _NumberValueEditor(spec.integer, parent)
+        editor = _RangeValueEditor(spec, t_func, parent) if op == "between" \
+            else _NumberValueEditor(spec, parent)
     elif spec.kind == KIND_ENUM:
-        editor = _EnumValueEditor(spec, parent)
+        editor = _EnumValueEditor(spec, t_func, parent)
     elif spec.kind == KIND_COLOR:
         editor = _ColorValueEditor(t_func, config_service, op == "color_near", parent)
     elif spec.kind == KIND_BOOL:
@@ -349,6 +370,7 @@ class ConditionRow(QWidget):
             item = self._value_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._editor = build_value_editor(
             self._current_spec(),
@@ -421,16 +443,58 @@ class _ActionCard(SimpleCardWidget):
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(12, 10, 12, 10)
         self._root.setSpacing(8)
-        self.enabled_box = CheckBox(self._t(title_key), self)
-        self.enabled_box.toggled.connect(self._on_toggled)
-        self._root.addWidget(self.enabled_box)
+        self.enabled_box = SwitchButton(self._t(title_key), self)
+        self.enabled_box.checkedChanged.connect(self._on_toggled)
+        header = QHBoxLayout()
+        header.addWidget(self.enabled_box, 1)
+        self.disclosure = ToolButton(FIF.CHEVRON_RIGHT, self)
+        self.disclosure.setCheckable(True)
+        self.disclosure.setEnabled(False)
+        self.disclosure.toggled.connect(self._set_expanded)
+        header.addWidget(self.disclosure)
+        self._root.addLayout(header)
         self.body = QWidget(self)
         self.body.setEnabled(False)
+        self.body.hide()
         self._root.addWidget(self.body)
+        self._expand_animation = QPropertyAnimation(self.body, b"maximumHeight", self)
+        self._expand_animation.setDuration(170)
+        self._expand_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._expand_animation.finished.connect(self._finish_expansion)
+        self._refresh_disclosure()
 
     def _on_toggled(self, checked: bool) -> None:
         self.body.setEnabled(checked)
+        self.disclosure.setEnabled(checked)
+        self.disclosure.setChecked(checked)
         self.changed.emit()
+
+    def _refresh_disclosure(self):
+        key = "Collapse action details" if self.disclosure.isChecked() else "Expand action details"
+        self.disclosure.setIcon(FIF.DOWN if self.disclosure.isChecked() else FIF.CHEVRON_RIGHT)
+        self.disclosure.setAccessibleName(self._t(key))
+        self.disclosure.setToolTip(self._t(key))
+
+    def _set_expanded(self, expanded: bool):
+        self._expand_animation.stop()
+        self._refresh_disclosure()
+        if not self.isVisible() or not motion_enabled(self):
+            self._finish_expansion()
+            return
+        height = self.body.height() if not self.body.isHidden() else 0
+        if expanded:
+            self.body.setEnabled(True)
+            self.body.setMaximumHeight(height)
+            self.body.show()
+        self._expand_animation.setStartValue(height)
+        self._expand_animation.setEndValue(self.body.sizeHint().height() if expanded else 0)
+        self._expand_animation.start()
+
+    def _finish_expansion(self):
+        expanded = self.disclosure.isChecked()
+        self.body.setVisible(expanded)
+        self.body.setEnabled(self.is_enabled())
+        self.body.setMaximumHeight(QWIDGETSIZE_MAX)
 
     def is_enabled(self) -> bool:
         return self.enabled_box.isChecked()
@@ -447,7 +511,8 @@ class _ActionCard(SimpleCardWidget):
         raise NotImplementedError
 
     def refresh_ui_texts(self) -> None:
-        self.enabled_box.setText(self._t(self._title_key))
+        self.enabled_box.setLabel(self._t(self._title_key))
+        self._refresh_disclosure()
 
 
 class _EntryListActionCard(_ActionCard):
@@ -538,9 +603,9 @@ class _PatternRow(QWidget):
         self.pattern = LineEdit(self)
         self.pattern.setPlaceholderText(self._t("Text or regular expression"))
         self.pattern.setClearButtonEnabled(True)
-        self.regex = CheckBox(self._t("Regex"), self)
+        self.regex = SwitchButton(self._t("Regex"), self)
         self.pattern.textChanged.connect(self.changed)
-        self.regex.toggled.connect(self.changed)
+        self.regex.checkedChanged.connect(self.changed)
         layout = _row(self)
         layout.addWidget(self.label)
         layout.addWidget(self.pattern, 1)
@@ -549,7 +614,7 @@ class _PatternRow(QWidget):
     def refresh_ui_texts(self) -> None:
         self.label.setText(self._t("Match text"))
         self.pattern.setPlaceholderText(self._t("Text or regular expression"))
-        self.regex.setText(self._t("Regex"))
+        self.regex.setLabel(self._t("Regex"))
 
 
 class SetFieldsActionCard(_ActionCard):
@@ -602,6 +667,7 @@ class SetFieldsActionCard(_ActionCard):
                 item = holder_layout.takeAt(0)
                 widget = item.widget()
                 if widget is not None:
+                    widget.hide()
                     widget.deleteLater()
             spec = FIELDS_BY_KEY.get(combo.currentData())
             editor = build_value_editor(spec, "set", self._t, self._config_service,

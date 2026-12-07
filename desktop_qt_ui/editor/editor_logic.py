@@ -1,12 +1,12 @@
 import os
 from typing import List
 
-from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_PATTERNS
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QFileDialog
 
 from editor.file_list_model import FileListModel, FileType
-from services import get_config_service, get_logger
+from services import get_config_service, get_logger, translate_ui
 from services.file_list_data_service import (
     KIND_FOLDER,
     FileCatalogSnapshot,
@@ -155,7 +155,7 @@ class EditorLogic(QObject):
     @pyqtSlot(str, int)
     def _on_snapshot_loading(self, channel: str, _generation: int) -> None:
         if channel == self._file_channel:
-            self.file_list_loading.emit("正在加载文件列表...")
+            self.file_list_loading.emit(translate_ui("Loading file list..."))
 
     @pyqtSlot(str, int, object)
     def _on_snapshot_ready(
@@ -264,7 +264,8 @@ class EditorLogic(QObject):
         """Opens a file dialog to add files to the editor's list."""
         last_dir = self._last_open_dir()
         file_paths, _ = QFileDialog.getOpenFileNames(
-            None, "添加文件到编辑器", last_dir, IMAGE_FILE_DIALOG_FILTER
+            None, translate_ui("Add files to editor"), last_dir,
+            f"{translate_ui('Images')} ({IMAGE_FILE_DIALOG_PATTERNS})",
         )
         if file_paths:
             self.add_files(file_paths)

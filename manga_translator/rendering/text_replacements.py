@@ -46,12 +46,12 @@ _DEFAULT_REPLACEMENTS_YAML = r"""# 文本替换规则配置
 common:
   - pattern: "・"
     replace: "·"
-    comment: "统一中点符号"
+    comment: "Normalize middle dots"
 
   - pattern: '\.{3}'
     replace: '…'
     regex: true
-    comment: "三个英文句号转换为一个省略号"
+    comment: "Replace three periods with an ellipsis"
 
   # - pattern: '第(\d+)话'
   #   replace: '第\1話'
@@ -141,7 +141,7 @@ vertical:
   - pattern: '\s{2,}'
     replace: ' '
     regex: true
-    comment: "竖排多余空白压缩为单个"
+    comment: "Collapse repeated whitespace in vertical text"
 
   - pattern: "‥"
     replace: "︰"
@@ -221,7 +221,7 @@ vertical:
     replace: "﹀"
   - pattern: "﹇"
     replace: "［"
-    comment: "方块括号竖排形字形覆盖差，归一回全角走旋转"
+    comment: "Use full-width square brackets for rotation when vertical glyph coverage is poor"
   - pattern: "﹈"
     replace: "］"
   - pattern: "["
@@ -230,7 +230,7 @@ vertical:
     replace: "］"
   - pattern: "……"
     replace: "︙"
-    comment: "六点变三点省略号"
+    comment: "Replace six dots with a three-dot ellipsis"
   - pattern: "…"
     replace: "︙"
   - pattern: "⋯"

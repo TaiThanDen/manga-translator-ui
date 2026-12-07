@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional
 from manga_translator.colorization.prompt_loader import (
     load_ai_colorizer_prompt_template,
 )
-from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_PATTERNS
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -26,7 +26,6 @@ from qfluentwidgets import (
     PushButton,
     RoundMenu,
     ScrollArea,
-    SegmentedWidget,
     SimpleCardWidget,
     TitleLabel,
     ToolButton,
@@ -41,6 +40,7 @@ from qfluentwidgets import (
     TableWidget as QTableWidget,
 )
 
+from ui.widgets.motion_widgets import SegmentedWidget
 from ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
 from ui.widgets.widget_cleanup import delete_widget
@@ -208,7 +208,7 @@ class AIColorizerPromptEditorDialog(FluentSecondaryDialog):
                 self._original_content = handle.read()
         except Exception as exc:
             self._original_content = ""
-            self._set_status(f"Error: {exc}", "error")
+            self._set_status(self._t("Error: {error}", error=exc), "error")
 
         self._data = load_ai_colorizer_prompt_template(self._file_path)
         self._build_template_tab()
@@ -407,7 +407,7 @@ class AIColorizerPromptEditorDialog(FluentSecondaryDialog):
             self,
             self._t("Reference Images"),
             start_dir,
-            f"{IMAGE_FILE_DIALOG_FILTER};;All Files (*)",
+            f"{self._t('Images')} ({IMAGE_FILE_DIALOG_PATTERNS});;{self._t('All Files (*)')}",
         )
         if not file_path:
             return
