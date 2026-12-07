@@ -13,7 +13,10 @@ from desktop_qt_ui.ui.mangat_web_wave import ASSETS
 class LetteringImageEffect(QObject):
     @staticmethod
     def available():
-        return (QApplication.platformName() not in {"offscreen", "minimal"}
+        platform = QApplication.platformName()
+        # Keep a WebEngine child out of the visible Reader's Wayland surface.
+        # The Qt mosaic draws the reveal in the same viewport as the wave.
+        return (not platform.startswith("wayland") and platform not in {"offscreen", "minimal"}
                 and (ASSETS / "dist" / "lettering-image.js").is_file())
 
     def __init__(self, overlay, bounds):

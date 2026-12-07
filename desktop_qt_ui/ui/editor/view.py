@@ -832,6 +832,8 @@ class EditorView(QWidget):
         self.rich_text_editor.move(x, y)
 
     def hideEvent(self, event):
+        if getattr(self, "lettering", None) and self.lettering.key is not None:
+            self.lettering.cancel()
         editor = self.rich_text_editor
         if editor is not None:
             # Preserve only an actually visible popup. If the user previously
@@ -1200,6 +1202,10 @@ class EditorView(QWidget):
         file_buttons_layout.addWidget(self.clear_list_button)
         file_buttons_layout.addStretch()
         right_layout.addWidget(file_button_widget)
+
+        from ui.editor.lettering import EditorLettering
+
+        self.lettering = EditorLettering(self, right_layout)
 
         # 文件列表
         file_list_card = CardWidget()

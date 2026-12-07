@@ -83,6 +83,7 @@ class ConnectionStore:
     preferred: str = ""
     legacy_fallbacks: set[str] = field(default_factory=set)
     legacy_models: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    use_selected_engine: bool = False
 
     @classmethod
     def read(cls, env):
@@ -101,6 +102,7 @@ class ConnectionStore:
             return cls(
                 entries, str(raw.get("preferred") or ""), set(raw.get("legacy_fallbacks", [])),
                 {key: tuple(models) for key, models in raw.get("legacy_models", {}).items()},
+                raw.get("use_selected_engine") is True,
             )
         except (TypeError, ValueError, KeyError, AttributeError):
             return cls()
@@ -110,6 +112,7 @@ class ConnectionStore:
             "entries": [asdict(entry) for entry in self.entries], "preferred": self.preferred,
             "legacy_fallbacks": sorted(self.legacy_fallbacks),
             "legacy_models": self.legacy_models,
+            "use_selected_engine": self.use_selected_engine,
         }, ensure_ascii=False, separators=(",", ":"))
 
     def remap_legacy_slots(self, mapping):
@@ -153,18 +156,27 @@ class ConnectionStore:
         entries = self.entries + legacy
         return sorted(entries, key=lambda entry: entry.id != self.preferred)
 
+    def translation_route(self, env):
+        if self.use_selected_engine:
+            return ()
+        connections = [entry for entry in self.all_connections(env) if entry.candidates()]
+        primary = next((entry for entry in connections if entry.id == self.preferred), None)
+        if primary is None:
+            # Explicitly saved connections take precedence over the engine's legacy environment fields.
+            saved_ids = {entry.id for entry in self.entries}
+            primary = next((entry for entry in connections if entry.id in saved_ids and not entry.fallback), None)
+            if primary is None:
+                primary = next((entry for entry in connections if entry.id in saved_ids or entry.fallback), None)
+        if primary is None:
+            return ()
+        return (primary, *(entry for entry in connections if entry.id != primary.id and entry.fallback))
+
     def candidates(self, env):
-        if not self.preferred:
-            return ()
-        connections = self.all_connections(env)
-        if not any(entry.id == self.preferred and entry.candidates() for entry in connections):
-            return ()
         candidates = {}
-        for entry in connections:
-            if entry.id == self.preferred or entry.fallback:
-                for endpoint in entry.candidates():
-                    signature = (endpoint.api_key, endpoint.base_url, endpoint.model_name)
-                    candidates.setdefault(signature, endpoint)
+        for entry in self.translation_route(env):
+            for endpoint in entry.candidates():
+                signature = (endpoint.api_key, endpoint.base_url, endpoint.model_name)
+                candidates.setdefault(signature, endpoint)
         return tuple(candidates.values())
 
 

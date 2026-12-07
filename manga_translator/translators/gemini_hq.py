@@ -318,6 +318,8 @@ class GeminiHighQualityTranslator(CommonTranslator):
             return []
         if batch_data is None:
             batch_data = []
+        evidence = getattr(ctx, 'mangat_address_evidence', None)
+        visual_inputs = evidence or batch_data
         
         # 保存参数供重试时使用
         _source_lang = source_lang
@@ -333,7 +335,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
 
         # 打印图片信息
         self.logger.info("--- Image Info ---")
-        for i, data in enumerate(batch_data):
+        for i, data in enumerate(visual_inputs):
             image = data.get('image')
             if image is None:
                 self.logger.info(f"Image {i+1}: missing image data (None), skip upload")
@@ -345,7 +347,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
 
         # 准备图片列表（放在最后）- 使用新版 SDK 的 Part 格式
         image_parts = []
-        for i, data in enumerate(batch_data):
+        for i, data in enumerate(visual_inputs):
             image = data.get('image')
             if image is None:
                 self.logger.debug(f"Image [{i + 1}] has no image data; skipping upload")
@@ -378,7 +380,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
         retry_reason = ""
         
         # 发送请求
-        max_retries = self._resolve_max_total_attempts()
+        max_retries = 1 if evidence else self._resolve_max_total_attempts()
         attempt = 0
         is_infinite = max_retries == -1
         last_exception = None
@@ -711,6 +713,8 @@ class GeminiHighQualityTranslator(CommonTranslator):
                     await self._sleep_with_cancel_polling(2)
                     continue
 
+                if evidence:
+                    ctx.mangat_address_image_sent = send_images
                 self._remember_reader_address(ctx, result_text, translations)
                 return translations[:len(texts)]
 

@@ -7,7 +7,7 @@ const MT = (() => {
   const ID = new RegExp('^' + UUID + '$');
   const PAGE = new RegExp('^https://mangadex[.]org/(title|chapter)/(' + UUID + ')(?:[/?#]|$)', 'i');
   const API = 'https://api.mangadex.org';
-  const DEFAULTS = {theme: 'auto', language: 'vi', limit: 200, gapMs: 1000};
+  const DEFAULTS = {theme: 'app', language: 'vi', limit: 200, gapMs: 1000};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   class MtError extends Error {
@@ -191,7 +191,7 @@ const MT = (() => {
     const r = raw && typeof raw === 'object' ? raw : {};
     const lang = typeof r.language === 'string' ? r.language.trim().toLowerCase() : '';
     return {
-      theme: ['auto', 'light', 'dark'].includes(r.theme) ? r.theme : DEFAULTS.theme,
+      theme: ['app', 'system', 'light', 'dark'].includes(r.theme) ? r.theme : DEFAULTS.theme,
       language: /^[a-z]{2,3}(-[a-z]{2,4})?$/.test(lang) ? lang : DEFAULTS.language,
       limit: clamp(r.limit, 10, 1000, DEFAULTS.limit),
       gapMs: clamp(r.gapMs, 500, 5000, DEFAULTS.gapMs)

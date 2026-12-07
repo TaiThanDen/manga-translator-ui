@@ -160,6 +160,10 @@ def database():
                 chapter TEXT NOT NULL, page INTEGER NOT NULL, region INTEGER NOT NULL,
                 PRIMARY KEY(work, language, appearance)
             );
+            CREATE TABLE IF NOT EXISTS reader_global_lettering_samples (
+                language TEXT NOT NULL, appearance TEXT NOT NULL, style TEXT NOT NULL,
+                PRIMARY KEY(language, appearance)
+            );
             CREATE TABLE IF NOT EXISTS memory_sources (
                 memory_id INTEGER PRIMARY KEY REFERENCES memory(id),
                 release_id TEXT NOT NULL REFERENCES chapters(id),
@@ -190,6 +194,11 @@ def database():
             CREATE TABLE IF NOT EXISTS chapter_summaries (
                 chapter TEXT NOT NULL REFERENCES chapters(id),
                 target TEXT NOT NULL, revision TEXT NOT NULL, summary TEXT NOT NULL,
+                PRIMARY KEY(chapter, target)
+            );
+            CREATE TABLE IF NOT EXISTS chapter_address_observations (
+                chapter TEXT NOT NULL REFERENCES chapters(id),
+                target TEXT NOT NULL, revision TEXT NOT NULL, observations TEXT NOT NULL,
                 PRIMARY KEY(chapter, target)
             );
             CREATE TABLE IF NOT EXISTS contrast_notes (
@@ -294,7 +303,7 @@ def enqueue(kind, item, role="translate", metadata=None):
     identifier(item)
     if (kind not in ("title", "chapter", "catalog", "pair")
             or role not in ("translate", "reference", "download")
-            or (role == "download" and kind != "chapter")):
+            or (role == "download" and kind not in ("chapter", "catalog"))):
         raise ValueError("Yêu cầu nhập không hợp lệ.")
     if kind == "pair":
         identifier(metadata.get("reference") if isinstance(metadata, dict) else None)

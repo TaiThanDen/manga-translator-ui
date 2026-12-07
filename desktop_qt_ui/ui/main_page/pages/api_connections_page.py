@@ -52,6 +52,7 @@ class ApiConnectionsPage(QWidget):
         self.return_focus = None
         self.status_labels = []
         self.source_entries = []
+        self.translation_route = ()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -61,7 +62,7 @@ class ApiConnectionsPage(QWidget):
         self.search.textChanged.connect(self.render_rows)
         toolbar.addWidget(self.search, 1)
         self.use_engine = PushButton()
-        self.use_engine.clicked.connect(lambda: self.set_preferred(""))
+        self.use_engine.clicked.connect(self.toggle_selected_engine)
         toolbar.addWidget(self.use_engine)
         self.add = ApiActionButton("")
         self.add.clicked.connect(lambda: self.open_editor(invoker=self.add))
@@ -122,17 +123,16 @@ class ApiConnectionsPage(QWidget):
         return node, caption, title
 
     def update_route(self):
-        preferred = next((entry for entry in self.source_entries if entry.id == self.store.preferred), None)
-        active = bool(preferred and preferred.candidates())
+        primary = self.translation_route[0] if self.translation_route else None
+        pinned = primary is not None and primary.id == self.store.preferred
         self.route_title.setText(self._t("Translation routing"))
         self.route_source[1].setText(self._t("Translation pipeline"))
         self.route_source[2].setText("MangaT")
         label, title = self.route_primary[1:]
-        label.setText(self._t("Preferred API key" if active else "Provider"))
-        title.setText(preferred.name if active else self._t("Selected translation engine"))
+        label.setText(self._t("Preferred API key" if pinned else "Provider"))
+        title.setText(primary.name if primary else self._t("Selected translation engine"))
         title.setToolTip(title.text())
-        fallbacks = [entry.name for entry in self.source_entries
-                     if entry.fallback and entry.id != self.store.preferred and entry.candidates()] if active else []
+        fallbacks = [entry.name for entry in self.translation_route[1:]]
         fallback, label, title = self.route_fallback
         fallback.setVisible(bool(fallbacks))
         self.fallback_arrow.setVisible(bool(fallbacks))
@@ -142,12 +142,12 @@ class ApiConnectionsPage(QWidget):
             fallback_name += f" · +{len(fallbacks) - 1}"
         title.setText(fallback_name)
         title.setToolTip("\n".join(fallbacks))
-        self.hint.setText(self._t("Preferred API routing hint" if active else "API routing hint"))
+        hint = "Preferred API routing hint" if pinned else "Automatic API routing hint" if primary else "API routing hint"
+        self.hint.setText(self._t(hint))
 
     def refresh_texts(self):
         self.search.setPlaceholderText(self._t("Search API keys"))
         self.search.setAccessibleName(self._t("Search API keys"))
-        self.use_engine.setText(self._t("Use selected engine"))
         self.add.setText(self._t("+ Add API connection"))
         self.update_route()
         self.render_rows()
@@ -166,7 +166,8 @@ class ApiConnectionsPage(QWidget):
             env = self.view.controller.config_service.load_env_vars()
         store = ConnectionStore.read(env)
         entries = store.all_connections(env)
-        signature = (store.preferred, entries, self.view.controller.config_service.get_current_preset())
+        signature = (store.preferred, entries, self.view.controller.config_service.get_current_preset(),
+                     store.use_selected_engine)
         if signature == self.snapshot:
             self.update_statuses()
             return
@@ -175,13 +176,15 @@ class ApiConnectionsPage(QWidget):
         self.snapshot = signature
         self.store = store
         self.source_entries = entries
+        self.translation_route = store.translation_route(env)
         self.update_route()
         self.render_rows()
 
     def render_rows(self):
         clear_layout(self.rows)
         self.status_labels.clear()
-        self.use_engine.setVisible(bool(self.store.preferred))
+        self.use_engine.setVisible(bool(self.translation_route or self.store.use_selected_engine))
+        self.use_engine.setText(self._t("Use saved connections" if self.store.use_selected_engine else "Use selected engine"))
         for column, label in enumerate(("Provider", "API Key", "Model", "Status")):
             caption = CaptionLabel(self._t(label))
             caption.setObjectName("apiTableCaption")
@@ -304,9 +307,16 @@ class ApiConnectionsPage(QWidget):
         env = self.view.controller.config_service.load_env_vars()
         store = ConnectionStore.read(env)
         store.preferred = entry_id
+        store.use_selected_engine = False
         if self.commit(store):
             reveal_api_content(self.rows_host)
             self.search.setFocus()
+
+    def toggle_selected_engine(self):
+        env = self.view.controller.config_service.load_env_vars()
+        store = ConnectionStore.read(env)
+        store.use_selected_engine = not store.use_selected_engine
+        self.commit(store)
 
     def close_editor(self, restore_focus=True):
         if self.editor is None:

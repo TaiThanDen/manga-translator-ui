@@ -218,12 +218,7 @@
   "Support the Project": "赞助项目",
   "Support Project Subtitle": "如果觉得项目好用，欢迎赞助支持持续开发。",
   "Sponsor": "给个赞助",
-  "Sponsor Message": "感谢你对项目的支持。国内可扫描微信或支付宝二维码，海外可通过 Ko-fi 赞助。",
-  "WeChat Sponsor": "微信赞赏",
-  "Alipay Sponsor": "支付宝赞助",
-  "International Sponsor": "海外赞助",
-  "International Sponsor Hint": "不方便使用微信或支付宝？可直接通过 Ko-fi 赞助。",
-  "Open Ko-fi": "打开 Ko-fi",
+  "Sponsor Message": "请使用银行应用扫描 VietQR，或使用 OKX 应用扫描 OKX 二维码。",
   "GitHub Repository": "GitHub 仓库",
   "Project Documentation": "MangaT 项目文档",
   "GitHub Commit Hash: {hash}": "GitHub 提交：{hash}",
@@ -1672,5 +1667,13 @@
   "Manga Colorization v2": "漫画上色 v2",
   "OpenAI Colorizer": "OpenAI 上色器",
   "Gemini Colorizer": "Gemini 上色器",
-  "示例：竖排小字压行距": "示例：竖排小字压行距"
+  "示例：竖排小字压行距": "示例：竖排小字压行距",
+  "Embedding": "向量嵌入",
+  "OpenAI-compatible embeddings": "OpenAI 兼容嵌入",
+  "Cloudflare Account ID": "Cloudflare 账户 ID",
+  "Embedding connection help": "此连接会将选定的对话发送给嵌入服务商。当前本地索引使用 {model}。",
+  "Test embedding connection": "测试嵌入连接",
+  "Check embedding connection settings": "请检查所选服务商的账户 ID、API 密钥或 API 地址。",
+  "Embedding connection saved": "嵌入连接已保存。",
+  "Embedding connection did not return valid vectors": "嵌入连接未返回有效向量。"
 }

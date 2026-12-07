@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QApplication, QPushButton, QToolButton, QWidget
 from qfluentwidgets import PushButton, ToolButton, themeColor
 from qfluentwidgets.common.style_sheet import CustomStyleSheet, StyleSheetBase, addStyleSheet
 
-from theme_registry import AVAILABLE_THEMES, DEFAULT_THEME
+from theme_registry import AVAILABLE_THEMES, DEFAULT_THEME, save_companion_theme
 
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,7 @@ class _ButtonMetrics(QObject):
         return False
 
     def _apply(self, button, fluent):
-        if button.property("mangatButtonMetrics"):
+        if button.property("mangatButtonMetrics") or button.property("mangatCompactAction"):
             return
         button.setProperty("mangatButtonMetrics", True)
         # Indicators and inline toolbar controls declare their own dimensions.
@@ -243,11 +243,15 @@ def apply_application_theme(theme: str, app: QApplication | None = None) -> None
         app._mangat_button_metrics = _ButtonMetrics(app)
         app.installEventFilter(app._mangat_button_metrics)
 
-    from qfluentwidgets import setTheme, setThemeColor
+    from qfluentwidgets import Theme, setTheme, setThemeColor
 
     setTheme(qfluent_theme)
     accent = resolve_theme_color(resolved_theme)
     setThemeColor(accent)
+    try:
+        save_companion_theme("dark" if qfluent_theme == Theme.DARK else "light", accent)
+    except OSError:
+        logger.debug("Could not share the applied theme with the browser companion", exc_info=True)
 
 
 def apply_charcoal_workspace(page: QWidget) -> None:

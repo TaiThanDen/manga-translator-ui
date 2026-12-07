@@ -27,11 +27,12 @@ TASK = (
 )
 
 
-def read_pages(paths, *, include_translation=False):
+def page_sidecars(paths):
     from manga_translator.utils.path_manager import find_json_path
 
-    result = {}
     for index, image in enumerate(paths, 1):
+        if not isinstance(image, (str, Path)):
+            continue
         sidecar = find_json_path(image)
         if not sidecar:
             continue
@@ -46,13 +47,15 @@ def read_pages(paths, *, include_translation=False):
         if not isinstance(data, dict):
             continue
         entry = data if "regions" in data else next(iter(data.values()), {})
-        if not isinstance(entry, dict):
-            continue
-        regions = entry.get("regions")
-        if not isinstance(regions, list):
-            continue
+        if isinstance(entry, dict) and isinstance(entry.get("regions"), list):
+            yield index, entry
+
+
+def read_pages(paths, *, include_translation=False, dialogue=None):
+    result = {}
+    for index, entry in page_sidecars(paths):
         lines = []
-        for row in regions:
+        for row in entry["regions"]:
             if not isinstance(row, dict) or not isinstance(row.get("text"), str):
                 continue
             source_text = row["text"].replace("[BR]", " ").strip()
@@ -60,12 +63,45 @@ def read_pages(paths, *, include_translation=False):
             if not isinstance(translated, str) or not translated.strip():
                 translated = row.get("translation")
             if source_text and include_translation and isinstance(translated, str) and translated.strip():
-                source_text += "\n→ " + translated.replace("[BR]", " ").strip()
+                translated = translated.replace("[BR]", " ").strip()
+                if dialogue is not None:
+                    dialogue.setdefault(index, []).append((source_text, translated))
+                source_text += "\n→ " + translated
             lines.append(source_text)
         block = "\n".join(line for line in lines if line)[:1800]
         if block.strip():
             result[index] = block
     return result
+
+
+def saved_address_observations(paths, target):
+    from manga_translator.reader_address import FIELDS, checked_note
+
+    observations = {}
+    for page, entry in page_sidecars(paths):
+        history = entry.get("mangat_page_context")
+        if not isinstance(history, list):
+            continue
+        matches = {}
+        for row in entry["regions"]:
+            if not isinstance(row, dict):
+                continue
+            source = row.get("text")
+            translation = row.get("translation_pre_layout") or row.get("translation")
+            if isinstance(source, str) and isinstance(translation, str):
+                matches.setdefault((source, translation), []).append(row.get("target_lang"))
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            source, translation = row.get("text"), row.get("translation")
+            if not isinstance(source, str) or not isinstance(translation, str):
+                continue
+            if matches.get((source, translation)) != [target]:
+                continue
+            if note := checked_note(row.get("address_decision"), translation):
+                key = tuple(note[field].casefold() for field in FIELDS)
+                observations.setdefault(key, dict(note, page=str(page), quote=source[:200]))
+    return list(observations.values())
 
 
 def normalize(text):

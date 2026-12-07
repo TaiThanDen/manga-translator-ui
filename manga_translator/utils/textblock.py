@@ -805,9 +805,11 @@ def sort_regions(
             for r in regions:
                 cx, cy = r.center
                 r.panel_index = -1
+                r.panel_bounds = None
                 for idx, (x1, y1, x2, y2) in enumerate(panels):
                     if x1 <= cx <= x2 and y1 <= cy <= y2:
                         r.panel_index = idx
+                        r.panel_bounds = (x1, y1, x2, y2)
                         break
                 if r.panel_index < 0:
                     # If not inside any panel, find the closest one

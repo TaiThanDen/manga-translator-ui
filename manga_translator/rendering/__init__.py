@@ -2493,7 +2493,9 @@ def _layout_regions_to_font_size(
 def apply_reader_outline_style(region, source, cleaned, samples=None):
     if region.target_lang != 'VIN' or not region.adjust_bg_color or region.default_stroke_width <= 0:
         return
-    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors)
+    use_extended_styles = any(kind not in {"plain_gray", "outlined_gray"} for kind in samples or ())
+    appearance = reader_lettering_sample(source, cleaned, region.lines, region.fg_colors,
+                                         extended=use_extended_styles)
     style = (samples or {}).get(appearance)
     if style in READER_LETTERING_STYLES:
         set_reader_lettering_style(region, style)
@@ -2747,7 +2749,8 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
     return layers
 
 
-def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical):
+def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical, *, max_lines=None,
+                          preferred_center=None):
     rx, ry, w, h = find_largest_inscribed_rect(safe)
     if min(w, h) < 6:
         return None
@@ -2760,6 +2763,8 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
     if fixed > 0:
         floor = cap = fixed
     center = (x + rx + w / 2, y + ry + h / 2)
+    if preferred_center is not None:
+        center = tuple(np.asarray(center)*.35 + np.asarray(preferred_center)*.65)
     origin = _native_render_rect_points(center, w, h, 0)
     letter_spacing = _resolve_letter_spacing_multiplier(region, config)
     line_spacing = _resolve_line_spacing_multiplier(region, config)
@@ -2770,6 +2775,8 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
     def try_size(size, wrap_width, spacing):
         region.font_size = size
         wrapped = '\n'.join(layout_vietnamese_words(size, plain, wrap_width, letter_spacing)[0]) if can_wrap else plain
+        if max_lines is not None and wrapped.count('\n') >= max_lines:
+            return None
         if rich is not None:
             document = wrap_styled_dialogue(ensure_rich_text_document(rich), wrapped)
             region.set_translation_rich(document, sync_plain=True)

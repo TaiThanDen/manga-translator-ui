@@ -45,7 +45,11 @@ def checkpoint_signature(config, companion_paths=()):
     candidates = [(endpoint.provider, endpoint.base_url, endpoint.model_name)
                   for endpoint in desktop_translation_candidates(config)]
     files = {str(path): _file_digest(path) for path in companion_paths if path and Path(path).is_file()}
+    translator = settings['translator']
     payload = [2, settings, backend, candidates, files]
+    if (translator['translator'] in ('openai_hq', 'gemini_hq')
+            and translator['target_lang'] == 'VIN' and translator['mangat_page_continuity']):
+        payload.append('dialogue-image-review')
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -76,9 +80,12 @@ class ReaderPageCheckpoints:
                 regions = []
                 for data in payload['regions']:
                     note = data.pop('mangat_address_decision', None)
+                    panel_bounds = data.pop('panel_bounds', None)
                     region = TextBlock(**data)
                     if note:
                         region.mangat_address_decision = note
+                    if panel_bounds:
+                        region.panel_bounds = tuple(panel_bounds)
                     region.text = data['text']
                     region.text_raw = data['text_raw']
                     regions.append(region)
@@ -114,6 +121,8 @@ class ReaderPageCheckpoints:
                 note = getattr(region, 'mangat_address_decision', None)
                 if note:
                     data['mangat_address_decision'] = note
+                if panel_bounds := getattr(region, 'panel_bounds', None):
+                    data['panel_bounds'] = list(panel_bounds)
                 region_data.append(data)
             metadata = json.dumps({'regions': region_data, 'translated': translated},
                                   ensure_ascii=False, default=_json_numpy_value)

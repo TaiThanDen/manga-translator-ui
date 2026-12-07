@@ -1,8 +1,13 @@
-importScripts('common.js');
+importScripts('common.js', 'mangadex_tab.js', 'mangaplus_tab.js', 'reader_tab.js', 'web_batch.js');
 
 const mangaDex = 'https://mangadex.org/*';
 
 chrome.runtime.onMessage.addListener((request, sender, reply) => {
+  if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('status.html') &&
+      ['web-batch-start', 'web-batch-status', 'web-batch-pause', 'web-batch-retry'].includes(request?.kind)) {
+    MTWebBatch.handle(request).then(reply, error => reply({error: error.message}));
+    return true;
+  }
   if (sender.id !== chrome.runtime.id || request?.kind !== 'sync-chapter-total') return;
   MT.syncChapterTotal(request.id).then(reply, () => reply(null));
   return true;

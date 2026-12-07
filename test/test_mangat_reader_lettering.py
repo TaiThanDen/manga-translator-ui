@@ -17,6 +17,218 @@ def quad(x, y, w, h):
     return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
 
 
+def dialogue_region(index, source, placed, text, size=16):
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    center = np.asarray(placed)
+    return lettering._region(index, dict(
+        translation=text, translation_pre_layout=text, texts=["source"],
+        lines=[quad(*source).tolist()], center=center.tolist(), angle=0,
+        render_box_rect_local=[-52, -17, 52, 17], font_size=size,
+        fg_colors=(20, 20, 20), stroke_width=0, target_lang="VIN", direction="h",
+    ), 520, 340)
+
+
+def test_reader_dialogue_repairs_source_residue_and_moves_translation_to_source_balloon():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    paper = np.full((340, 520, 3), 45, np.uint8)
+    cv2.ellipse(paper, (142, 173), (106, 94), 0, 0, 360, (248, 248, 248), -1)
+    cv2.ellipse(paper, (376, 173), (112, 102), 0, 0, 360, (248, 248, 248), -1)
+    clean = paper.copy()
+    cv2.putText(clean, "NOTE", (337, 166), cv2.FONT_HERSHEY_SIMPLEX, .7, (12, 12, 12), 2)
+    region = dialogue_region(0, (329, 141, 85, 30), (141, 144), "CHÚ Ý NGAY!")
+    neighbor = dialogue_region(1, (91, 186, 89, 28), (141, 202), "IM LẶNG", 30)
+    translated = clean.copy()
+    for block in (region, neighbor):
+        rendering.render(translated, lettering._text_block(block), block.points, False, 1, False, Config())
+    page = lettering.LetteringPage(clean.copy(), clean, translated, (region, neighbor), {})
+    preview = lettering.preview_dialogue(page, region, "black_plain", (20, 20, 20))
+    assert preview.data["translation"] == "CHÚ Ý NGAY!"
+    assert preview.data["font_size"] > region.data["font_size"]
+    assert np.asarray(preview.data["reader_repair_points"]).mean(0)[0] > 300
+    assert preview.cleaned is not None
+    x, y, right, bottom = preview.bounds
+    fixed = clean.copy()
+    fixed[y:bottom, x:right] = preview.cleaned
+    assert np.all(fixed[141:170, 330:410] >= 240)
+    assert np.array_equal(fixed[paper[:, :, 0] == 45], paper[paper[:, :, 0] == 45])
+    edited = translated.copy()
+    edited[y:bottom, x:right] = preview.pixels
+    assert np.array_equal(edited[183:220, :230], translated[183:220, :230])
+    assert np.array_equal(edited[130:155, 105:182], paper[130:155, 105:182])
+
+
+def test_reader_dialogue_groups_adjacent_fragments_and_asks_when_ownership_is_unclear():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((340, 520, 3), 30, np.uint8)
+    cv2.ellipse(clean, (180, 150), (133, 101), 0, 0, 360, (250, 250, 250), -1)
+    first = dialogue_region(0, (130, 125, 95, 22), (175, 100), "ĐỪNG ĐI")
+    second = dialogue_region(1, (131, 152, 94, 22), (180, 200), "MỘT MÌNH.")
+    page = lettering.LetteringPage(clean, clean, clean.copy(), (first, second), {})
+    merged = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20))
+    assert merged.merged == (0,)
+    assert merged.data["translation"] == "ĐỪNG ĐI MỘT MÌNH."
+    separate = dialogue_region(0, (130, 125, 95, 22), (175, 100), "ĐỪNG ĐI.")
+    page.regions = (separate, second)
+    with pytest.raises(lettering.DialogueNeedsInput) as error:
+        lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20))
+    assert error.value.action == "target"
+    chosen = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20),
+                                       target_outline=[(132, 175), (225, 174), (224, 222), (132, 223)])
+    assert not chosen.merged
+    assert chosen.data["translation"] == "MỘT MÌNH."
+
+
+def test_reader_drawn_target_and_erase_use_the_polygon_on_artwork():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((340, 520, 3), 182, np.uint8)
+    region = dialogue_region(0, (65, 110, 95, 22), (115, 120), "CHÚ Ý NGAY!")
+    translated = clean.copy()
+    rendering.render(translated, lettering._text_block(region), region.points, False, 1, False, Config())
+    translated[160:166, 160:178] = 18  # a remnant in the flattened translation alone
+    cv2.line(clean, (146, 182), (194, 182), (13, 13, 13), 2)
+    translated[180:185] = clean[180:185]
+    page = lettering.LetteringPage(clean.copy(), clean, translated, (region,), {})
+    target = [(270, 100), (418, 83), (462, 168), (404, 236), (285, 218)]
+    erase = [(154, 154), (185, 152), (188, 170), (153, 174)]
+    preview = lettering.preview_dialogue(page, region, "black_plain", (20, 20, 20),
+                                         target_outline=target, erase_outlines=(erase,))
+    x, y, right, bottom = preview.bounds
+    drawn = np.zeros_like(clean[:, :, 0], dtype=bool)
+    drawn[y:bottom, x:right] = np.any(preview.pixels != preview.background, axis=2)
+    (tx, ty, tr, tb), polygon = lettering.drawn_region(target, clean.shape)
+    allowed = np.zeros_like(drawn)
+    allowed[ty:tb, tx:tr] = polygon
+    assert drawn.any() and not (drawn & ~allowed).any()
+    patched = translated.copy()
+    patched[y:bottom, x:right] = preview.pixels
+    assert np.all(patched[160:166, 160:178] >= 175)
+    assert np.array_equal(patched[180:185, 140:200], translated[180:185, 140:200])
+
+
+@pytest.mark.parametrize(("shear", "stroke", "appearance", "style"), [
+    (0., 11, "bold", "black_bold"),
+    (.32, 11, "bold_italic", "black_bold_italic"),
+    (.32, 5, "plain_italic", "black_italic"),
+    (0., 5, "plain_black", "black_plain"),
+])
+def test_lettering_preserves_weight_and_slant_with_a_remembered_style(shear, stroke, appearance, style):
+    from desktop_qt_ui import mangat_lettering as lettering
+    from manga_translator.reader_text import reader_lettering_sample
+
+    clean = np.full((130, 360, 3), 248, np.uint8)
+    glyphs = np.zeros(clean.shape[:2], np.uint8)
+    right = 13 if stroke == 11 else 18
+    for x in range(40, 221, 36):
+        glyphs[47:81, x:x + stroke] = 255
+        glyphs[47:81, x + right:x + right + stroke] = 255
+        glyphs[60:60 + min(stroke, 8), x:x + right + stroke] = 255
+    moved = cv2.warpAffine(glyphs, np.float32([[1, -shear, shear * 80], [0, 1, 0]]),
+                           (glyphs.shape[1], glyphs.shape[0]))
+    source = clean.copy()
+    source[moved > 160] = 12
+    lines = [quad(34, 44, 231, 42)]
+    assert reader_lettering_sample(source, clean, lines, (12, 12, 12)) == appearance
+    assert reader_lettering_sample(clean, clean, lines, (12, 12, 12)) is None
+    assert lettering.candidate_styles(None, None, appearance)[0] == style
+    block = TextBlock(lines, ["NOTE"], font_size=24, translation="CHÚ Ý", target_lang="VIN",
+                      fg_color=(12, 12, 12), bg_color=(255, 255, 255), default_stroke_width=.07)
+    rendering.apply_reader_outline_style(block, source, clean, {appearance: style})
+    if appearance == "plain_black":
+        assert block.translation == "CHÚ Ý"
+        assert block.default_stroke_width == 0
+        assert block.fg_colors == (20, 20, 20)
+        # A second row without enough ink must not inherit the first row's classification.
+        assert reader_lettering_sample(source, clean, [*lines, quad(34, 90, 231, 29)],
+                                       (12, 12, 12)) is None
+        textured = clean.copy()
+        textured[:, 150:200] = 185
+        on_art = textured.copy()
+        on_art[moved > 160] = 12
+        assert reader_lettering_sample(on_art, textured, lines, (12, 12, 12)) is None
+        return
+    document = ensure_rich_text_document(block.translation_rich)
+    assert document.plain_text() == "CHÚ Ý"
+    run = document.blocks[0].inlines[0]
+    assert bool(run.style.bold) == (stroke == 11)
+    assert bool(run.style.italic) == bool(shear)
+
+
+@pytest.mark.parametrize(
+    ("foreground", "background", "edge", "appearance", "style"),
+    [
+        ((18, 18, 18), 150, (255, 255, 255), "outlined_black", "black_white_outline"),
+        ((245, 245, 245), 24, None, "plain_white", "white_plain"),
+        ((167, 70, 46), 195, None, "colored_ink", "source_color"),
+    ],
+)
+def test_reader_offers_new_lettering_presets_from_confirmed_source_ink(foreground, background, edge, appearance, style):
+    from desktop_qt_ui import mangat_lettering as lettering
+    from manga_translator.reader_text import reader_lettering_sample
+
+    clean = np.full((140, 240, 3), background, np.uint8)
+    source = clean.copy()
+    glyphs = np.zeros(clean.shape[:2], np.uint8)
+    cv2.putText(glyphs, "NOTE", (70, 72), cv2.FONT_HERSHEY_SIMPLEX, .85, 255, 2)
+    if edge is not None:
+        halo = cv2.dilate(glyphs, np.ones((7, 7), np.uint8)) > 0
+        source[halo] = edge
+    source[glyphs > 0] = foreground
+    lines = [quad(65, 45, 87, 35)]
+    assert reader_lettering_sample(source, clean, lines, foreground) == appearance
+    assert reader_lettering_sample(clean, clean, lines, foreground) is None
+    assert lettering.candidate_styles(None, None, appearance)[0] == style
+
+    block = TextBlock(lines, ["NOTE"], font_size=22, translation="CHÚ THÍCH", target_lang="VIN",
+                      fg_color=foreground, bg_color=(0, 0, 0), default_stroke_width=.07)
+    rendering.apply_reader_outline_style(block, source, clean, {appearance: style})
+    if style == "source_color":
+        assert block.get_font_colors() == (foreground, (255, 255, 255))
+    elif style == "white_plain":
+        assert block.stroke_width == 0
+    else:
+        assert block.get_font_colors() == ((24, 24, 24), (255, 255, 255))
+
+
+def test_reader_style_edit_preserves_neighbor_ink_with_overlapping_lettering_boxes():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((160, 260, 3), 240, np.uint8)
+
+    def region(index, text, center, size, font_size):
+        x, y = center
+        w, h = size
+        data = dict(
+            center=center, render_box_rect_local=(-w / 2, -h / 2, w / 2, h / 2),
+            lines=[quad(x - 40, y - 5, 80, 10)], texts=[text], translation=text,
+            font_size=font_size, target_lang="VIN", direction="h", fg_colors=(67, 67, 67),
+            bg_colors=(255, 255, 255), stroke_width=.07,
+        )
+        return lettering._region(index, data, 260, 160)
+
+    selected = region(0, "CHÚ THÍCH", (128, 85), (115, 28), 23)
+    neighbor = region(1, "ĐỀ MỤC", (106, 63), (135, 36), 13)
+    config = Config()
+    neighbor_only = rendering.render(clean.copy(), lettering._text_block(neighbor),
+                                     neighbor.points, False, 1, False, config)
+    translated = rendering.render(neighbor_only.copy(), lettering._text_block(selected),
+                                  selected.points, False, 1, False, config)
+    page = lettering.LetteringPage(clean, clean, translated, (selected, neighbor), {})
+    draft, data = lettering.preview_lettering(page, selected, "black_plain", (67, 67, 67))
+
+    x0, y0, x1, y1 = selected.bounds
+    crop = np.s_[y0:y1, x0:x1]
+    neighbor_ink = np.any((neighbor_only != clean)[crop], axis=2)
+    assert neighbor_ink.any()
+    assert np.array_equal(draft[neighbor_ink], translated[crop][neighbor_ink])
+    assert np.any(draft != translated[crop])
+    assert data["translation"] == "CHÚ THÍCH"
+    assert data["font_size"] == 23
+
+
 def test_reader_merges_aligned_lines_in_order_and_preserves_distant_lobe():
     mask = np.zeros((280, 220), np.uint8)
     mask[10:170, 45:160] = 255

@@ -1,4 +1,4 @@
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QSignalBlocker, QTimer
 
 
 WORKFLOW_MODES = (
@@ -201,6 +201,34 @@ def sync_workflow_mode_from_config(self):
         print(f"Error syncing workflow mode: {e}")
 
 
+def sync_translation_target(self, *_args):
+    combo = self.translation_target_combo
+    language = self.config_service.get_config().translator.target_lang
+    with QSignalBlocker(combo):
+        combo.setCurrentIndex(combo.findData(language))
+
+
+def refresh_translation_target_choices(self):
+    combo = self.translation_target_combo
+    label = self._t("label_target_lang")
+    self.translation_target_label.setText(label)
+    combo.setAccessibleName(label)
+    with QSignalBlocker(combo):
+        combo.clear()
+        for code, text in self.controller.get_display_mapping("target_lang").items():
+            combo.addItem(text, userData=code)
+    sync_translation_target(self)
+
+
+def on_translation_target_changed(self, _index):
+    language = self.translation_target_combo.currentData()
+    if not language:
+        return
+    self.controller.update_single_config("translator.target_lang", language)
+    if language != "VIN" and self.config_service.get_config().cli.free_translation:
+        self.workflow_mode_combo.setCurrentIndex(0)
+
+
 def on_workflow_mode_changed(self, index: int):
     """处理翻译流程模式改变并持久化。"""
     if not 0 <= index < len(WORKFLOW_MODES):
@@ -211,7 +239,10 @@ def on_workflow_mode_changed(self, index: int):
         setattr(config.cli, flag, mode_index == index)
 
     self.config_service.set_config(config)
-    self.config_service.save_config_file()
+    if config.cli.free_translation and config.translator.target_lang != "VIN":
+        self.controller.update_single_config("translator.target_lang", "VIN")
+    else:
+        self.config_service.save_config_file()
     self.update_start_button_text()
     update_workflow_mode_description(self, index)
 

@@ -18,6 +18,7 @@ from mangat_store import (
     DB_NAME, FILENAME, HOST, ID, LibraryBusy, LibraryUnavailable, companion_gate, database,
     available_pages, enqueue, identifier, library_root, save_chapter_total, settings_dir,
 )
+from theme_registry import read_companion_theme
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
@@ -39,7 +40,7 @@ WINDOWS_KEYS = (r"Software\Google\Chrome", r"Software\Chromium",
 
 
 def origin():
-    manifest = json.loads((RUNTIME / "mangat_extension/manifest.json").read_text())
+    manifest = json.loads((RUNTIME / "mangat_extension/manifest.json").read_text(encoding="utf-8"))
     prefix = hashlib.sha256(base64.b64decode(manifest["key"])).hexdigest()[:32]
     return "chrome-extension://" + prefix.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop")) + "/"
 
@@ -227,7 +228,7 @@ def status(chapter=None):
             except (TypeError, KeyError, ValueError):
                 pass
         jobs.append(job)
-    return {"ok": True, "protocol": PROTOCOL, "jobs": jobs}
+    return {"ok": True, "protocol": PROTOCOL, "jobs": jobs, "appearance": read_companion_theme()}
 
 
 def batch(request, python):

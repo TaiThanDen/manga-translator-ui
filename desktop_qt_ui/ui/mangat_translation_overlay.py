@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import logging
-from math import exp, sin, tau
+from math import sin, tau
 from random import Random
 from time import monotonic
 
@@ -18,7 +18,7 @@ from desktop_qt_ui.ui.mangat_web_wave import ASSETS, WebWave, web_wave_available
 
 logger = logging.getLogger(__name__)
 REVEAL_SECONDS = 0.36
-FALLBACK_WAVE_SECONDS = 0.75
+QT_WAVE_SECONDS = 0.75
 random = Random(72)
 DOTS = tuple(
     (random.random(), random.random(), random.random() * tau, random.uniform(0.7, 2.0))
@@ -39,10 +39,11 @@ class PageEffect:
     blur: QPixmap
     started: float
     finished: float | None = None
-    fallback_started: float | None = None
     progress: int | None = None
     prior_progress: int = 0
     progress_changed: float = 0.0
+    reveal_started: float | None = None
+    qt_wave_started: float | None = None
 
 
 class WorkingBadge:
@@ -179,7 +180,8 @@ class TranslationOverlay(QWidget):
                 previous = old
             else:
                 continue
-            if finished is not None and now - finished >= REVEAL_SECONDS:
+            reveal_started = previous.reveal_started if previous and previous.finished is not None else None
+            if reveal_started is not None and now - reveal_started >= REVEAL_SECONDS:
                 continue
             if (previous and pixmap.cacheKey() == previous.pixmap.cacheKey()
                     and source == previous.source):
@@ -195,11 +197,12 @@ class TranslationOverlay(QWidget):
             same_progress = previous is not None and percent == previous.progress
             effects[key] = PageEffect(bounds, pixmap, source, blur,
                                       previous.started if previous else now,
-                                      finished, previous.fallback_started if previous else None,
+                                      finished,
                                       percent,
                                       previous.prior_progress if same_progress else
                                       (previous.progress or 0) if previous else 0,
-                                      previous.progress_changed if same_progress else now)
+                                      previous.progress_changed if same_progress else now,
+                                      reveal_started, previous.qt_wave_started if previous else None)
         self.effects = effects
         self.setGeometry(self.parentWidget().rect())
         self.setVisible(bool(effects))
@@ -212,7 +215,7 @@ class TranslationOverlay(QWidget):
             if EglWave.available():
                 self.egl_wave = EglWave(wave_key, effects[wave_key])
             else:
-                self.start_web_wave(wave_key, now)
+                self.start_web_wave(wave_key)
         if self.web_wave:
             self.web_wave.sync(effects)
         self.tick()
@@ -225,29 +228,32 @@ class TranslationOverlay(QWidget):
             effect.progress = percent
             self.update(effect.bounds)
 
-    def start_web_wave(self, key, now):
+    def start_web_wave(self, key):
         if web_wave_available():
             try:
                 self.web_wave = WebWave(self, {key: self.effects[key]}, self.finish_wave)
             except ImportError:
                 self.web_wave = None
-        if self.web_wave is None:
-            self.effects[key].fallback_started = now
+            else:
+                return
+        self.start_qt_wave(key)
+
+    def start_qt_wave(self, key):
+        effect = self.effects.get(key)
+        if effect and effect.finished is None and motion_enabled(self):
+            effect.qt_wave_started = monotonic()
 
     def stop_egl_wave(self):
         if self.egl_wave:
             self.egl_wave.close()
             self.egl_wave = None
 
-    def finish_wave(self, wave, ended, *, fallback=False):
-        if self.web_wave is not wave:
-            return
-        if wave.closed:
+    def finish_wave(self, wave, _ended):
+        if self.web_wave is wave and wave.closed:
             self.web_wave = None
-        for key in ended:
-            effect = self.effects.get(key)
-            if fallback and effect and effect.finished is None:
-                effect.fallback_started = monotonic()
+            if wave.start_failed:
+                for key in _ended:
+                    self.start_qt_wave(key)
         self.update()
 
     def showEvent(self, event):
@@ -265,7 +271,7 @@ class TranslationOverlay(QWidget):
     def tick(self):
         now = monotonic()
         self.effects = {key: effect for key, effect in self.effects.items()
-                        if effect.finished is None or now - effect.finished < REVEAL_SECONDS}
+                        if effect.reveal_started is None or now - effect.reveal_started < REVEAL_SECONDS}
         if self.egl_wave:
             key = self.egl_wave.key
             effect = self.effects.get(key)
@@ -276,8 +282,10 @@ class TranslationOverlay(QWidget):
                     self.egl_wave.tick(now)
                 except (OSError, AttributeError, WaveUnavailable) as error:
                     logger.warning("MangaT wave switched from EGL: %s", error)
+                    had_frame = not self.egl_wave.image.isNull()
                     self.stop_egl_wave()
-                    self.start_web_wave(key, now)
+                    if not had_frame:
+                        self.start_web_wave(key)
                 else:
                     if self.egl_wave.completed:
                         self.stop_egl_wave()
@@ -293,9 +301,6 @@ class TranslationOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         now = monotonic()
         for key, effect in self.effects.items():
-            wave_started = effect.fallback_started
-            if self.web_wave and key in self.web_wave.active:
-                wave_started = self.web_wave.playing_at
             painter.save()
             painter.setClipRect(effect.bounds)
             if self.egl_wave and self.egl_wave.key == key and not self.egl_wave.image.isNull():
@@ -306,9 +311,6 @@ class TranslationOverlay(QWidget):
                 else:
                     painter.drawPixmap(QRectF(effect.bounds), effect.pixmap, QRectF(effect.source))
                 painter.drawImage(effect.bounds, self.egl_wave.image)
-            elif (wave_started is not None and effect.finished is None
-                    and now - wave_started < FALLBACK_WAVE_SECONDS):
-                self.paint_fallback_wave(painter, effect, (now - wave_started) / FALLBACK_WAVE_SECONDS)
             else:
                 self.paint_page(painter, effect, now)
             painter.restore()
@@ -316,7 +318,11 @@ class TranslationOverlay(QWidget):
     def paint_page(self, painter, effect, now):
         bounds = QRectF(effect.bounds)
         drift_time = (effect.finished if effect.finished is not None else now) - effect.started
-        exit_progress = 0.0 if effect.finished is None else smooth((now - effect.finished) / REVEAL_SECONDS)
+        if effect.finished is not None and effect.reveal_started is None:
+            # Disk and event-loop delays must not consume the reveal before its first painted frame.
+            effect.reveal_started = now
+        exit_progress = (smooth((now - effect.reveal_started) / REVEAL_SECONDS)
+                         if effect.reveal_started is not None else 0.0)
         strength = 1 - exit_progress
         painter.setOpacity(strength)
         painter.drawPixmap(bounds, effect.blur, QRectF(effect.blur.rect()))
@@ -339,6 +345,17 @@ class TranslationOverlay(QWidget):
             painter.setBrush(QColor(255, 255, 255, round(235 * alpha)))
             painter.drawEllipse(center, radius, radius)
 
+        if effect.qt_wave_started is not None and effect.finished is None:
+            phase = (now - effect.qt_wave_started) / QT_WAVE_SECONDS
+            if 0 <= phase < 1:
+                band = bounds.width() * 0.19
+                center = bounds.left() + (bounds.width() + 2 * band) * smooth(phase) - band
+                gradient = QLinearGradient(center - band, bounds.top(), center + band, bounds.bottom())
+                gradient.setColorAt(0, QColor(135, 187, 255, 0))
+                gradient.setColorAt(0.5, QColor(186, 219, 255, 94))
+                gradient.setColorAt(1, QColor(135, 187, 255, 0))
+                painter.fillRect(bounds, gradient)
+
         badge_opacity = 1 - smooth(exit_progress * 2)
         if badge_opacity:
             painter.setOpacity(badge_opacity)
@@ -348,33 +365,3 @@ class TranslationOverlay(QWidget):
                              minimum_width=234 if effect.progress is not None else 198,
                              progress=effect.progress, prior=effect.prior_progress,
                              since_change=now - effect.progress_changed, pulse=effect.progress is None)
-
-    @staticmethod
-    def paint_fallback_wave(painter, effect, progress):
-        """Keep a visible sweep when the embedded Chromium surface cannot paint."""
-        bounds = QRectF(effect.bounds)
-        source = QRectF(effect.source)
-        center = bounds.bottom() - progress * bounds.height()
-        band = min(52.0, bounds.height() * 0.18)
-        envelope = sin(progress * tau / 2)
-        painter.drawPixmap(bounds, effect.pixmap, source)
-        painter.setOpacity(smooth((progress - 0.52) / 0.48))
-        painter.drawPixmap(bounds, effect.blur, QRectF(effect.blur.rect()))
-        painter.fillRect(bounds, QColor(13, 15, 21, 130))
-        painter.setOpacity(envelope)
-        for offset in range(-int(band), int(band), 3):
-            y = center + offset
-            if bounds.top() <= y < bounds.bottom():
-                relative = offset / band
-                shift = 12 * sin(relative * 2.3) * exp(-3 * relative ** 2)
-                sy = source.top() + (y - bounds.top()) * source.height() / bounds.height()
-                painter.drawPixmap(QRectF(bounds.left() + shift, y, bounds.width(), 3),
-                                   effect.pixmap, QRectF(source.left(), sy, source.width(),
-                                                         3 * source.height() / bounds.height()))
-        glow = QLinearGradient(0, center - band, 0, center + band)
-        glow.setColorAt(0, QColor(162, 92, 255, 0))
-        glow.setColorAt(0.42, QColor(197, 109, 241, 107))
-        glow.setColorAt(0.51, QColor(194, 231, 255, 178))
-        glow.setColorAt(0.64, QColor(106, 211, 241, 85))
-        glow.setColorAt(1, QColor(106, 211, 241, 0))
-        painter.fillRect(QRectF(bounds.left(), center - band, bounds.width(), band * 2), glow)

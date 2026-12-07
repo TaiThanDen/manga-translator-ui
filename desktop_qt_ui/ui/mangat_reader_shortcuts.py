@@ -77,7 +77,8 @@ class ReaderShortcuts(QWidget):
         fixed = CaptionLabel("Home / End · Đầu / cuối chương\n"
                              "Page Up / Page Down · Trang trước / sau\n"
                              "Ctrl + cuộn / chụm hai ngón · Zoom   |   Ctrl + 0 · Đặt lại zoom\n"
-                             "Esc · Thoát toàn màn hình   |   Alt+← · Quay lại")
+                             "Esc · Thoát toàn màn hình   |   Alt+← · Quay lại\n"
+                             "Khi sửa chữ · Ctrl+Z · Hoàn tác   |   Ctrl+Shift+Z · Làm lại")
         fixed.setWordWrap(True)
         form.addRow(fixed)
         for key, title, _, action in actions:

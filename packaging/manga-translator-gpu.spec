@@ -54,6 +54,7 @@ a = Analysis(
         ('../desktop_qt_ui/ui/assets/mangat-folders/*.png', 'desktop_qt_ui/ui/assets/mangat-folders'),
         ('../desktop_qt_ui/ui/assets/reader-icons', 'desktop_qt_ui/ui/assets/reader-icons'),
         ('../desktop_qt_ui/ui/assets/sidebar-icons', 'desktop_qt_ui/ui/assets/sidebar-icons'),
+        ('../desktop_qt_ui/ui/assets/sponsor', 'desktop_qt_ui/ui/assets/sponsor'),
         ('../desktop_qt_ui/ui/libraries_dev/waves.html', 'desktop_qt_ui/ui/libraries_dev'),
         ('../desktop_qt_ui/ui/libraries_dev/lettering-image.html', 'desktop_qt_ui/ui/libraries_dev'),
         ('../desktop_qt_ui/ui/libraries_dev/LICENSE', 'desktop_qt_ui/ui/libraries_dev'),

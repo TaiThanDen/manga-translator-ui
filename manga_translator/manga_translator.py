@@ -5498,6 +5498,7 @@ class MangaTranslator:
                 ctx.mangat_address_review = {}
                 ctx.mangat_parent_title_review = []
                 ctx.mangat_untracked_pronoun_review = {}
+                ctx.mangat_address_requests = {}
 
             args = (ctx.from_lang, config.translator.target_lang, texts, ctx)
             translations = await translator._translate(*args)
@@ -5524,13 +5525,36 @@ class MangaTranslator:
         decisions = ctx.mangat_address_reply
         targets = reader_address.conflicts(decisions, ctx.mangat_address_history)
         borrowed = reader_address.nearby_parent_titles(args[2], translations, decisions)
+        original = list(translations)
         suspects = {}
         if include_untracked and getattr(ctx, 'high_quality_batch_data', None):
             sizes = getattr(ctx, 'mangat_address_page_sizes', None) or [len(args[2])]
             suspects = reader_address.untracked_pronouns(args[2], translations, decisions, sizes)
             suspects = {index: dict(detail, draft=translations[index - 1]) for index, detail in suspects.items()
                         if index not in targets and index not in borrowed}
-        if targets or borrowed or suspects:
+        visual_ids = set()
+        if getattr(ctx, 'mangat_address_visual', False):
+            from .reader_address_images import select_evidence
+
+            requests = dict(ctx.mangat_address_requests or {})
+            for index in (*targets, *borrowed, *suspects):
+                requests.setdefault(index, 'previous' if index in borrowed else 'panel')
+            for index, view in reader_address.visual_review_candidates(
+                ctx.high_quality_batch_data, decisions, original,
+            ).items():
+                requests.setdefault(index, view)
+            if requests:
+                evidence, visual_ids = select_evidence(ctx.high_quality_batch_data, requests)
+                self._check_cancelled()
+                if visual_ids:
+                    ctx.mangat_address_evidence = evidence
+                    ctx.mangat_address_review_drafts = {index: original[index - 1] for index in sorted(visual_ids)}
+                    ctx.mangat_address_image_sent = False
+                    ctx.mangat_address_repairs = []
+                # The signals select crops; they do not decide how to rewrite the dialogue.
+                # A valid "mẹ" beside a child's "Mom" is one example of a false parent-title flag.
+                targets, borrowed, suspects = {}, {}, {}
+        if targets or borrowed or suspects or visual_ids:
             ctx.mangat_address_review = targets
             ctx.mangat_parent_title_review = list(borrowed)
             ctx.mangat_untracked_pronoun_review = suspects
@@ -5541,7 +5565,7 @@ class MangaTranslator:
                 self._check_cancelled()
                 logger.info('Reader dialogue review unavailable (%s)', type(exc).__name__)
             else:
-                if len(reviewed) == len(translations):
+                if len(reviewed) == len(translations) and (not visual_ids or ctx.mangat_address_image_sent):
                     for index, expected in targets.items():
                         note = ctx.mangat_address_reply.get(index)
                         if (note and reader_address.direction(note) == reader_address.direction(expected)
@@ -5557,10 +5581,23 @@ class MangaTranslator:
                         translations[index - 1] = text
                         if suspects[index]['reason'] == 'alternate address':
                             decisions[index] = ctx.mangat_address_reply[index]
+                    if visual_ids:
+                        for index, (text, note) in reader_address.checked_image_repairs(
+                            ctx.mangat_address_repairs, visual_ids, original,
+                        ).items():
+                            translations[index - 1] = text
+                            if note['self'] or note['address']:
+                                decisions[index] = note
+                            else:
+                                decisions.pop(index, None)
             finally:
                 ctx.mangat_address_review = {}
                 ctx.mangat_parent_title_review = []
                 ctx.mangat_untracked_pronoun_review = {}
+                ctx.mangat_address_evidence = []
+                ctx.mangat_address_review_drafts = {}
+                ctx.mangat_address_repairs = []
+                ctx.mangat_address_image_sent = False
                 ctx.mangat_address_reply = decisions
         for index, note in decisions.items():
             regions[index - 1].mangat_address_decision = note
@@ -6169,6 +6206,12 @@ class MangaTranslator:
             )
 
         reader = (save_info or {}).get('reader_resume')
+        previous_sources = {}
+        if reader is not None:
+            source_order = (sorted(self._resume_context_order, key=self._resume_context_order.get)
+                            if self._resume_context_order else
+                            [os.path.abspath(input_path(item)) for item in images_with_configs])
+            previous_sources = dict(zip(source_order[1:], source_order))
         adaptive_limit = (save_info or {}).get('reader_batch_limit') if reader is not None else None
         checkpoints = None
         if reader is not None and images_with_configs and save_info.get('output_folder'):
@@ -6240,9 +6283,11 @@ class MangaTranslator:
             async def translate_group(group, *, allow_prefetch=False):
                 nonlocal prefetched
                 if not allow_prefetch:
-                    return await self._translate_hq_group(group, reader=reader is not None)
+                    return await self._translate_hq_group(group, reader=reader is not None,
+                                                          previous_sources=previous_sources)
                 # Only one local image stage may run while the network request is pending.
-                request = asyncio.create_task(self._translate_hq_group(group, reader=True))
+                request = asyncio.create_task(self._translate_hq_group(group, reader=True,
+                                                                       previous_sources=previous_sources))
                 ahead = None
                 try:
                     await asyncio.sleep(0)
@@ -6440,7 +6485,7 @@ class MangaTranslator:
             prepared.append((ctx, config))
         return prepared
 
-    async def _translate_hq_group(self, group, *, reader=False):
+    async def _translate_hq_group(self, group, *, reader=False, previous_sources=None):
         batch_data, mapped = [], []
         for ctx, config in group:
             if ctx.translation_error or ctx.reader_checkpoint_translated:
@@ -6450,6 +6495,7 @@ class MangaTranslator:
             mapped.extend(regions)
             batch_data.append({
                 'image': ctx.input, 'text_regions': regions,
+                'previous_source': (previous_sources or {}).get(os.path.abspath(ctx.image_name or '')),
                 'text_order': list(range(start, start + len(regions))),
                 'upscaled_size': ctx.img_rgb.shape[:2] if ctx.img_rgb is not None else None,
                 'original_texts': [region.text for region in regions],
@@ -6463,7 +6509,7 @@ class MangaTranslator:
                 config = config.model_copy(deep=True)
                 config.cli.attempts = 0
             enhanced = Context(input=first.input, img_rgb=first.img_rgb, high_quality_batch_data=batch_data,
-                               text_regions=mapped)
+                               text_regions=mapped, mangat_address_visual=reader)
             enhanced = await self._load_and_prepare_prompts(config, enhanced)
             logger.info("Sending batch data with %s images, %s text regions to high quality translator",
                         len(batch_data), len(mapped))

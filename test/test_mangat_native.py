@@ -16,6 +16,7 @@ from unittest import mock
 import mangat_native as native
 import mangat_store as store
 from desktop_qt_ui.mangat_library_location import move_library
+from theme_registry import companion_theme_path, save_companion_theme
 
 EN = "33333333-3333-3333-3333-333333333333"
 VI = "44444444-4444-4444-4444-444444444444"
@@ -45,7 +46,8 @@ class NativeCase(unittest.TestCase):
         runtime = self.tmp / "runtime"
         (runtime / "mangat_extension").mkdir(parents=True)
         (runtime / "mangat_extension/manifest.json").write_text(
-            json.dumps({"key": base64.b64encode(KEY).decode()}))
+            json.dumps({"key": base64.b64encode(KEY).decode(), "name": "MangaT · Gửi truyện"},
+                       ensure_ascii=False), encoding="utf-8")
         for target, value in ((native, "RUNTIME"), (store, "ROOT")):
             patcher = mock.patch.object(target, value, runtime if value == "RUNTIME" else self.tmp / "lib")
             patcher.start()
@@ -291,6 +293,66 @@ class BrowserCaptureTests(NativeCase):
         with mock.patch.object(native, "write_reply"), self.assertRaises(ValueError):
             self.run_handle(b"".join(map(frame, (capture, chunk, page, finish))))
 
+    def test_recapture_updates_legacy_title_and_cover_without_replacing_chapter(self):
+        from PIL import Image
+
+        capture, chunk, page, finish = self.capture_frames()
+        capture = dict(capture, mode="rendered", source="https://reader.example/manga/chapter-11")
+        image = io.BytesIO()
+        Image.new("RGB", (200, 300), "blue").save(image, "JPEG")
+        cover = base64.b64encode(image.getvalue()).decode()
+
+        def receive(**metadata):
+            packets = (capture, chunk, page, dict(finish, **metadata))
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, packets)))[0]
+
+        self.assertEqual(receive(), {"ok": True, "pages": 1})
+        with store.database() as db:
+            db.execute("UPDATE works SET title='Ga Đêm · Ảnh từ tab'")
+            db.execute("UPDATE chapters SET resume=8")
+            original = tuple(db.execute("SELECT id, work, pages, resume FROM chapters").fetchone())
+
+        self.assertEqual(receive(cover=cover), {"ok": True, "pages": 1})
+        self.assertEqual(receive(cover="invalid"), {"ok": True, "pages": 1})
+        with store.database() as db:
+            work, = db.execute("SELECT id, title, cover, original_lang FROM works").fetchall()
+            chapter, = db.execute("SELECT id, work, pages, resume FROM chapters").fetchall()
+        self.assertEqual(work["title"], "Ga Đêm")
+        self.assertIsNone(work["original_lang"])
+        path = Path(work["cover"])
+        self.assertEqual(path.parent, store.ROOT / "covers" / work["id"])
+        self.assertEqual(path.read_bytes(), image.getvalue())
+        self.assertEqual(tuple(chapter), original)
+
+    def test_reader_batch_groups_catalog_chapters_and_keeps_completed_jobs(self):
+        series = "https://reader.example/manga/abc"
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+        messages = [
+            dict(capture, mode="rendered", source=f"{series}/chapter-{number}", chapter=str(number),
+                 seriesSource=series, batchCapture=True)
+            for number in (2, 3)
+        ]
+
+        def receive(message):
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, (message, chunk, page, finish))))[0]
+
+        for message in messages:
+            self.assertEqual(receive(message), {"ok": True, "pages": 1})
+        with store.database() as db:
+            chapters = db.execute("SELECT work, number FROM chapters ORDER BY number").fetchall()
+            work, = db.execute("SELECT id,description FROM works").fetchall()
+            db.execute("UPDATE inbox SET state='done'")
+        self.assertEqual(work["description"], series)
+        self.assertEqual([tuple(chapter) for chapter in chapters], [(work["id"], "2"), (work["id"], "3")])
+        self.assertEqual(receive(messages[0]), {"ok": True, "pages": 1})
+        self.assertEqual([job["state"] for job in self.inbox()], ["done", "done"])
+
+        with self.assertRaisesRegex(ValueError, "cùng website"):
+            receive(dict(messages[0], seriesSource="https://other.example/manga/xyz"))
+
 
 class StatusAndDuplicateTests(NativeCase):
     def put(self, state, error="", kind="chapter", role="translate", item=EN, metadata=None):
@@ -344,6 +406,18 @@ class StatusAndDuplicateTests(NativeCase):
         self.assertEqual(result["jobs"], [])
         with self.assertRaises(ValueError):
             self.send({"kind": "status"}, caller="chrome-extension://evil/")
+
+    def test_status_reports_current_desktop_theme_and_ignores_invalid_state(self):
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
+        for mode, accent in (("dark", "#59B86D"), ("light", "#4A8EE0")):
+            save_companion_theme(mode, accent)
+            result, launch = self.send({"kind": "status"}, python=False)
+            self.assertEqual(result["appearance"], {"mode": mode, "accent": accent})
+            launch.assert_not_called()
+        companion_theme_path().write_text("dark invalid-accent\n", encoding="ascii")
+        result, _ = self.send({"kind": "status"})
+        self.assertIsNone(result["appearance"])
 
     def test_status_shows_cataloged_chapter_number_and_keeps_unknown_jobs(self):
         self.put("done", item=EN)
