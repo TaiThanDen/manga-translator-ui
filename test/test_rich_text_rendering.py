@@ -448,7 +448,12 @@ class RichTextRenderingTest(unittest.TestCase):
 
         self.assertEqual(bold_layout.thickness, plain_layout.thickness)
         self.assertEqual(bold_geometry["layout_width"], plain_geometry["layout_width"])
-        self.assertGreater(bold_geometry["paint_width"], plain_geometry["paint_width"])
+        # Weight can grow within the existing paint bounds, depending on the
+        # fallback font. Verify actual ink coverage in the styled glyph.
+        self.assertGreater(
+            bold_layout.items[1].base.bitmap.sum(),
+            plain_layout.items[1].base.bitmap.sum(),
+        )
 
     def test_vertical_upright_character_centers_by_advance_not_ink(self):
         from manga_translator.rendering.text_render._vertical_types import (

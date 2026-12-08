@@ -280,20 +280,21 @@ def _rich_vertical_layout_geometry(
     # 纵向包络：正文高 = 最高列的游走高度；上下 extras 由各列图层实际
     # 纵向溢出（偏移/切变/描边外扩）取最大值，测量与绘制共用。
     body_height = max((column.height for column in layouts), default=0)
-    top_extra = max(
-        (int(max(0.0, -column.content_paint_bounds.top)) for column in layouts),
-        default=0,
-    )
-    bottom_extra = max(
-        (
-            int(max(0.0, column.content_paint_bounds.bottom - column.height))
-            for column in layouts
-        ),
-        default=0,
-    )
-    if blur_pad:
-        top_extra += blur_pad
-        bottom_extra += blur_pad
+    top_extra = math.ceil(max(
+        (max(0.0, -column.content_paint_bounds.top) for column in layouts),
+        default=0.0,
+    ))
+    bottom_extra = math.ceil(max(
+        (max(0.0, column.content_paint_bounds.bottom - column.height)
+         for column in layouts),
+        default=0.0,
+    ))
+    # A rasterized glyph can overhang by one pixel on only one end of a
+    # centered slot. Balance that border while preserving deliberate offsets.
+    if abs(top_extra - bottom_extra) == 1:
+        top_extra = bottom_extra = max(top_extra, bottom_extra)
+    top_extra += blur_pad
+    bottom_extra += blur_pad
     return {
         "spacing_x": int(spacing_x),
         "body_width": int(body_width),
@@ -303,8 +304,8 @@ def _rich_vertical_layout_geometry(
         "right_extra": int(right_extra),
         "body_center_x": float(left_extra) + float(layout_width) / 2.0,
         "body_height": int(body_height),
-        "top_extra": int(top_extra),
-        "bottom_extra": int(bottom_extra),
+        "top_extra": top_extra,
+        "bottom_extra": bottom_extra,
         "paint_height": int(body_height + top_extra + bottom_extra),
         "body_center_y": float(top_extra) + float(body_height) / 2.0,
     }

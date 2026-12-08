@@ -3347,7 +3347,8 @@ class TranslationWorker(QObject):
                 from desktop_qt_ui.utils.memory_cleanup import full_memory_cleanup
                 # 使用配置中的卸载模型开关
                 unload_models = self.config_dict.get('app', {}).get('unload_models_after_translation', False)
-                full_memory_cleanup(log_callback=self._log_info, unload_models=unload_models)
+                full_memory_cleanup(log_callback=self._log_info, unload_models=unload_models,
+                                    trim_working_set=self._is_running or unload_models)
             except Exception as e:
                 self._log_warning(f"--- [CLEANUP] Warning: Error cleaning up memory: {e}")
             finally:
@@ -3765,6 +3766,8 @@ class TranslationRunnable(QRunnable):
             worker.resource_status.connect(self.signals.resource_status.emit, type=Qt.ConnectionType.DirectConnection)
             
             self._current_task = loop.create_task(worker._do_processing())
+            if not self._is_running:
+                self._current_task.cancel()
             loop.run_until_complete(self._current_task)
             
             # 任务完成，发送结果

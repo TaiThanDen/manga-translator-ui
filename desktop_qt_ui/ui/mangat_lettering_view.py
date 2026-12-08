@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from math import exp, pi, sin
 import os
 from random import Random
 import sqlite3
@@ -11,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QImage, QLinearGradient, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, CheckBox, PrimaryPushButton, PushButton, setCustomStyleSheet, setFont
 
@@ -19,7 +18,7 @@ from desktop_qt_ui import mangat_lettering as lettering
 from desktop_qt_ui.ui.mangat_egl_wave import EglWave, WaveUnavailable
 from desktop_qt_ui.ui.mangat_import_mosaic import REVEAL_MS, mosaic_tiles
 from desktop_qt_ui.ui.mangat_lettering_image_fx import LetteringImageEffect
-from desktop_qt_ui.ui.mangat_translation_overlay import smooth
+from desktop_qt_ui.ui.mangat_translation_overlay import paint_qt_wave, smooth
 from desktop_qt_ui.ui.mangat_web_wave import STARTUP_TIMEOUT, WebWave, web_wave_available
 from ui.widgets.motion_curves import motion_enabled
 
@@ -210,29 +209,6 @@ class LetteringOverlay(QWidget):
         if try_web:
             self.start_web_wave()
 
-    def paint_fallback_wave(self, painter, progress):
-        bounds = self.bounds
-        center = bounds.bottom() - progress * bounds.height()
-        band = min(52.0, bounds.height() * 0.18)
-        painter.setClipRect(bounds)
-        painter.setOpacity(sin(progress * pi))
-        source = QRectF(self.art.rect())
-        for offset in range(-int(band), int(band), 3):
-            y = center + offset
-            if bounds.top() <= y < bounds.bottom():
-                relative = offset / band
-                shift = 12 * sin(relative * 2.3) * exp(-3 * relative ** 2)
-                sy = (y - bounds.top()) * source.height() / bounds.height()
-                painter.drawImage(QRectF(bounds.left() + shift, y, bounds.width(), 3),
-                                  self.art, QRectF(0, sy, source.width(), 3 * source.height() / bounds.height()))
-        glow = QLinearGradient(0, center - band, 0, center + band)
-        glow.setColorAt(0, QColor(162, 92, 255, 0))
-        glow.setColorAt(0.42, QColor(197, 109, 241, 107))
-        glow.setColorAt(0.51, QColor(194, 231, 255, 178))
-        glow.setColorAt(0.64, QColor(106, 211, 241, 85))
-        glow.setColorAt(1, QColor(106, 211, 241, 0))
-        painter.fillRect(QRectF(bounds.left(), center - band, bounds.width(), band * 2), glow)
-
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -241,7 +217,9 @@ class LetteringOverlay(QWidget):
             painter.drawImage(self.bounds, self.art)
         elapsed = monotonic() - self.started
         if self.phase == "fallback_wave":
-            self.paint_fallback_wave(painter, min(1, elapsed / FALLBACK_WAVE_SECONDS))
+            effect = self.wave_effect
+            paint_qt_wave(painter, self.bounds, effect.pixmap, QRectF(effect.source),
+                          min(1, elapsed / FALLBACK_WAVE_SECONDS))
             return
         if self.phase == "wave":
             painter.setClipRect(self.bounds)

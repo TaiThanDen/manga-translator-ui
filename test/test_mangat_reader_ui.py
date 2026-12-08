@@ -1643,13 +1643,33 @@ class ReaderUITests(unittest.TestCase):
         self.app.processEvents()
         return str(destination)
 
+    def test_chapter_translation_waiting_overlay_starts_after_web_wave(self):
+        reader = self.reader
+        overlay = reader.scroll_translation
+        wave = Mock(active={("1", 0)}, closed=False, start_failed=False)
+        with (patch("desktop_qt_ui.ui.mangat_translation_overlay.EglWave.available", return_value=False),
+              patch("desktop_qt_ui.ui.mangat_translation_overlay.web_wave_available", return_value=True),
+              patch("desktop_qt_ui.ui.mangat_translation_overlay.WebWave", return_value=wave)):
+            self.start_chapter_translation()
+        bounds = overlay.effects[("1", 0)].bounds
+        source_point = bounds.topLeft() + QPoint(15, 15)
+        viewport = reader.scroll.viewport()
+        self.assertEqual(viewport.grab().toImage().pixelColor(source_point), QColor(Qt.GlobalColor.white))
+        self.assertIsNone(overlay.badge.orb_frame)
+        wave.closed = True
+        overlay.finish_wave(wave, wave.active)
+        self.assertNotEqual(viewport.grab().toImage().pixelColor(source_point), QColor(Qt.GlobalColor.white))
+        self.assertTrue(overlay.badge.orb_frame.isCallable())
+
     def test_chapter_translation_reveals_each_saved_page(self):
         reader = self.reader
-        with patch("desktop_qt_ui.ui.mangat_translation_overlay.EglWave.available", return_value=False):
+        with (patch("desktop_qt_ui.ui.mangat_translation_overlay.EglWave.available", return_value=False),
+              patch("desktop_qt_ui.ui.mangat_translation_overlay.web_wave_available", return_value=False)):
             output = self.start_chapter_translation()
         overlay = reader.scroll_translation
         self.assertIn(("1", 0), overlay.effects)
-        QTest.qWait(200)
+        self.assertIsNotNone(overlay.effects[("1", 0)].qt_wave_started)
+        QTest.qWait(850)
         self.assertEqual(overlay.effects[("1", 0)].bounds, reader.reader_image_bounds())
         self.assertTrue(overlay.isVisible())
         self.assertTrue(overlay.timer.isActive())

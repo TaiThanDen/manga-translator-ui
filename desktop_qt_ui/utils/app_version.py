@@ -7,6 +7,9 @@ from __future__ import annotations
 from utils.resource_helper import iter_existing_resource_paths
 
 
+APP_NAME = "MangaT"
+
+
 def get_app_version(default: str = "unknown") -> str:
     """从唯一版本文件 packaging/VERSION 读取应用版本号。"""
     for version_path in iter_existing_resource_paths(("packaging/VERSION",)):

@@ -38,7 +38,7 @@ from theme_registry import THEME_OPTIONS
 from ui.secondary_pages.fluent_dialog import normalize_dialog_parent
 from ui.secondary_pages.themed_message_box import _apply_flexible_size
 from ui.widgets.toggle_switch import ToggleSwitch
-from utils.app_version import format_version_label
+from utils.app_version import APP_NAME, format_version_label
 from utils.resource_helper import resource_path
 
 PROJECT_ROOT = Path(resource_path("."))
@@ -255,7 +255,7 @@ def create_about_page(self) -> QWidget:
 
     app_text = QVBoxLayout()
     app_text.setSpacing(5)
-    self.about_app_name = SubtitleLabel(self._t("Manga Translator"), hero)
+    self.about_app_name = SubtitleLabel(APP_NAME, hero)
     self.about_app_description = BodyLabel(
         self._t("About Application Description"),
         hero,
@@ -478,7 +478,6 @@ def create_about_page(self) -> QWidget:
 
 
 def refresh_about_page_texts(self):
-    self.about_app_name.setText(self._t("Manga Translator"))
     self.about_app_description.setText(self._t("About Application Description"))
     self.about_version_label.setText(
         self._t(

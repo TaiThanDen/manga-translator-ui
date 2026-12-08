@@ -5,9 +5,9 @@ import logging
 from pathlib import Path
 from time import monotonic
 
-from PyQt6.QtCore import QBuffer, QIODevice, QObject, QSize, QTimer, Qt, QUrl
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QRect, QSize, QTimer, Qt, QUrl
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QWidget
 
 
 ASSETS = Path(__file__).with_name("libraries_dev")
@@ -35,13 +35,28 @@ class WebWave(QObject):
         self.finished = finished
         self.closed = False
         self.start_failed = False
-        self.view = QWebEngineView(overlay)
+        self.owner = overlay.window()
+        self.host = None
+        if QApplication.platformName() == "windows":
+            # WebEngine's first QQuickWidget can change its top-level
+            # window's surface type. Isolate that change from the Reader HWND.
+            flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                     | Qt.WindowType.WindowDoesNotAcceptFocus
+                     | Qt.WindowType.WindowTransparentForInput)
+            self.host = QWidget(self.owner, flags)
+            self.host.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            self.host.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self.owner.installEventFilter(self)
+        self.view = QWebEngineView(self.host if self.host is not None else overlay)
         self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.view.page().setBackgroundColor(QColor(Qt.GlobalColor.transparent))
-        self.view.setGeometry(overlay.rect())
+        self.position_view()
         self.view.raise_()
         self.view.show()
+        if self.host is not None:
+            self.host.show()
 
         self.pages = {}
         for number, (key, effect) in enumerate(effects.items()):
@@ -124,10 +139,21 @@ class WebWave(QObject):
             else:
                 self.close()
 
+    def eventFilter(self, watched, event):
+        if watched is self.owner and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self.position_view()
+        return super().eventFilter(watched, event)
+
+    def position_view(self):
+        overlay = self.parent()
+        if self.host is not None:
+            self.host.setGeometry(QRect(overlay.mapToGlobal(QPoint()), overlay.size()))
+        self.view.setGeometry(overlay.rect())
+
     def update_positions(self, effects):
         if self.closed:
             return
-        self.view.setGeometry(self.parent().rect())
+        self.position_view()
         for key in self.active & effects.keys():
             self.pages[key]["bounds"] = rect_values(effects[key].bounds)
         if self.loaded:
@@ -150,8 +176,13 @@ class WebWave(QObject):
         self.closed = True
         self.start_failed = reason is not None and self.playing_at is None
         self.timer.stop()
-        self.view.hide()
-        self.view.deleteLater()
+        if self.host is not None:
+            self.owner.removeEventFilter(self)
+            self.host.hide()
+            self.host.deleteLater()
+        else:
+            self.view.hide()
+            self.view.deleteLater()
         if reason:
             logger.warning("MangaT wave stopped: %s", reason)
         self.finished(self, self.active)

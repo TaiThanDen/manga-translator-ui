@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import logging
-from math import sin, tau
+from math import exp, pi, sin, tau
 from random import Random
 from time import monotonic
 
@@ -29,6 +29,36 @@ DOTS = tuple(
 def smooth(value):
     value = max(0.0, min(1.0, value))
     return value * value * (3 - 2 * value)
+
+
+def paint_qt_wave(painter, bounds, pixmap, source, progress):
+    """Sweep a band of displaced artwork upward using Qt's raster painter."""
+    if bounds.isEmpty() or source.isEmpty():
+        return
+    center = bounds.bottom() - progress * bounds.height()
+    band = min(52.0, bounds.height() * 0.18)
+    scale = source.height() / bounds.height()
+    painter.save()
+    painter.setClipRect(bounds, Qt.ClipOperation.IntersectClip)
+    painter.setOpacity(sin(progress * pi))
+    for offset in range(-int(band), int(band), 3):
+        y = max(bounds.top(), center + offset)
+        height = min(bounds.bottom(), center + offset + 3) - y
+        if height <= 0:
+            continue
+        relative = offset / band
+        shift = 12 * sin(relative * 2.3) * exp(-3 * relative ** 2)
+        sy = source.top() + (y - bounds.top()) * scale
+        painter.drawPixmap(QRectF(bounds.left() + shift, y, bounds.width(), height),
+                           pixmap, QRectF(source.left(), sy, source.width(), height * scale))
+    glow = QLinearGradient(0, center - band, 0, center + band)
+    glow.setColorAt(0, QColor(162, 92, 255, 0))
+    glow.setColorAt(0.42, QColor(197, 109, 241, 107))
+    glow.setColorAt(0.51, QColor(194, 231, 255, 178))
+    glow.setColorAt(0.64, QColor(106, 211, 241, 85))
+    glow.setColorAt(1, QColor(106, 211, 241, 0))
+    painter.fillRect(QRectF(bounds.left(), center - band, bounds.width(), band * 2), glow)
+    painter.restore()
 
 
 @dataclass
@@ -208,7 +238,7 @@ class TranslationOverlay(QWidget):
         self.setVisible(bool(effects))
         if effects:
             self.raise_()
-        if wave_key in effects:
+        if wave_key in effects and motion_enabled(self):
             self.stop_egl_wave()
             if self.web_wave:
                 self.web_wave.close()
@@ -303,20 +333,31 @@ class TranslationOverlay(QWidget):
         for key, effect in self.effects.items():
             painter.save()
             painter.setClipRect(effect.bounds)
-            if self.egl_wave and self.egl_wave.key == key and not self.egl_wave.image.isNull():
+            if self.egl_wave and self.egl_wave.key == key:
                 if self.egl_wave.cleared:
                     painter.save()
                     self.paint_page(painter, effect, now)
                     painter.restore()
                 else:
                     painter.drawPixmap(QRectF(effect.bounds), effect.pixmap, QRectF(effect.source))
-                painter.drawImage(effect.bounds, self.egl_wave.image)
+                if not self.egl_wave.image.isNull():
+                    painter.drawImage(effect.bounds, self.egl_wave.image)
+            elif self.web_wave and key in self.web_wave.active:
+                # The web view is transparent until the first shader frame is ready.
+                painter.drawPixmap(QRectF(effect.bounds), effect.pixmap, QRectF(effect.source))
             else:
                 self.paint_page(painter, effect, now)
             painter.restore()
 
     def paint_page(self, painter, effect, now):
         bounds = QRectF(effect.bounds)
+        if effect.qt_wave_started is not None and effect.finished is None:
+            phase = (now - effect.qt_wave_started) / QT_WAVE_SECONDS
+            if 0 <= phase < 1:
+                source = QRectF(effect.source)
+                painter.drawPixmap(bounds, effect.pixmap, source)
+                paint_qt_wave(painter, bounds, effect.pixmap, source, phase)
+                return
         drift_time = (effect.finished if effect.finished is not None else now) - effect.started
         if effect.finished is not None and effect.reveal_started is None:
             # Disk and event-loop delays must not consume the reveal before its first painted frame.
@@ -344,17 +385,6 @@ class TranslationOverlay(QWidget):
             painter.drawEllipse(center, radius * 2.5, radius * 2.5)
             painter.setBrush(QColor(255, 255, 255, round(235 * alpha)))
             painter.drawEllipse(center, radius, radius)
-
-        if effect.qt_wave_started is not None and effect.finished is None:
-            phase = (now - effect.qt_wave_started) / QT_WAVE_SECONDS
-            if 0 <= phase < 1:
-                band = bounds.width() * 0.19
-                center = bounds.left() + (bounds.width() + 2 * band) * smooth(phase) - band
-                gradient = QLinearGradient(center - band, bounds.top(), center + band, bounds.bottom())
-                gradient.setColorAt(0, QColor(135, 187, 255, 0))
-                gradient.setColorAt(0.5, QColor(186, 219, 255, 94))
-                gradient.setColorAt(1, QColor(135, 187, 255, 0))
-                painter.fillRect(bounds, gradient)
 
         badge_opacity = 1 - smooth(exit_progress * 2)
         if badge_opacity:

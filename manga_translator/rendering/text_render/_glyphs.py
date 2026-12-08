@@ -5,9 +5,9 @@ from dataclasses import dataclass
 
 import numpy as np
 from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QRawFont, QTransform
+from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPainterPathStroker, QRawFont, QTransform
 
-from ._fonts import _create_text_layout, _state
+from ._fonts import _bold_scope, _create_text_layout, _state
 from ._shared import (
     _GLYPH_RASTER_CACHE_MAX,
     _GLYPH_SPEC_CACHE_MAX,
@@ -193,8 +193,18 @@ def _glyph_raster(
     """
     spec = _glyph_spec(cdpt, font_size)
     state = _state()
+    # QRawFont exposes the face outline without Qt's synthetic bold. A
+    # fallback face can therefore return the same glyph for both weights.
+    synthesize_bold = False
+    if state.bold:
+        with _bold_scope(False):
+            regular = _glyph_spec(cdpt, font_size)
+        synthesize_bold = (
+            spec.glyph_id == regular.glyph_id and spec.cache_key == regular.cache_key
+        )
     key = (
         spec.cache_key,
+        synthesize_bold,
         spec.glyph_id,
         int(font_size),
         round(float(shear), 4),
@@ -213,12 +223,17 @@ def _glyph_raster(
         rotation_transform.rotate(float(rotation))
         path = _map_path_about_center(path, rotation_transform)
     path = _scale_path_about_center(path, scale_x, scale_y)
+    metrics = path.boundingRect()
+    if synthesize_bold and not path.isEmpty():
+        stroker = QPainterPathStroker()
+        stroker.setWidth(max(1.0, font_size * 0.055))
+        stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        path = path.united(stroker.createStroke(path))
     alpha, left, top = _rasterize_path(path)
     advances = (
         spec.raw_font.advancesForGlyphIndexes([spec.glyph_id]) if spec.glyph_id else []
     )
     advance = advances[0] if advances else QPointF(float(font_size), float(font_size))
-    metrics = path.boundingRect()
     advance_x = (
         round(advance.x()) if advance.x() else max(round(metrics.width()), font_size)
     )

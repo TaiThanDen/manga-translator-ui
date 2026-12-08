@@ -189,14 +189,16 @@ def _text_block(region):
 def _lettering_ink(region, bounds):
     """Measure actual pixels from the saved text and layout in the shared area."""
     left, top, right, bottom = bounds
-    offset = np.array([left, top])
+    # The renderer rounds native layer placement to the nearest even integer
+    # at ties. An even crop origin preserves placement from the full page.
+    offset = np.array([left & ~1, top & ~1])
     block = _text_block(region)
     if block.perspective_quad is not None:
         block.perspective_quad = block.perspective_quad - offset
-    alpha = np.zeros((bottom - top, right - left), np.uint8)
+    alpha = np.zeros((bottom - offset[1], right - offset[0]), np.uint8)
     render(np.zeros((*alpha.shape, 3), np.uint8), block, region.points - offset,
            False, block.line_spacing, False, Config(), render_alpha=alpha)
-    return alpha > 0
+    return alpha[top - offset[1]:, left - offset[0]:] > 0
 
 
 def lettering_patches(page, region):

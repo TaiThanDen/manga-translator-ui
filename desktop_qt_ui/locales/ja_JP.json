@@ -173,7 +173,7 @@
   "Application Settings": "アプリケーション設定",
   "About Application": "アプリについて",
   "About Application Subtitle": "アプリ情報の確認、表示設定の変更、最新バージョンの取得を行います。",
-  "About Application Description": "Manga Translator UI はマンガ画像の翻訳、編集、バッチ処理を行うデスクトップアプリです。",
+  "About Application Description": "MangaT はマンガ画像の翻訳、編集、バッチ処理を行うデスクトップアプリです。",
   "Current Version: {version}": "現在のバージョン：{version}",
   "Unknown": "不明",
   "Application Preferences": "アプリの設定",

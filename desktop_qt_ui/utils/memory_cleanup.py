@@ -222,7 +222,7 @@ def cleanup_physical_memory():
     return False
 
 
-def full_memory_cleanup(log_callback=None, unload_models: bool = False):
+def full_memory_cleanup(log_callback=None, unload_models: bool = False, *, trim_working_set: bool = True):
     """
     执行完整的内存清理
     
@@ -253,7 +253,8 @@ def full_memory_cleanup(log_callback=None, unload_models: bool = False):
     result['gpu_cleared'] = cleanup_gpu_memory()
     
     # 4. 释放物理内存
-    result['physical_memory_released'] = cleanup_physical_memory()
+    if trim_working_set:
+        result['physical_memory_released'] = cleanup_physical_memory()
     
     return result
 

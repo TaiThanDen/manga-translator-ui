@@ -151,7 +151,7 @@ from ui.main_window import MainWindow
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 from services import init_services
-from utils.app_version import get_app_version
+from utils.app_version import APP_NAME, get_app_version
 from utils.resource_helper import iter_existing_resource_paths, load_icon_from_resources
 from ui.secondary_pages.themed_message_box import install_themed_message_boxes
 
@@ -345,9 +345,16 @@ def main():
     
     # Share the Reader's rendering context with the lazily imported WebEngine.
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+    if os.environ.get("MANGAT_WAVE_SOFTWARE") == "1":
+        # The bundled effects can use the original shader in GPU-less test VMs.
+        os.environ.setdefault(
+            "QTWEBENGINE_CHROMIUM_FLAGS",
+            "--use-gl=angle --use-angle=swiftshader --disable-gpu-compositing",
+        )
     # 1. 创建 QApplication 实例
     app = QApplication(sys.argv)
-    app.setApplicationName("Manga Translator UI")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("Manga Translator UI")
     app_version = get_app_version()
     if app_version != "unknown":
@@ -501,7 +508,7 @@ def main():
     # 只调度一次：250ms 后的第二轮完整激活序列对已显示窗口毫无必要，
     # 且是启动阶段窗口闪烁的来源
     QTimer.singleShot(0, finalize_window_activation)
-    QTimer.singleShot(0, main_window.show_first_run_device_settings)
+    QTimer.singleShot(0, main_window.show_first_run_setup)
 
     # 4. 启动事件循环
     ret = app.exec()
