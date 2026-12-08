@@ -5,7 +5,7 @@
   "first_run_device_settings_body": "MangaT 已为此设备选择初始设置。{device} 模式，文字检测 {detection} px，修复 {inpainting} px，每批 {batch} 页。\n\n你可以随时在设置中调整这些选项，以平衡速度和质量。",
   "first_run_device_settings_open": "打开设置",
   "first_run_device_settings_close": "知道了",
-  "Manga Translator": "Manga Translator UI",
+  "Manga Translator": "MangaT",
   "&File": "&文件",
   "&Add Files...": "&添加文件...",
   "&Edit": "&编辑",

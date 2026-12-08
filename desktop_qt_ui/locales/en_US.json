@@ -5,7 +5,7 @@
   "first_run_device_settings_body": "MangaT selected starting settings for this device. {device} mode, text detection at {detection} px, inpainting at {inpainting} px, and {batch} page(s) per batch.\n\nYou can change these settings at any time to balance speed and quality.",
   "first_run_device_settings_open": "Open Settings",
   "first_run_device_settings_close": "Got it",
-  "Manga Translator": "Manga Translator UI",
+  "Manga Translator": "MangaT",
   "&File": "&File",
   "&Add Files...": "&Add Files...",
   "&Edit": "&Edit",

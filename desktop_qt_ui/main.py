@@ -355,7 +355,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
-    app.setOrganizationName("Manga Translator UI")
+    app.setOrganizationName(APP_NAME)
+    app.setDesktopFileName("com.mangat.MangaT")
     app_version = get_app_version()
     if app_version != "unknown":
         app.setApplicationVersion(app_version)

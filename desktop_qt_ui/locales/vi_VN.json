@@ -38,7 +38,7 @@
   "first_run_device_settings_body": "MangaT đã chọn cấu hình khởi đầu phù hợp với thiết bị này. Chế độ {device}, phát hiện chữ {detection} px, xóa chữ {inpainting} px, {batch} trang mỗi nhóm.\n\nBạn có thể thay đổi các thông số bất cứ lúc nào trong Cài đặt để cân bằng tốc độ và chất lượng.",
   "first_run_device_settings_open": "Mở Cài đặt",
   "first_run_device_settings_close": "Đã hiểu",
-  "Manga Translator": "Manga Translator UI",
+  "Manga Translator": "MangaT",
   "&File": "&Tệp",
   "&Add Files...": "&Thêm tệp...",
   "&Edit": "&Chỉnh sửa",
