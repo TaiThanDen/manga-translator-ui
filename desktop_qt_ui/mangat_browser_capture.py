@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
 import mangat_store as store
@@ -33,6 +33,36 @@ def rendered_source(request, key="source"):
             parts.username is not None or parts.password is not None or parts.query or parts.fragment):
         raise ValueError("Địa chỉ trang đọc không hợp lệ.")
     return parts.geturl()
+
+
+def cache_cover(encoded, work):
+    from io import BytesIO
+
+    from PIL import Image
+
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= MAX_CHUNK_BYTES * 4 // 3:
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+            if image.width > 256 or image.height > 384:
+                return None
+            image.load()
+        folder = store.library_root() / "covers" / work
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (hashlib.sha256(data).hexdigest() + ".jpg")
+        if not path.is_file():
+            with NamedTemporaryFile(dir=folder, delete=False) as output:
+                temp = Path(output.name)
+                try:
+                    output.write(data)
+                    output.close()
+                    temp.replace(path)
+                finally:
+                    temp.unlink(missing_ok=True)
+        return str(path)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def receive(request, read, reply):
@@ -116,7 +146,8 @@ def receive(request, read, reply):
             digest.update(f":{page_size}:{number}:".encode())
             reply({"ok": True})
 
-        if read().get("kind") != "finish":
+        finish = read()
+        if finish.get("kind") != "finish":
             raise ValueError("Lượt gửi ảnh chưa hoàn tất.")
         identity = digest.hexdigest()
         (folder / "capture.json").write_text(json.dumps({
@@ -131,15 +162,16 @@ def receive(request, read, reply):
             if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not destination.is_dir():
                 raise
         pages = [str(destination / name) for name in names]
-        return register_capture(request, edition_key, source_url, identity, pages, numbers, series_url)
+        return register_capture(request, edition_key, source_url, identity, pages, numbers, series_url,
+                                cover_data=finish.get("cover"))
 
 
-def register_capture(request, edition_key, source_url, identity, pages, numbers, series_url=""):
+def register_capture(request, edition_key, source_url, identity, pages, numbers, series_url="", *, cover_data=None):
     work_key = "series:" + series_url if series_url else edition_key
     edition = hashlib.sha256(work_key.encode()).hexdigest()[:20]
     work = "local-work-tab-" + edition
     chapter = "local-tab-" + identity[:24]
-    name = field(request, "title", 400) or urlsplit(source_url).hostname
+    name = field(request, "title", 400)
     number = field(request, "chapter", 40)
     title = f"Chương {number} · Ảnh từ tab" if number else "Ảnh từ tab"
     language = field(request, "language", 10).lower()
@@ -150,11 +182,13 @@ def register_capture(request, edition_key, source_url, identity, pages, numbers,
     elif len(numbers) > 1:
         title += f" · {len(numbers)} trang"
 
+    cover = cache_cover(cover_data, work)
     with store.database() as db:
         db.execute(
-            "INSERT INTO works(id,title,original_lang,description) VALUES(?,?,NULL,?) "
-            "ON CONFLICT(id) DO UPDATE SET updated=CURRENT_TIMESTAMP",
-            (work, name + " · Ảnh từ tab", series_url or source_url),
+            "INSERT INTO works(id,title,cover,original_lang,description) VALUES(?,?,?,NULL,?) "
+            "ON CONFLICT(id) DO UPDATE SET title=coalesce(?,works.title), "
+            "cover=coalesce(excluded.cover,works.cover), updated=CURRENT_TIMESTAMP",
+            (work, name or urlsplit(source_url).hostname, cover, series_url or source_url, name or None),
         )
         db.execute(
             "INSERT OR IGNORE INTO chapters(id,work,number,title,language,groups_text,pages) "

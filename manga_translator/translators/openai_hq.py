@@ -301,10 +301,12 @@ class OpenAIHighQualityTranslator(CommonTranslator):
             batch_data = []
         
         # 准备图片
-        self.logger.info(f"High-quality translation mode: packaging and sending {len(batch_data)} images...")
+        evidence = getattr(ctx, 'mangat_address_evidence', None)
+        visual_inputs = evidence or batch_data
+        self.logger.info(f"High-quality translation mode: packaging and sending {len(visual_inputs)} images...")
 
         image_contents = []
-        for img_idx, data in enumerate(batch_data):
+        for img_idx, data in enumerate(visual_inputs):
             image = data.get('image')
             if image is None:
                 self.logger.debug(f"Image [{img_idx + 1}] has no image data; skipping upload")
@@ -334,7 +336,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
             self.logger.info("No usable images provided; OpenAI HQ will use text-only requests")
         
         # 发送请求
-        max_retries = self._resolve_max_total_attempts()
+        max_retries = 1 if evidence else self._resolve_max_total_attempts()
         attempt = 0
         is_infinite = max_retries == -1
         last_exception = None
@@ -432,6 +434,8 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                     custom_api_params = self._resolve_translator_custom_api_params(self.model)
                     candidate_params = {**api_params, "model": self.model}
                     if not self._candidate_supports_images:
+                        if evidence:
+                            raise RuntimeError("Dialogue review requires a vision-capable connection")
                         candidate_params["messages"] = messages[:-1] + [{"role": "user", "content": user_prompt}]
                     request_params = merge_openai_chat_request_params(
                         candidate_params,
@@ -613,6 +617,8 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         await self._sleep_with_cancel_polling(2)
                         continue
 
+                    if evidence:
+                        ctx.mangat_address_image_sent = send_images and self._candidate_supports_images
                     self._remember_reader_address(ctx, result_text, translations)
                     return translations[:len(texts)]
                 

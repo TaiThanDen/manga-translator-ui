@@ -184,7 +184,11 @@ def _extended_lettering_sample(source, cleaned, lines, foreground):
                 return "bold_italic"
             if styles.count("plain_italic") >= len(styles) * .75:
                 return "plain_italic"
-            if len(styles) - styles.count("plain_italic") >= len(polygons) / 2:
+            if styles.count("plain_black") == len(polygons) and edge_count < max(16, .08 * count):
+                # Every source row must look like ordinary upright lettering.
+                # Missing or mixed rows are too ambiguous for this broad rule.
+                return "plain_black"
+            if styles.count("bold") + styles.count("bold_italic") >= len(polygons) / 2:
                 return "bold"
     return None
 

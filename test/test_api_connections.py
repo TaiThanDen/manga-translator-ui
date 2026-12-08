@@ -58,6 +58,27 @@ def test_preferred_connection_rotates_model_then_explicit_fallback(monkeypatch):
     assert resolve_runtime_api_config(None, **options).model_name == "legacy-primary"
 
 
+def test_unpinned_saved_connection_routes_both_desktop_translators(monkeypatch):
+    from manga_translator.config import Config, Translator
+    from manga_translator.translators import OpenAIHighQualityTranslator, get_configured_translator
+
+    saved = Connection("saved", "gemini", "Saved Gemini", PROVIDERS["gemini"][1],
+                       ("gemini-fixture",), "fixture-key", fallback=True)
+    env = {CONNECTIONS_ENV: ConnectionStore([saved]).serialize()}
+    monkeypatch.setenv(CONNECTIONS_ENV, env[CONNECTIONS_ENV])
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("MANGA_TRANSLATOR_WEB_SERVER", raising=False)
+
+    config = Config()
+    adapter = get_configured_translator(Translator.gemini_hq, config)
+    assert isinstance(adapter, OpenAIHighQualityTranslator)
+    candidates = ConnectionStore.read(env).candidates(env)
+    assert [(item.provider, item.model_name) for item in candidates] == [("gemini", "gemini-fixture")]
+
+    env[CONNECTIONS_ENV] = ConnectionStore([saved], use_selected_engine=True).serialize()
+    assert ConnectionStore.read(env).candidates(env) == ()
+
+
 def test_saved_legacy_preference_moves_with_the_key():
     store = ConnectionStore([], "GEMINI_API_KEY", {"OPENAI_API_KEY"}, {"GEMINI_API_KEY": ("a", "b")})
     store.remap_legacy_slots({"GEMINI_API_KEY": "GEMINI_API_KEY_2", "GEMINI_API_KEY_2": "GEMINI_API_KEY"})

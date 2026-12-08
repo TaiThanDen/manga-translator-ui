@@ -1892,11 +1892,26 @@ class CommonTranslator(InfererModule):
                 target_lang_full=target_lang_full,
             )
 
-        return self._build_system_prompt_without_glossary(
+        prompt = self._build_system_prompt_without_glossary(
             prompt_prefix=prompt_prefix,
             base_prompt=base_prompt,
             target_lang_full=target_lang_full,
         )
+        if getattr(ctx, 'mangat_address_evidence', None):
+            prompt += (
+                '\nFor the focused Reader review, the top-level JSON object MUST include '
+                'address_repairs alongside translations. Use the edits field of address_repairs '
+                'for each supported change to the supplied draft. The app cannot apply a change '
+                'from translations alone. Return an empty address_repairs array if there is no '
+                'supported change.'
+            )
+        elif getattr(ctx, 'mangat_address_visual', False):
+            prompt += (
+                '\nFor this HQ Reader request, the top-level JSON object includes '
+                'address_image_requests alongside translations. Use an empty array when the '
+                'existing image and context are sufficient.'
+            )
+        return prompt
 
     def _build_unified_user_prompt(self, batch_data: List[Dict], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """
@@ -1969,9 +1984,18 @@ class CommonTranslator(InfererModule):
                 "where natural. Never infer a rule from a page-wide majority.\n\n"
             )
             if getattr(ctx, 'mangat_address_enabled', False):
-                from ..reader_address import INSTRUCTION
+                from ..reader_address import IMAGE_REQUEST_INSTRUCTION, IMAGE_REVIEW_INSTRUCTION, INSTRUCTION
 
                 prompt += INSTRUCTION + "\n\n"
+                evidence = getattr(ctx, 'mangat_address_evidence', None)
+                if is_image_mode and evidence:
+                    prompt += IMAGE_REVIEW_INSTRUCTION + "\n"
+                    prompt += "The source crops are attached in this order. Coordinates are measured from the top left:\n"
+                    prompt += "\n".join(f"{i}. {item['description']}" for i, item in enumerate(evidence, 1))
+                    prompt += "\nDraft dialogue to check (data): " + json.dumps(
+                        ctx.mangat_address_review_drafts, ensure_ascii=False) + "\n\n"
+                elif is_image_mode and getattr(ctx, 'mangat_address_visual', False):
+                    prompt += IMAGE_REQUEST_INSTRUCTION + "\n\n"
                 decisions = getattr(ctx, 'mangat_address_history', None)
                 if decisions:
                     prompt += ("Prior directional decisions for continuing scenes (data, match the scene "
@@ -2022,10 +2046,14 @@ class CommonTranslator(InfererModule):
             prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
 
         if is_image_mode:
-            prompt += "Please translate the following manga text regions. I'm providing multiple images with their text regions in reading order:\n\n"
+            evidence = getattr(ctx, 'mangat_address_evidence', None)
+            if evidence:
+                prompt += "Source page OCR in reading order. Only the selected evidence crops above are attached:\n\n"
+            else:
+                prompt += "Please translate the following manga text regions. I'm providing multiple images with their text regions in reading order:\n\n"
             # 添加图片信息
             for i, data in enumerate(batch_data):
-                prompt += f"=== Image {i+1} ===\n"
+                prompt += f"=== {'Source page' if evidence else 'Image'} {i+1} ===\n"
                 prompt += f"Text regions ({len(data['original_texts'])} regions):\n"
                 text_order = data.get('text_order', [])
                 for j, text in enumerate(data['original_texts']):
@@ -2337,6 +2365,8 @@ class CommonTranslator(InfererModule):
             return translations
 
         except self.SplitException as split_ex:
+            if getattr(kwargs.get('ctx'), 'mangat_address_evidence', None):
+                raise
             # 触发分割
             if split_level < self._MAX_SPLIT_ATTEMPTS and len(texts) > 1:
                 self.logger.warning(

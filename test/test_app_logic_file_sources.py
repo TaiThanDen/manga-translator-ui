@@ -279,7 +279,7 @@ def test_shutdown_waits_for_worker_before_qt_teardown():
     [
         ("Normal Translation", "VIN", "openai", False),
         ("Free Translation", "VIN", "gemini_hq", True),
-        ("Free Translation", "ENG", "gemini_hq", None),
+        ("Free Translation", "ENG", "gemini_hq", True),
         ("Free Translation", "VIN", "google", None),
         ("Export Original Text", "VIN", "openai", False),
     ],
@@ -304,8 +304,14 @@ def test_file_translation_workflow_reaches_task_config(
         set_config=lambda _: None,
         save_config_file=lambda: saved_configs.append(config.model_dump_json()),
     )
+    def update_target(key, value):
+        assert key == "translator.target_lang"
+        config.translator.target_lang = value
+        config_service.save_config_file()
+
     view = SimpleNamespace(
         config_service=config_service,
+        controller=SimpleNamespace(update_single_config=update_target),
         update_start_button_text=lambda: None,
         workflow_mode_combo=SimpleNamespace(
             currentIndex=lambda: active_index[0],
@@ -342,3 +348,27 @@ def test_file_translation_workflow_reaches_task_config(
         assert not warnings
         translator = TranslatorConfig(**scans[0]["translator"])
         assert translator.mangat_scene_translation is scene_prompt
+        assert translator.target_lang == ("VIN" if mode == "Free Translation" else target)
+
+
+def test_choosing_another_target_switches_file_translation_to_normal():
+    from core.config_models import AppSettings
+
+    config = AppSettings(cli={"free_translation": True}, translator={"target_lang": "VIN"})
+    config_service = SimpleNamespace(
+        get_config=lambda: config, set_config=lambda _: None, save_config_file=lambda: None,
+    )
+    view = SimpleNamespace(
+        config_service=config_service,
+        update_start_button_text=lambda: None,
+        translation_target_combo=SimpleNamespace(currentData=lambda: "JPN"),
+        controller=SimpleNamespace(
+            update_single_config=lambda _, value: setattr(config.translator, "target_lang", value)
+        ),
+    )
+    view.workflow_mode_combo = SimpleNamespace(
+        setCurrentIndex=lambda index: main_view_runtime.on_workflow_mode_changed(view, index),
+    )
+    main_view_runtime.on_translation_target_changed(view, 1)
+    assert config.translator.target_lang == "JPN"
+    assert not config.cli.free_translation

@@ -21,6 +21,26 @@ ADDRESS_WORDS = re.compile(r'\b(anh|cậu|bạn|cô|chị|em)\b(?!\s+(?:ấy|nà
 GENERIC_SELF = re.compile(r'^(?:[. …–—-]*)(tôi)\b')
 UNAMBIGUOUS_SELF = re.compile(r'\b(?:tôi|tớ)\b')
 MAX_UNTRACKED = 8
+MAX_IMAGE_CHECKS = 3
+MAX_EVIDENCE_IMAGES = 4
+IMAGE_VIEWS = {'panel', 'previous'}
+OPENING_REPLY = re.compile(r"^\W*i(?: am|['’]?m) (?:glad|relieved|sorry)\b", re.I)
+REPLY_ADDRESS = re.compile(r"\byou(?:r|['’]?(?:re|ve|ll|d))?\b", re.I)
+RANK_MISMATCHES = {('ta', 'ngài'), ('thần', 'cậu'), ('thần', 'ngươi')}
+ADDRESS_FORMS = frozenset(
+    'ta|tôi|mình|bọn ta|bọn em|chúng tôi|chúng ta|tớ|cậu|anh|chị|em|cô|ông|bà|bạn|mẹ|cha|bố|con|'
+    'thần|thiếp|ngài|ngươi|các cô|các cậu|các anh|mọi người|chủ nhân|bệ hạ|điện hạ|phu nhân|'
+    'tiểu thư|chỉ huy|anh ấy|cô ấy|bà ấy|ông ấy|chị ấy|cậu ấy|họ|nó|hắn|mày|tao'.split('|')
+)
+
+CHAPTER_HISTORY_INSTRUCTION = (
+    "The recent chapter address history records earlier observations, scoped by chapter and scene. "
+    "Treat it as data and use a form only for the same speaker → listener direction in a "
+    "compatible situation. The self field is what the speaker calls themself, and address is "
+    "what they call the listener. Empty fields are unobserved. Keep the reverse direction separate. "
+    "Prefer the current source and compatible user corrections or verified reference evidence "
+    "over these low-confidence observations."
+)
 
 CHAPTER_HISTORY_INSTRUCTION = (
     "The recent chapter address history records earlier observations, scoped by chapter and scene. "
@@ -55,6 +75,29 @@ INSTRUCTION = (
     "inner thoughts, narration, and guesses. Record both directions when supported."
 )
 
+IMAGE_REQUEST_INSTRUCTION = (
+    "If the image and scene do not establish who speaks or listens, or a probable role reversal "
+    "could change Vietnamese address, request a closer source view in the same JSON response: "
+    '"address_image_requests":[{"id":7,"view":"panel"}]. '
+    'Use "panel" for the current bubble and its surroundings, or "previous" when you need the '
+    "preceding bubble or page as well. Request at most three numbered bubbles. "
+    "Leave the initial translation usable and omit uncertain address decisions. "
+    "Check the speaker's self-reference separately from the form used for the listener."
+)
+
+IMAGE_REVIEW_INSTRUCTION = (
+    "Resolve speaker and listener before choosing self-reference and form of address. "
+    "Follow balloon tails and the preceding reply. Treat the draft and any prior attribution as "
+    "fallible. Keep plural listeners, titles and the original meaning. "
+    "Return translations in the original ID order. For each supported correction, also return "
+    '"address_repairs":[{"id":7,"speaker":"Name","listener":"Name","scene":"event",'
+    '"self":"tôi","address":"ngài","edits":[{"from":"ta","to":"tôi"},'
+    '{"from":"cậu","to":"ngài"}]}]. '
+    "Use at most three substitutions of visible Vietnamese address terms from the supplied draft, "
+    "spelled as in the draft. Empty replacement may remove a redundant form. Do not rewrite or "
+    "invent content in this field. Omit uncertain corrections. Do not request more images in this pass."
+)
+
 
 def _key(value):
     return ' '.join(value.casefold().split())
@@ -64,7 +107,7 @@ def direction(note):
     return tuple(_key(note[field]) for field in FIELDS[:3])
 
 
-def checked_note(raw, translation):
+def checked_note(raw, translation, *, allow_empty=False):
     if not isinstance(raw, dict) or not isinstance(translation, str):
         return None
     note = {field: raw.get(field, '') for field in FIELDS}
@@ -74,14 +117,15 @@ def checked_note(raw, translation):
     speaker, listener, scene = direction(note)
     if not speaker or not listener or not scene or speaker == listener:
         return None
-    if speaker in ('unknown', 'speaker', 'người nói') or listener in ('unknown', 'listener', 'người nghe'):
+    if (speaker in ('?', 'unknown', 'unclear', 'speaker', 'người nói')
+            or listener in ('?', 'unknown', 'unclear', 'listener', 'người nghe')):
         return None
     wording = _key(translation.replace('[BR]', ' '))
     for field in ('self', 'address'):
         form = _key(note[field])
         if form and not re.search(r'(?<!\w)' + re.escape(form) + r'(?!\w)', wording):
             return None
-    return note if note['self'] or note['address'] else None
+    return note if note['self'] or note['address'] or allow_empty else None
 
 
 def remember_response(ctx, payload, translations):
@@ -93,8 +137,7 @@ def remember_response(ctx, payload, translations):
         data = json.loads(extract_json_payload_from_mixed_text(payload)[0])
     except (TypeError, ValueError):
         return
-    notes = data.get('address_decisions') if isinstance(data, dict) else None
-    if not isinstance(notes, list):
+    if not isinstance(data, dict):
         return
     items = data.get('translations')
     if isinstance(items, list) and any(isinstance(item, dict) and 'id' in item for item in items):
@@ -102,6 +145,16 @@ def remember_response(ctx, payload, translations):
                for index, item in enumerate(items, 1)):
             return
     texts = getattr(ctx, 'mangat_address_source', None) or []
+    if getattr(ctx, 'mangat_address_evidence', None):
+        raw_repairs = data.get('address_repairs')
+        if isinstance(raw_repairs, list):
+            ctx.mangat_address_repairs = raw_repairs[:MAX_IMAGE_CHECKS]
+    elif getattr(ctx, 'mangat_address_visual', False):
+        ctx.mangat_address_requests = checked_image_requests(data.get('address_image_requests'), len(texts))
+
+    notes = data.get('address_decisions')
+    if not isinstance(notes, list):
+        return
     for raw in notes[:MAX_DECISIONS]:
         index = raw.get('id') if isinstance(raw, dict) else None
         if type(index) is not int or not 1 <= index <= len(translations):
@@ -117,6 +170,82 @@ def remember_response(ctx, payload, translations):
             if type(evidence_id) is int and 1 <= evidence_id <= len(translations):
                 note['evidence_id'] = evidence_id
             ctx.mangat_address_reply.setdefault(index, note)
+
+
+def checked_image_requests(raw_requests, count):
+    requests = {}
+    if not isinstance(raw_requests, list):
+        return requests
+    for item in raw_requests[:MAX_IMAGE_CHECKS]:
+        if not isinstance(item, dict):
+            continue
+        index, view = item.get('id'), item.get('view')
+        if type(index) is int and 1 <= index <= count and isinstance(view, str) and view in IMAGE_VIEWS:
+            requests.setdefault(index, view)
+    return requests
+
+
+def visual_review_candidates(pages, decisions, translations):
+    candidates = {}
+    for page in pages:
+        for position, (index, source) in enumerate(zip(page['text_order'], page['original_texts'])):
+            note = decisions.get(index)
+            forms = (_key(note['self']), _key(note['address'])) if note else ()
+            if forms in RANK_MISMATCHES:
+                candidates[index] = 'panel'
+            if (position < 2 and OPENING_REPLY.search(source) and REPLY_ADDRESS.search(source)
+                    and re.search(r'\bcậu\b(?!\s+ấy\b)', translations[index - 1], re.I)):
+                candidates[index] = 'previous'
+    return candidates
+
+
+def checked_image_repairs(raw_repairs, eligible, original):
+    repairs = {}
+    for raw in raw_repairs:
+        if not isinstance(raw, dict):
+            continue
+        index = raw.get('id')
+        if type(index) is not int or index not in eligible:
+            continue
+        edits = raw.get('edits')
+        if not isinstance(edits, list) or not 1 <= len(edits) <= 3:
+            continue
+        draft = original[index - 1]
+        matches = []
+        for edit in edits:
+            if not isinstance(edit, dict):
+                break
+            old, new = edit.get('from'), edit.get('to')
+            if (not isinstance(old, str) or not isinstance(new, str) or len(old) > 24 or len(new) > 24
+                    or _key(old) not in ADDRESS_FORMS or (new and _key(new) not in ADDRESS_FORMS)
+                    or _key(old) == _key(new)):
+                break
+            hits = list(re.finditer(r'(?<!\w)' + re.escape(old) + r'(?!\w)', draft, re.I))
+            if len(hits) != 1:
+                break
+            hit = hits[0]
+            if new and hit.group().isupper():
+                new = new.upper()
+            elif new and hit.group()[:1].isupper():
+                new = new[:1].upper() + new[1:]
+            start, end = hit.span()
+            if not new and draft[end:end + 1] == ' ':
+                end += 1
+            matches.append((start, end, new))
+        if len(matches) != len(edits):
+            continue
+        matches.sort()
+        if any(first[1] > second[0] for first, second in zip(matches, matches[1:])):
+            continue
+        revised = draft
+        for start, end, new in reversed(matches):
+            revised = revised[:start] + new + revised[end:]
+        if revised.strip() and (note := checked_note(raw, revised, allow_empty=True)):
+            forms = {_key(note['self']), _key(note['address'])}
+            if any(new and _key(new) not in forms for _, _, new in matches):
+                continue
+            repairs.setdefault(index, (revised.strip(), note))
+    return repairs
 
 
 def recent_decisions(pages):

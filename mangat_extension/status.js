@@ -625,7 +625,13 @@ async function importFromTab(button, snapshot, readImage, webImages) {
       const tabOrigin = new URL(snapshot.source).origin;
       const cdnPages = snapshot.pages.filter(page => page.url?.startsWith('https://') &&
         new URL(page.url).origin !== tabOrigin && !new URL(page.url).port);
-      if (cdnPages.length && await MTTab.requestImages(cdnPages)) {
+      const assets = [...cdnPages];
+      try {
+        const cover = snapshot.cover && new URL(snapshot.cover, snapshot.source);
+        if (cover && cover.protocol === 'https:' && !cover.username && !cover.password &&
+            !cover.port && cover.origin !== tabOrigin) assets.push({url: cover.href});
+      } catch { /* malformed cover metadata */ }
+      if (assets.length && await MTTab.requestImages(assets)) {
         remoteOrigins = new Set(cdnPages.map(page => new URL(page.url).origin));
       }
       const tab = await chrome.tabs.get(state.tabId);

@@ -72,9 +72,12 @@ def test_first_run_notice_shows_effective_settings_and_opens_settings(monkeypatc
     def message_box(title, body, parent):
         messages.append((title, body))
         button = SimpleNamespace(setText=lambda _: None)
-        return SimpleNamespace(yesButton=button, cancelButton=button, exec=lambda: True)
+        return SimpleNamespace(
+            yesButton=button, cancelButton=button, exec=lambda: True, deleteLater=lambda: None,
+        )
 
     monkeypatch.setattr(main_window, 'MessageBox', message_box)
+    monkeypatch.setattr(main_window, 'QTimer', SimpleNamespace(singleShot=lambda _, callback: callback()))
     service = SimpleNamespace(first_run_settings_applied=True, get_config=AppSettings)
     window = SimpleNamespace(config_service=service, _t=i18n.translate, _switch_main_page=opens.append)
     main_window.MainWindow.show_first_run_device_settings(window)

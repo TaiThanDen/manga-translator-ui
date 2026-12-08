@@ -11,7 +11,6 @@ from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -45,7 +44,7 @@ from utils.resource_helper import resource_path
 PROJECT_ROOT = Path(resource_path("."))
 GITHUB_COMMIT_HASH = os.environ.get("GITHUB_SHA") or current_commit(PROJECT_ROOT)
 DOCUMENTATION_URL = "https://github.com/TaiThanDen/MangaT/blob/main/docs/README.md"
-KOFI_URL = "https://ko-fi.com/hgzmhn"
+SPONSOR_ASSETS = Path(__file__).resolve().parents[2] / "assets" / "sponsor"
 
 
 def _open_about_directory(self, relative_path: str):
@@ -197,44 +196,11 @@ def show_sponsor_dialog(self):
     dialog.textLayout.addWidget(heading)
     dialog.textLayout.addWidget(message)
 
-    international_card = QFrame(dialog)
-    international_card.setObjectName("internationalSponsorCard")
-    international_card.setStyleSheet(
-        """
-        QFrame#internationalSponsorCard {
-            background-color: rgba(41, 171, 224, 24);
-            border: 2px solid #29abe0;
-            border-radius: 12px;
-        }
-        """
-    )
-    international_layout = QHBoxLayout(international_card)
-    international_layout.setContentsMargins(18, 16, 18, 16)
-    international_layout.setSpacing(18)
-
-    international_copy = QVBoxLayout()
-    international_copy.setSpacing(4)
-    international = SubtitleLabel(self._t("International Sponsor"), international_card)
-    international_hint = BodyLabel(
-        self._t("International Sponsor Hint"), international_card
-    )
-    international_hint.setWordWrap(True)
-    international_copy.addWidget(international)
-    international_copy.addWidget(international_hint)
-
-    ko_fi_button = PrimaryPushButton(self._t("Open Ko-fi"), international_card)
-    ko_fi_button.setIcon(FIF.LINK)
-    ko_fi_button.setMinimumSize(170, 44)
-    ko_fi_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(KOFI_URL)))
-    international_layout.addLayout(international_copy, 1)
-    international_layout.addWidget(ko_fi_button, 0, Qt.AlignmentFlag.AlignVCenter)
-    dialog.textLayout.addWidget(international_card)
-
     qr_layout = QHBoxLayout()
     qr_layout.setSpacing(16)
-    for title_key, image_path in (
-        ("WeChat Sponsor", "doc/images/mm_reward_qrcode_1765200960689.png"),
-        ("Alipay Sponsor", "doc/images/IMG_20251223_173711.jpg"),
+    for payment_method, image_path in (
+        ("VietQR", "vietqr.png"),
+        ("OKX", "okx.png"),
     ):
         card = CardWidget(dialog)
         card_layout = QVBoxLayout(card)
@@ -242,16 +208,17 @@ def show_sponsor_dialog(self):
         card_layout.setSpacing(8)
         image_label = QLabel(card)
         image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap(resource_path(image_path))
+        pixmap = QPixmap(str(SPONSOR_ASSETS / image_path))
         image_label.setPixmap(
             pixmap.scaled(
-                220,
-                220,
+                264,
+                264,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                Qt.TransformationMode.FastTransformation,
             )
         )
-        caption = StrongBodyLabel(self._t(title_key), card)
+        image_label.setAccessibleName(payment_method)
+        caption = StrongBodyLabel(payment_method, card)
         caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(image_label)
         card_layout.addWidget(caption)
@@ -260,7 +227,7 @@ def show_sponsor_dialog(self):
 
     dialog.yesButton.hide()
     dialog.cancelButton.setText(self._t("Close"))
-    _apply_flexible_size(dialog, 620, 560)
+    _apply_flexible_size(dialog, 620, 440)
     dialog.exec()
 
 

@@ -162,6 +162,10 @@ def create_translation_page(self) -> QWidget:
     self.workflow_mode_combo = ComboBox()
     self.workflow_mode_combo.addItems([self._t(key) for _, key in WORKFLOW_MODES])
     workflow.addWidget(self.workflow_mode_combo)
+    self.translation_target_label = CaptionLabel(self._t("label_target_lang"))
+    workflow.addWidget(self.translation_target_label)
+    self.translation_target_combo = ComboBox()
+    workflow.addWidget(self.translation_target_combo)
     workflow.setAlignment(Qt.AlignmentFlag.AlignTop)
     self.output_folder_label = CaptionLabel(self._t("Output Directory:"))
     destination.addWidget(self.output_folder_label)
@@ -200,5 +204,7 @@ def create_translation_page(self) -> QWidget:
     self.open_button.clicked.connect(self.controller.open_output_folder)
     self.start_button.clicked.connect(self.controller.start_backend_task)
     self.workflow_mode_combo.currentIndexChanged.connect(self._on_workflow_mode_changed)
+    self.translation_target_combo.currentIndexChanged.connect(self._on_translation_target_changed)
+    self._refresh_translation_target_choices()
 
     return page

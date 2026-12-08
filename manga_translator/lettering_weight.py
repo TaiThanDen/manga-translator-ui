@@ -40,6 +40,8 @@ def dark_lettering_appearance(mask, line_height):
             _, _, width, height = cv2.boundingRect(mask.astype(np.uint8))
             if np.count_nonzero(mask) <= .36 * width * height:
                 return "plain_italic", metrics
+        if .10 <= weight <= .18 and abs(slant) <= .075 and agreement <= .25:
+            return "plain_black", metrics
         return None
     kind = "bold_italic" if slant >= .16 and agreement >= .60 else "bold"
     return kind, metrics

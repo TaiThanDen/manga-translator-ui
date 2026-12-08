@@ -40,7 +40,7 @@ WINDOWS_KEYS = (r"Software\Google\Chrome", r"Software\Chromium",
 
 
 def origin():
-    manifest = json.loads((RUNTIME / "mangat_extension/manifest.json").read_text())
+    manifest = json.loads((RUNTIME / "mangat_extension/manifest.json").read_text(encoding="utf-8"))
     prefix = hashlib.sha256(base64.b64decode(manifest["key"])).hexdigest()[:32]
     return "chrome-extension://" + prefix.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop")) + "/"
 

@@ -234,7 +234,57 @@ const MTTab = (() => {
     }
   }
 
+  async function captureCover(snapshot) {
+    const source = snapshot.coverUrl || (snapshot.source && snapshot.cover);
+    if (!source) return;
+    try {
+      const url = new URL(source, snapshot.source || snapshot.url);
+      if (url.protocol !== 'https:' || url.username || url.password) return;
+      const response = await fetch(url.href, {
+        credentials: 'omit', redirect: 'error', cache: 'force-cache', signal: AbortSignal.timeout(8000)
+      });
+      if (!response.ok || !response.body) return;
+      const chunks = [];
+      let size = 0;
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > 2 * 1024 * 1024) return;
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      const image = await createImageBitmap(new Blob(chunks));
+      try {
+        const scale = Math.min(1, 256 / image.width, 384 / image.height);
+        const canvas = new OffscreenCanvas(
+          Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale))
+        );
+        const context = canvas.getContext('2d', {alpha: false});
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        for (const quality of [0.85, 0.65]) {
+          const thumbnail = await canvas.convertToBlob({type: 'image/jpeg', quality});
+          if (thumbnail.size <= CHUNK) {
+            const bytes = new Uint8Array(await thumbnail.arrayBuffer());
+            return btoa(String.fromCharCode(...bytes));
+          }
+        }
+      } finally {
+        image.close();
+      }
+    } catch {
+      // A cover blocked by Chrome or the image host is optional.
+    }
+  }
+
   async function sendImages(snapshot, info, onProgress, readImage, remoteOrigins = new Set()) {
+    const cover = captureCover(snapshot);
     const native = chrome.runtime.connectNative(MT.HOST);
     let pending;
     let disconnected;
@@ -289,7 +339,7 @@ const MTTab = (() => {
         }
         await send(readImage ? {kind: 'page', number: page.number} : {kind: 'page', number: page.page, url: page.url});
       }
-      return await send({kind: 'finish'});
+      return await send({kind: 'finish', cover: await cover});
     } finally {
       native.disconnect();
     }

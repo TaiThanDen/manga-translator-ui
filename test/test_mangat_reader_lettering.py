@@ -75,15 +75,45 @@ def test_reader_dialogue_groups_adjacent_fragments_and_asks_when_ownership_is_un
     with pytest.raises(lettering.DialogueNeedsInput) as error:
         lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20))
     assert error.value.action == "target"
-    chosen = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20), destination=(180, 190))
+    chosen = lettering.preview_dialogue(page, second, "black_plain", (20, 20, 20),
+                                       target_outline=[(132, 175), (225, 174), (224, 222), (132, 223)])
     assert not chosen.merged
     assert chosen.data["translation"] == "MỘT MÌNH."
+
+
+def test_reader_drawn_target_and_erase_use_the_polygon_on_artwork():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((340, 520, 3), 182, np.uint8)
+    region = dialogue_region(0, (65, 110, 95, 22), (115, 120), "CHÚ Ý NGAY!")
+    translated = clean.copy()
+    rendering.render(translated, lettering._text_block(region), region.points, False, 1, False, Config())
+    translated[160:166, 160:178] = 18  # a remnant in the flattened translation alone
+    cv2.line(clean, (146, 182), (194, 182), (13, 13, 13), 2)
+    translated[180:185] = clean[180:185]
+    page = lettering.LetteringPage(clean.copy(), clean, translated, (region,), {})
+    target = [(270, 100), (418, 83), (462, 168), (404, 236), (285, 218)]
+    erase = [(154, 154), (185, 152), (188, 170), (153, 174)]
+    preview = lettering.preview_dialogue(page, region, "black_plain", (20, 20, 20),
+                                         target_outline=target, erase_outlines=(erase,))
+    x, y, right, bottom = preview.bounds
+    drawn = np.zeros_like(clean[:, :, 0], dtype=bool)
+    drawn[y:bottom, x:right] = np.any(preview.pixels != preview.background, axis=2)
+    (tx, ty, tr, tb), polygon = lettering.drawn_region(target, clean.shape)
+    allowed = np.zeros_like(drawn)
+    allowed[ty:tb, tx:tr] = polygon
+    assert drawn.any() and not (drawn & ~allowed).any()
+    patched = translated.copy()
+    patched[y:bottom, x:right] = preview.pixels
+    assert np.all(patched[160:166, 160:178] >= 175)
+    assert np.array_equal(patched[180:185, 140:200], translated[180:185, 140:200])
 
 
 @pytest.mark.parametrize(("shear", "stroke", "appearance", "style"), [
     (0., 11, "bold", "black_bold"),
     (.32, 11, "bold_italic", "black_bold_italic"),
     (.32, 5, "plain_italic", "black_italic"),
+    (0., 5, "plain_black", "black_plain"),
 ])
 def test_lettering_preserves_weight_and_slant_with_a_remembered_style(shear, stroke, appearance, style):
     from desktop_qt_ui import mangat_lettering as lettering
@@ -107,6 +137,19 @@ def test_lettering_preserves_weight_and_slant_with_a_remembered_style(shear, str
     block = TextBlock(lines, ["NOTE"], font_size=24, translation="CHÚ Ý", target_lang="VIN",
                       fg_color=(12, 12, 12), bg_color=(255, 255, 255), default_stroke_width=.07)
     rendering.apply_reader_outline_style(block, source, clean, {appearance: style})
+    if appearance == "plain_black":
+        assert block.translation == "CHÚ Ý"
+        assert block.default_stroke_width == 0
+        assert block.fg_colors == (20, 20, 20)
+        # A second row without enough ink must not inherit the first row's classification.
+        assert reader_lettering_sample(source, clean, [*lines, quad(34, 90, 231, 29)],
+                                       (12, 12, 12)) is None
+        textured = clean.copy()
+        textured[:, 150:200] = 185
+        on_art = textured.copy()
+        on_art[moved > 160] = 12
+        assert reader_lettering_sample(on_art, textured, lines, (12, 12, 12)) is None
+        return
     document = ensure_rich_text_document(block.translation_rich)
     assert document.plain_text() == "CHÚ Ý"
     run = document.blocks[0].inlines[0]

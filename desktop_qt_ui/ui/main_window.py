@@ -51,17 +51,10 @@ class MainWindow(FramelessResizeMixin, FluentWindow):
         self._refresh_navigation_controls()
 
         self._update_window_title()
-        self.resize(1300, 800)  # 设置默认窗口大小（增加20像素）
-        self.setMinimumSize(800, 600)  # 设置最小窗口大小
-        # 不设置最大大小，允许无限制调整
-
-        # 窗口居中显示
-        from PyQt6.QtGui import QScreen
-
-        screen = QScreen.availableGeometry(self.screen())
-        x = (screen.width() - self.width()) // 2
-        y = (screen.height() - self.height()) // 2
-        self.move(x, y)
+        available = self.screen().availableGeometry()
+        self.setMinimumSize(min(800, available.width()), min(600, available.height()))
+        self.resize(min(1300, available.width()), min(800, available.height()))
+        self.move(available.center() - self.rect().center())
 
         # 侧边栏：默认收起（48px 窄图标条），悬停显示提示，点汉堡按钮展开
         self.navigationInterface.setExpandWidth(200)
@@ -108,8 +101,10 @@ class MainWindow(FramelessResizeMixin, FluentWindow):
         dialog = MessageBox(self._t("first_run_device_settings_title"), content, self)
         dialog.yesButton.setText(self._t("first_run_device_settings_open"))
         dialog.cancelButton.setText(self._t("first_run_device_settings_close"))
-        if dialog.exec():
-            self._switch_main_page("settings")
+        open_settings = dialog.exec()
+        dialog.deleteLater()
+        if open_settings:
+            QTimer.singleShot(0, lambda: self._switch_main_page("settings"))
 
     def _update_window_title(self):
         """Keep the product name stable across interface languages."""

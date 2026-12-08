@@ -114,6 +114,9 @@ class MainView(QObject):
     set_stopping_state = main_view_runtime.set_stopping_state
     _sync_workflow_mode_from_config = main_view_runtime.sync_workflow_mode_from_config
     _on_workflow_mode_changed = main_view_runtime.on_workflow_mode_changed
+    _sync_translation_target = main_view_runtime.sync_translation_target
+    _refresh_translation_target_choices = main_view_runtime.refresh_translation_target_choices
+    _on_translation_target_changed = main_view_runtime.on_translation_target_changed
     _update_workflow_mode_description = main_view_runtime.update_workflow_mode_description
     update_start_button_text = main_view_runtime.update_start_button_text
 
@@ -166,6 +169,7 @@ class MainView(QObject):
         # Connect signals for button state management
         self.controller.state_manager.is_translating_changed.connect(self.on_translation_state_changed, type=Qt.ConnectionType.QueuedConnection)
         self.controller.state_manager.current_config_changed.connect(self.update_start_button_text)
+        self.config_service.config_changed.connect(self._sync_translation_target)
         QTimer.singleShot(100, self.update_start_button_text) # Set initial text
         QTimer.singleShot(100, self._sync_workflow_mode_from_config) # Sync workflow mode dropdown
         QTimer.singleShot(5000, self._maybe_auto_check_updates)
@@ -395,6 +399,7 @@ class MainView(QObject):
             finally:
                 self.workflow_mode_combo.blockSignals(False)
         self._update_workflow_mode_description(current_index)
+        self._refresh_translation_target_choices()
 
         self.update_start_button_text()
 

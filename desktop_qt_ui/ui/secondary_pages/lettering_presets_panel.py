@@ -38,6 +38,7 @@ SOURCE_LABELS = {
     "outlined_gray": "Gray text with white outline",
     "plain_gray": "Plain gray text",
     "outlined_black": "Black text with white outline",
+    "plain_black": "Regular black text on light paper",
     "plain_white": "Plain white text",
     "colored_ink": "Colored text",
     "bold": "Bold text",
@@ -54,12 +55,22 @@ def _remembered_styles():
         table = db.execute("SELECT 1 FROM sqlite_master WHERE name='reader_lettering_samples'").fetchone()
         if not table:
             return []
-        return db.execute("""
+        series = db.execute("""
             SELECT works.id, works.title, samples.language, samples.appearance, samples.style
             FROM reader_lettering_samples AS samples
             JOIN works ON works.id = samples.work
             ORDER BY works.title COLLATE NOCASE, works.id, samples.language, samples.appearance
         """).fetchall()
+
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='reader_global_lettering_samples'"
+        ).fetchone():
+            return series
+        global_rows = db.execute("""
+            SELECT NULL, 'All series', language, appearance, style
+            FROM reader_global_lettering_samples ORDER BY language, appearance
+        """).fetchall()
+        return global_rows + series
 
 
 def _rgb(color):
@@ -301,7 +312,7 @@ class LetteringPresetsPanel(ScrollArea):
         with QSignalBlocker(self._series):
             self._series.clear()
             for work, title in groups:
-                self._series.addItem(title, userData=work)
+                self._series.addItem(self._t(title) if work is None else title, userData=work)
             index = self._series.findData(previous)
             if groups:
                 self._series.setCurrentIndex(max(0, index))

@@ -26,6 +26,7 @@ from qfluentwidgets import (
 
 from ui.widgets.motion_widgets import Pivot, SwitchButton
 from ui.widgets.hover_hint import set_hover_hint
+from desktop_qt_ui.mangat_lettering import load_lettering_samples
 from desktop_qt_ui.mangat_store import (
     ID, URL, MangaDex, available_pages, database, enqueue, has_vietnamese_reference, identifier, library_root,
     numbered_chapter, order,
@@ -39,7 +40,7 @@ from desktop_qt_ui.ui import mangat_reader_state as reader_state
 from desktop_qt_ui.ui.mangat_catalog_view import CatalogView
 from desktop_qt_ui.ui.mangat_context_view import ContextView
 from desktop_qt_ui.ui.mangat_i18n import language_name, tr
-from desktop_qt_ui.ui.mangat_lettering_view import ReaderLettering
+from desktop_qt_ui.ui.mangat_lettering_view import LETTERING_HISTORY_KEYS, ReaderLettering
 from desktop_qt_ui.ui.mangat_page_progress import PageProgress
 from desktop_qt_ui.ui.mangat_motion_panels import InboxDialog
 from desktop_qt_ui.ui.mangat_surface_motion import SpringLink, SurfaceTransition
@@ -734,7 +735,7 @@ class Library(QWidget):
             ("fit", "Đổi khung ảnh", ("I",), lambda: self.cycle_reader_option(self.fit)),
             ("spread", "Đổi cách ghép trang đôi", ("O",), self.toggle_spread_offset),
             ("fullscreen", "Bật hoặc thoát toàn màn hình", ("F11",), self.toggle_fullscreen),
-        ), [*BACK_KEYS, *(key for key, _ in self.fixed_reader_shortcuts())])
+        ), [*BACK_KEYS, *LETTERING_HISTORY_KEYS, *(key for key, _ in self.fixed_reader_shortcuts())])
         self.reader_settings_tabs.addTab(self.reader_shortcuts, "Phím tắt")
 
         behavior = QWidget()
@@ -1711,8 +1712,11 @@ class Library(QWidget):
         self.text_button.setVisible(bool(row["reference"]))
         self.note_button.setVisible(bool(row["reference"]))
         self.extract_button.setVisible(bool(row["reference"]))
-        self.reader_heading.setText(f"Chương {row['number'] or '—'}"
-                                    + (f" · {row['title']}" if row["title"] else ""))
+        chapter_heading = f"Chương {row['number'] or '—'}"
+        title = row["title"]
+        if title and title != chapter_heading:
+            chapter_heading = title if title.startswith(f"{chapter_heading} · ") else f"{chapter_heading} · {title}"
+        self.reader_heading.setText(chapter_heading)
         source_language = language_name(row["language"])
         self.reader_heading.setToolTip(f"{row['work_title']} · {source_language} · {row['groups_text'] or '—'}")
         self.update_reader_title()
@@ -1811,17 +1815,18 @@ class Library(QWidget):
             self.open_or_queue_reader_chapter(self.chapter_options[index]["id"], page)
             return
         work = self.reader_row["work"]
-        with database() as db:
-            catalog_ready = db.execute("""
-                SELECT 1 FROM inbox WHERE item=? AND kind IN ('title','catalog') AND state='done'
-            """, (work,)).fetchone()
-        if not catalog_ready:
-            self.queue_reader_jump("catalog", work, page, direction)
-        else:
-            message = ("Đã đến đầu danh sách chương." if direction < 0
-                       else "Chưa có chương sau cùng ngôn ngữ nguồn.")
-            self.status.setText(message)
-            self.reader_toasts.show_info(message)
+        if ID.fullmatch(work):
+            with database() as db:
+                catalog_ready = db.execute("""
+                    SELECT 1 FROM inbox WHERE item=? AND kind IN ('title','catalog') AND state='done'
+                """, (work,)).fetchone()
+            if not catalog_ready:
+                self.queue_reader_jump("catalog", work, page, direction)
+                return
+        message = ("Đã đến đầu danh sách chương." if direction < 0
+                   else "Chưa có chương sau cùng ngôn ngữ nguồn.")
+        self.status.setText(message)
+        self.reader_toasts.show_info(message)
 
     def key_page(self, direction):
         self.move_page(reader_state.keyboard_step(direction, self.direction.currentData(), self.mode.currentData()))
@@ -1908,6 +1913,9 @@ class Library(QWidget):
 
     def refresh_versions(self, *, opening_chapter=False):
         target = self.pending_version_selection.pop(self.chapter_id, self.version.currentData())
+        if (getattr(self, "lettering", None) and self.lettering.key is not None
+                and self.lettering.key[0] == self.chapter_id and not opening_chapter):
+            target = self.version.currentData()
         with database() as db:
             languages = [row[0] for row in db.execute(
                 "SELECT DISTINCT language FROM translations WHERE chapter=? ORDER BY language",
@@ -2149,6 +2157,9 @@ class Library(QWidget):
         if watched is self.image and kind in (QEvent.Type.Move, QEvent.Type.Resize):
             QTimer.singleShot(0, self.sync_translation_effects)
         if watched in self.reader_input and self.pages:
+            if hasattr(self, "lettering") and self.lettering.draw_event(event):
+                self.reader_click_origin = None
+                return True
             if (kind == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton
                     and self.double_click.currentData() == "fullscreen"):
                 self.reader_click_timer.stop()
@@ -2392,10 +2403,7 @@ class Library(QWidget):
                                     scene_translation=scene, rag_work=rag_work)
         output = library_root() / "translations" / chapter / language / run
         with database() as db:
-            lettering_samples = dict(db.execute(
-                "SELECT appearance,style FROM reader_lettering_samples WHERE work=? AND language=?",
-                (work, language),
-            ))
+            lettering_samples = load_lettering_samples(db, work, language)
         if not self.logic.start_library_translation(
             [path for _, path in pending], str(output), language, context,
             scene_translation=scene, rag_work=rag_work, reuse_checkpoints=not redo,
@@ -2405,7 +2413,6 @@ class Library(QWidget):
             return False
         indices = {os.path.normcase(os.path.abspath(path)): index for index, path in pending}
         self.active_translation = (chapter, language, indices, output)
-        self.cancel_lettering()
         self.active_memory_provider = mode
         self.translation_wave_page = None
         self.translation_pages_ready.clear()
@@ -2416,6 +2423,8 @@ class Library(QWidget):
             if self.index in indices.values():
                 self.translation_wave_page = (chapter, self.index)
             self.refresh_versions()
+        else:
+            self.render_page()
         self.progress.setValue(0)
         self.progress.show()
         details = f"Đang dịch {len(pending)}/{len(pages)} trang sang {language_name(language)}."
@@ -2436,6 +2445,7 @@ class Library(QWidget):
         if self.logic.start_library_translation(self.pages, str(output), self.target.currentData(),
                                                 [], reference=True):
             self.active_translation = (self.chapter_id, "", {}, output)
+            self.render_page()
             self.cancel_button.setEnabled(True)
             self.progress.setValue(0)
             self.progress.show()
@@ -2571,7 +2581,8 @@ class Library(QWidget):
         source = info.get("source_path")
         index = indices.get(os.path.normcase(os.path.abspath(source))) if source else None
         path = Path(info["output_path"]).resolve()
-        if index is None or not path.is_relative_to(output.resolve()) or not path.is_file():
+        if (index is None or index in self.translation_pages_ready
+                or not path.is_relative_to(output.resolve()) or not path.is_file()):
             return
         with database() as db:
             db.execute("INSERT OR REPLACE INTO translations VALUES (?,?,?,?)",
@@ -2582,6 +2593,9 @@ class Library(QWidget):
         self.translation_page_progress.pop(index, None)
         if chapter == self.chapter_id:
             self.refresh_versions()
+        elif (0 <= self.index < len(self.pages)
+              and os.path.normcase(os.path.abspath(self.pages[self.index])) == os.path.normcase(os.path.abspath(source))):
+            self.render_page()
 
     def show_reader_context(self):
         if self.reader_row and self.reader_row["work"] != self.work_id:

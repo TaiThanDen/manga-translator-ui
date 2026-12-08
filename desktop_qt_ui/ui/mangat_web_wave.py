@@ -34,6 +34,7 @@ class WebWave(QObject):
         super().__init__(overlay)
         self.finished = finished
         self.closed = False
+        self.start_failed = False
         self.view = QWebEngineView(overlay)
         self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -147,10 +148,11 @@ class WebWave(QObject):
         if self.closed:
             return
         self.closed = True
+        self.start_failed = reason is not None and self.playing_at is None
         self.timer.stop()
         self.view.hide()
         self.view.deleteLater()
         if reason:
-            logger.warning("MangaT wave switched to Qt: %s", reason)
-        self.finished(self, self.active, fallback=bool(reason and self.playing_at is None))
+            logger.warning("MangaT wave stopped: %s", reason)
+        self.finished(self, self.active)
         self.deleteLater()
