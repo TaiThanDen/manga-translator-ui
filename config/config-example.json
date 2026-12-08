@@ -32,7 +32,7 @@
   "use_custom_api_params": true,
   "translator": {
     "translator": "openai_hq",
-    "target_lang": "CHS",
+    "target_lang": "VIN",
     "keep_lang": "none",
     "enable_streaming": false,
     "no_text_lang_skip": false,

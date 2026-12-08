@@ -1,0 +1,42 @@
+<!doctype html><html lang=vi><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>MangaT onboarding — A: Stepper dọc</title><link rel=stylesheet href=common.css>
+<style>
+body{display:flex;flex-direction:column}
+.prog{height:3px;background:var(--bg3)}.prog i{display:block;height:100%;background:var(--pri-h);transition:width .4s cubic-bezier(.3,1.4,.5,1)}
+.wrap{flex:1;display:flex;min-height:0}
+.rail{width:240px;flex:none;background:var(--bg2);border-right:1px solid var(--line);padding:22px 0;display:flex;flex-direction:column}
+.brand{padding:0 22px 22px;font-weight:700;font-size:16px}.brand span{color:var(--fg3);font-weight:400;font-size:12px;display:block}
+.st{position:relative;display:flex;gap:12px;align-items:center;padding:10px 22px;border:0;background:none;text-align:left;cursor:pointer;width:100%}
+.st::before{content:'';position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--pri-h);transform:scaleY(0);transition:transform .2s}
+.st.cur{background:var(--bg3)}.st.cur::before{transform:scaleY(1)}.st:hover{background:var(--bg3)}
+.st .n{width:24px;height:24px;border-radius:50%;border:1.5px solid var(--fg3);display:grid;place-items:center;font-size:12px;color:var(--fg2);flex:none;transition:.2s}
+.st.cur .n{border-color:var(--pri-h);color:var(--fg)}.st.done .n{background:var(--pri);border-color:var(--pri);color:#fff}.st.done .n svg{width:14px;height:14px}
+.st b{display:block;font-weight:600;font-size:13px}.st small{color:var(--fg3);font-size:11px}
+.tag{font-size:10px;color:var(--warn);border:1px solid var(--warn);border-radius:99px;padding:0 6px;margin-left:4px}
+.rail .foot{margin-top:auto;padding:0 22px;font-size:11px;color:var(--fg3)}
+.pane{flex:1;display:flex;flex-direction:column;min-width:0}
+.scroll{flex:1;overflow:auto;padding:40px 48px}
+#body{max-width:640px}#body.enter{animation:in .25s ease}@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.actions{flex:none;display:flex;gap:8px;align-items:center;padding:14px 48px;border-top:1px solid var(--line);background:var(--bg)}
+.actions .sp{flex:1}
+.mstep{display:none}
+.done-screen{display:none;flex:1;place-items:center;text-align:center}
+.done-screen .ic{width:56px;height:56px;border-radius:50%;background:var(--ok);color:#fff;display:grid;place-items:center;margin:0 auto 14px}
+@media (max-width:720px){.rail{display:none}.mstep{display:flex;gap:6px;padding:14px 20px 0;align-items:center;font-size:12px;color:var(--fg2)}.mstep i{flex:1;height:4px;border-radius:2px;background:var(--bg3)}.mstep i.on{background:var(--pri-h)}.scroll{padding:22px 20px}.actions{padding:12px 20px}}
+</style></head><body>
+<div class=titlebar><span class=t>MangaT — Thiết lập lần đầu</span><span class=ctl><button id=theme>Sáng/Tối</button><button id=reset>Reset</button></span></div>
+<div class=prog><i id=bar></i></div>
+<div class=wrap>
+ <nav class=rail><div class=brand>MangaT<span>Thiết lập lần đầu</span></div><div id=rail></div><div class=foot>Chạy lại bất cứ lúc nào từ Cài đặt › Chung.</div></nav>
+ <main class=pane id=pane><div class=mstep id=mstep></div><div class=scroll><div id=body></div></div>
+  <div class=actions><button class='btn ghost' id=back>← Quay lại</button><span class=sp></span><button class='btn ghost' id=skip>Để sau</button><button class='btn pri' id=next>Tiếp tục</button></div></main>
+ <div class=done-screen id=doneS><div><div class=ic>✓</div><h2>Sẵn sàng dịch</h2><p class=sub>Mở một chương để bắt đầu.</p><button class='btn pri' onclick='location.reload()'>Vào MangaT</button></div></div>
+</div><div class=toast id=toast></div>
+<script src=steps.js></script><script>
+function onStep(st){
+ $('#bar').style.width=((st.cur+1)/4*100)+'%';
+ $('#rail').innerHTML=STEPS.map((s,i)=>{const d=st.done.includes(i)&&!st.skipped.includes(i),c=i==st.cur;return `<button class='st${c?' cur':''}${d?' done':''}' data-i=${i}><span class=n>${d?I.check:i+1}</span><span><b>${s.t}${st.skipped.includes(i)?'<span class=tag>Để sau</span>':''}</b><small>${s.s}</small></span></button>`}).join('');
+ document.querySelectorAll('.st').forEach(b=>b.onclick=()=>W.go(+b.dataset.i));
+ $('#mstep').innerHTML=`<span>Bước ${st.cur+1}/4 · ${STEPS[st.cur].t}</span>`+STEPS.map((_,i)=>`<i class='${i<=st.cur?'on':''}'></i>`).join('');
+}
+function onFinish(){$('#pane').style.display='none';$('#doneS').style.display='grid'}
+</script></body></html>

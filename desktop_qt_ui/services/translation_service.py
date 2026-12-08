@@ -56,7 +56,7 @@ class TranslationService:
         else:
             self.current_translator_enum = Translator.openai_hq # Fallback
         
-        self.current_target_lang = initial_config.translator.target_lang or 'CHS'
+        self.current_target_lang = initial_config.translator.target_lang or 'VIN'
     
     def _t(self, key: str, **kwargs) -> str:
         """翻译辅助方法"""

@@ -588,7 +588,7 @@ class ExportService:
             if "angle" not in region_copy:
                 region_copy["angle"] = 0
             if "target_lang" not in region_copy:
-                region_copy["target_lang"] = "CHS"  # 默认目标语言
+                region_copy["target_lang"] = "VIN"  # 默认目标语言
 
             if not region_copy.get("font_family") and default_region_font_family:
                 region_copy["font_family"] = default_region_font_family

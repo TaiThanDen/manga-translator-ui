@@ -7,7 +7,7 @@
       "parameter_config": {
         "translator": {
           "translator": "vertex_hq",
-          "target_lang": "CHS",
+          "target_lang": "VIN",
           "keep_lang": "none",
           "high_quality_prompt_path": "dict/wyxxl.json",
           "extract_glossary": true,
@@ -158,7 +158,7 @@
       "parameter_config": {
         "translator": {
           "translator": "openai_hq",
-          "target_lang": "CHS",
+          "target_lang": "VIN",
           "high_quality_prompt_path": "dict/prompt_example.yaml",
           "max_requests_per_minute": 0
         },
