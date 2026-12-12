@@ -272,7 +272,7 @@ def group_dialogue_lines(lines, balloons):
                 yield [row[4] for row in track]
 
 
-def proposed_ocr_lines(image, bubbles, recognized):
+def proposed_ocr_lines(image, bubbles, recognized, *, local_crop=False):
     """Look for missed horizontal rows of glyphs on light balloon interiors."""
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     known = []
@@ -282,7 +282,7 @@ def proposed_ocr_lines(image, bubbles, recognized):
             known.append((line, low, high))
     proposals = []
     for label, (_, _, width, height, _) in enumerate(bubbles.stats[1:], 1):
-        if width < 17 or height < 15 or width > image.shape[1] * .92:
+        if width < 17 or height < 15 or (not local_crop and width > image.shape[1] * .92):
             continue
         (x, y), sl, inside = bubbles.crop(label)
         safe = cv2.erode(

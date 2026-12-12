@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from desktop_qt_ui.mangat_store import database
 from manga_translator.config import Config
 from manga_translator.reader_text import (
-    READER_LETTERING_STYLES, ReaderBalloons, flat_dialogue_cleanup,
+    READER_LETTERING_STYLES, ReaderBalloons, flat_dialogue_cleanup, proposed_ocr_lines,
     reader_lettering_sample, set_reader_lettering_style,
 )
 from manga_translator.rendering import _fit_reader_lettering, _paste_premultiplied_rgba, render
@@ -397,11 +397,11 @@ def _clear_trailing_marks(paper, source_gray, polygons, room):
         paper[room & erase] = np.median(samples, axis=0).astype(np.uint8)
 
 
-def _clear_balloon_text(page, region, geometry, inside):
+def _clear_balloon_text(page, region, geometry, inside, background):
     _, (x, y), sl, _ = geometry
     offset = np.array((x, y))
     polygons = np.rint(region.source_lines-offset).astype(np.int32).reshape(-1, 4, 2)
-    paper = page.clean[sl].copy()
+    paper = background.copy()
     guide = np.zeros(inside.shape, np.uint8)
     if len(polygons):
         cv2.fillPoly(guide, polygons, 1)
@@ -435,20 +435,131 @@ def drawn_region(points, shape):
     return (x, y, x+w, y+h), mask.astype(bool)
 
 
-def _erase_drawn(clean, protected, areas, offset):
-    mask = np.zeros(clean.shape[:2], np.uint8)
+def _residual_source_areas(page, region, drawn):
+    """Find residual ink on the saved background, even beneath translated lettering."""
+    height, width = page.clean.shape[:2]
+    lines = np.rint(region.source_lines).astype(np.int32)
+    line_height = max(6, round(np.median(np.ptp(lines, axis=1)[:, 1])))
+    ax, ay, w, h = cv2.boundingRect(lines.reshape(-1, 2))
+    pad = 2 * line_height
+    bounds = (max(0, ax-pad), max(0, ay-pad), min(width, ax+w+pad), min(height, ay+h+pad))
+    areas = []
+    for (x, y, right, bottom), selected in [(bounds, None), *drawn]:
+        if x >= right or y >= bottom:
+            continue
+        paper = page.clean[y:bottom, x:right]
+        light = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY) >= 215
+        bubbles = ReaderBalloons(light)
+        if selected is None:
+            owner = _source_owner(bubbles, lines - (x, y))
+        else:
+            counts = np.bincount(bubbles.labels[selected])
+            owner = counts[1:].argmax()+1 if len(counts) > 1 else 0
+        if not owner:
+            continue
+        # Fill letter-shaped holes in the connected paper, retaining its border.
+        contours, _ = cv2.findContours((bubbles.labels == owner).astype(np.uint8),
+                                      cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        safe = np.zeros(light.shape, np.uint8)
+        cv2.drawContours(safe, contours, -1, 1, cv2.FILLED)
+        if selected is not None:
+            safe &= selected.astype(np.uint8)
+        for peer in page.regions:
+            if peer.index != region.index:
+                for line in peer.source_lines:
+                    cv2.fillPoly(safe, [np.rint(line - (x, y)).astype(np.int32)], 0)
+        # The existing row detector rejects page-wide components. Here the
+        # input is already restricted to the edited dialogue or erase outline.
+        rows = proposed_ocr_lines(paper, ReaderBalloons(safe), (), local_crop=True)
+        guides = [row.pts for row, _ in rows]
+        if selected is None:
+            guides.extend(lines - (x, y))
+        for guide in guides:
+            gx, gy, gw, gh = cv2.boundingRect(np.rint(guide).astype(np.int32))
+            a, b = max(0, gx-4), max(0, gy-4)
+            c, d = min(right-x, gx+gw+4), min(bottom-y, gy+gh+4)
+            if a >= c or b >= d:
+                continue
+            mask = np.zeros((d-b, c-a), np.uint8)
+            cv2.fillPoly(mask, [np.rint(guide - (a, b)).astype(np.int32)], 1)
+            mask = cv2.dilate(mask, np.ones((9, 9), np.uint8)).astype(bool) & (safe[b:d, a:c] > 0)
+            if np.any(mask & ~light[b:d, a:c]):
+                areas.append(((x+a, y+b, x+c, y+d), mask))
+    return areas
+
+
+def _erase_drawn(clean, source, translated, protected, areas, offset, line_height):
+    """Restore flattened lettering from the clean layer and lift isolated residual ink."""
+    restore = np.zeros(clean.shape[:2], bool)
     left, top = offset
+    kernel = np.ones((3, 3), np.uint8)
     for (x, y, right, bottom), selected in areas:
-        mask[y-top:bottom-top, x-left:right-left] |= selected
-    mask[protected] = 0
-    if np.any(mask):
-        clean[:] = cv2.inpaint(clean, mask, 4, cv2.INPAINT_TELEA)
-    return mask > 0
+        # Inspect beyond the outline so a clipped balloon edge or speed line
+        # stays connected to the part of the drawing outside the selection.
+        x, y, right, bottom = x-left, y-top, right-left, bottom-top
+        px, py = max(0, x-4), max(0, y-4)
+        patch = np.s_[py:bottom+4, px:right+4]
+        paper = clean[patch]
+        inside = np.zeros(paper.shape[:2], bool)
+        inside[y-py:bottom-py, x-px:right-px] = selected
+        inside &= ~protected[patch]
+        if not inside.any():
+            continue
+        # A translated glyph already has its exact backing pixels on disk.
+        mixed = False
+        if translated is not None:
+            difference = np.max(np.abs(paper.astype(np.int16) - translated[patch]), axis=2)
+            restore[patch] |= inside & (difference > 0)
+            mixed = np.count_nonzero(inside & (difference > 24)) >= 3
+        color = np.median(paper[inside], axis=0).round().astype(np.int16)
+        distance = np.max(np.abs(paper.astype(np.int16) - color), axis=2)
+        if np.mean(distance[inside] <= 8) < .65:
+            continue
+        if mixed:
+            # A tight erase outline with a uniform rim can identify even one
+            # missed source glyph under an overlay. On art, just restore the
+            # saved layer unless the independent source-row pass found ink.
+            rim = inside & ~cv2.erode(inside.astype(np.uint8), kernel, iterations=2,
+                                     borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+            if max(selected.shape) > 3*line_height or np.mean(distance[rim] <= 8) < .98:
+                continue
+        _, labels, stats, _ = cv2.connectedComponentsWithStats((distance > 12).astype(np.uint8))
+        # Only consider complete strokes, still present in both source and
+        # clean layer. Preserve previously reconstructed texture and borders.
+        blocked = ~cv2.erode(inside.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT,
+                             borderValue=0).astype(bool)
+        blocked |= np.max(np.abs(paper.astype(np.int16) - source[patch]), axis=2) > 16
+        candidates = np.setdiff1d(np.unique(labels[inside]), np.unique(labels[blocked]))
+        for i in candidates[candidates != 0]:
+            cx, cy, w, h, area = stats[i]
+            # Antialiased edges can join adjacent letters into a single
+            # component even though the row detector saw distinct dark cores.
+            span = 4 if translated is None else 1.6
+            if h > 1.6*line_height or w > span*line_height or area < 2:
+                continue
+            sl = np.s_[max(0, cy-3):cy+h+3, max(0, cx-3):cx+w+3]
+            stroke = labels[sl] == i
+            halo = cv2.dilate(stroke.astype(np.uint8), kernel).astype(bool)
+            ring = cv2.dilate(halo.astype(np.uint8), kernel).astype(bool) & ~halo
+            samples = paper[sl][ring & inside[sl] & (labels[sl] == 0)]
+            fraction = .5 if translated is None else .7
+            if len(samples) < max(6, fraction * ring.sum()):
+                continue
+            fill = np.median(samples, axis=0).round().astype(np.uint8)
+            if np.max(np.ptp(samples, axis=0)) > (20 if translated is None else 12):
+                continue
+            paint = halo & inside[sl] & ~blocked[sl] & ((labels[sl] == 0) | stroke)
+            paper[sl][paint] = fill
+    return restore
 
 
 def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_outlines=()):
+    areas = [drawn_region(outline, page.clean.shape) for outline in erase_outlines]
+    horizontal = region.data.get("direction", "h") == "h" and region.data.get("perspective_quad") is None
+    search = list(areas)
     if target_outline is not None:
         target, inside = drawn_region(target_outline, page.clean.shape)
+        search.append((target, inside))
         x, y, right, bottom = target
         geometry = (0, (x, y), np.s_[y:bottom, x:right], inside)
     elif region.data.get("direction", "h") != "h" or region.data.get("perspective_quad") is not None:
@@ -460,7 +571,8 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
             if not erase_outlines:
                 raise
             geometry = None
-    if geometry is None and erase_outlines:
+    residual = _residual_source_areas(page, region, search) if horizontal else []
+    if geometry is None and (erase_outlines or residual):
         x, y, right, bottom = region.bounds
         geometry = (0, (x, y), np.s_[y:bottom, x:right], np.ones((bottom-y, right-x), bool))
     if geometry is None:
@@ -481,13 +593,12 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
             inside = np.ones((bottom-y, right-x), bool)
     if not owner:
         room, members = inside.copy(), [region]
-    margin = max(3, round(min(inside.shape)*.035))
+    margin = 2 if target_outline is not None else max(3, round(min(inside.shape)*.035))
     room = cv2.erode(room.astype(np.uint8), np.ones((margin*2+1, margin*2+1), np.uint8),
                      borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
     h, w = room.shape
-    areas = [drawn_region(outline, page.clean.shape) for outline in erase_outlines]
-    touched = [(x, y, x+w, y+h), *(r.bounds for r in members), *(rect for rect, _ in areas)]
-    pad = 5 if areas else 0
+    touched = [(x, y, x+w, y+h), *(r.bounds for r in members), *(rect for rect, _ in areas + residual)]
+    pad = 5 if areas or residual else 0
     bounds = (max(0, min(r[0] for r in touched)-pad), max(0, min(r[1] for r in touched)-pad),
               min(page.clean.shape[1], max(r[2] for r in touched)+pad),
               min(page.clean.shape[0], max(r[3] for r in touched)+pad))
@@ -509,18 +620,21 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
     protected_cleanup = protected.copy()
     if (extra := page.metadata.get("protected_cleanup")) is not None:
         protected_cleanup |= extra[patch]
-    previous_clean = clean[local_balloon].copy()
+    line_height = max(6, np.median(np.ptp(region.source_lines, axis=1)[:, 1]))
+    _erase_drawn(clean, page.source[patch], None, protected_cleanup, residual, (left, top), line_height)
+    previous_clean = page.clean[patch][local_balloon]
     if owner:
         for member in members:
             try:
-                repaired = _clear_balloon_text(page, member, geometry, room)
+                repaired = _clear_balloon_text(page, member, geometry, room, clean[local_balloon])
             except DialogueNeedsInput:
                 if not areas:
                     raise
                 continue
             fixed = np.any(repaired != previous_clean, axis=2) & ~protected_cleanup[local_balloon]
             clean[local_balloon][fixed] = repaired[fixed]
-    erased = _erase_drawn(clean, protected_cleanup, areas, (left, top))
+    erased = _erase_drawn(clean, page.source[patch], page.translated[patch], protected_cleanup,
+                          areas, (left, top), line_height)
     cleanup = np.any(clean != page.clean[patch], axis=2)
     restore = cleanup | erased
     for member in members:
@@ -559,15 +673,15 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
     typical = max(block.original_font_size, min(w, h)*.15)
     preserve_words = max(2, ceil(len(plain.split())*.50))
     if target_outline is not None:
-        preserve_words = max(preserve_words, min(5, len(plain.split())))
+        preserve_words = None
     preferred = None
     if owner:
         preferred = np.concatenate(
             [member.source_lines for member in members], axis=0,
         ).mean(axis=(0, 1))
     fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
-                                max_lines=preserve_words, preferred_center=preferred)
-    if fit is None:
+                                max_lines=preserve_words, preferred_center=preferred, fill_outline=target_outline is not None)
+    if fit is None and target_outline is None:
         fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
                                     preferred_center=preferred)
     if fit is None:
@@ -611,6 +725,8 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
         note = "Đã gộp và dàn lại"
     elif (cleanup | erased).any():
         note = "Đã xóa chữ sót và dàn lại"
+    elif areas:
+        note = "Đã giữ nền vì chưa tách được chữ thừa. Có thể khoanh sát chữ hơn."
     elif target_outline is not None or moved > region.data['font_size']*1.6:
         note = "Đã chuyển chữ và dàn lại"
     return DialoguePreview(focus, pixels[keep].copy(), background[keep].copy(), data,

@@ -109,6 +109,100 @@ def test_reader_drawn_target_and_erase_use_the_polygon_on_artwork():
     assert np.array_equal(patched[180:185, 140:200], translated[180:185, 140:200])
 
 
+def test_reader_manual_placement_fills_the_outline_independently_of_saved_size():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    clean = np.full((340, 520, 3), 240, np.uint8)
+    region = dialogue_region(0, (50, 100, 90, 18), (100, 110), "ĐỠ!", size=12)
+    page = lettering.LetteringPage(clean, clean, clean.copy(), (region,), {})
+    sizes = []
+    for width, height in [(80, 60), (200, 150)]:
+        target = quad(220, 115, width, height)
+        preview = lettering.preview_dialogue(page, region, "black_plain", (20, 20, 20),
+                                             target_outline=target)
+        sizes.append(preview.data["font_size"])
+        x, y, _, _ = preview.bounds
+        rows, cols = np.where(np.any(preview.pixels != preview.background, axis=2))
+        assert x + cols.min() >= 222 and x + cols.max() <= 220 + width - 2
+        assert y + rows.min() >= 117 and y + rows.max() <= 115 + height - 2
+        assert max((np.ptp(cols)+1)/width, (np.ptp(rows)+1)/height) >= .85
+    assert sizes[1] >= 2 * sizes[0] > 2 * region.data["font_size"]
+
+
+@pytest.mark.parametrize("action", ["restyle", "place", "erase"])
+def test_redraw_clears_missed_source_row_under_translation(action):
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    blank = np.full((340, 520, 3), 45, np.uint8)
+    cv2.ellipse(blank, (168, 157), (107, 92), 0, 0, 360, (248, 248, 248), -1)
+    source = blank.copy()
+    clean = blank.copy()
+    cv2.putText(source, "UP", (139, 143), cv2.FONT_HERSHEY_SIMPLEX, .65, (18,)*3, 2, cv2.LINE_AA)
+    for image in [source, clean]:
+        cv2.putText(image, "LOST", (132, 168), cv2.FONT_HERSHEY_SIMPLEX, .65, (18,)*3, 2, cv2.LINE_AA)
+    region = dialogue_region(0, (135, 124, 65, 21), (160, 162), "ĐỪNG ĐI")
+    translated = clean.copy()
+    rendering.render(translated, lettering._text_block(region), region.points, False, 1, False, Config())
+    residue = np.any(clean != blank, axis=2)
+    assert np.any(residue & np.any(translated != clean, axis=2))
+    page = lettering.LetteringPage(source, clean, translated, (region,), {})
+    kwargs = {"target_outline": quad(300, 115, 145, 80)} if action == "place" else {}
+    if action == "erase":
+        kwargs["erase_outlines"] = [quad(125, 147, 75, 30)]
+    draft = lettering.preview_dialogue(page, region, "black_bold", (20,)*3, **kwargs)
+    a, b, c, d = draft.bounds
+    assert draft.cleaned is not None
+    np.testing.assert_array_equal(draft.cleaned, blank[b:d, a:c])
+    np.testing.assert_array_equal(draft.background, blank[b:d, a:c])
+    assert np.any(draft.pixels != draft.background)
+    assert np.any(page.clean != blank)
+
+
+def test_drawn_cleanup_preserves_balloon_border_and_removes_antialiased_ink():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    base = np.full((120, 150, 3), (251, 249, 246), np.uint8)
+    cv2.ellipse(base, (76, 70), (58, 50), 0, 0, 360, (20, 20, 20), 2, cv2.LINE_AA)
+    clean = base.copy()
+    cv2.putText(clean, "NO", (45, 68), cv2.FONT_HERSHEY_SIMPLEX, .8, (16, 16, 16), 2, cv2.LINE_AA)
+    area = lettering.drawn_region(quad(13, 36, 90, 44), base.shape)
+    lettering._erase_drawn(clean, clean.copy(), clean.copy(), np.zeros(base.shape[:2], bool),
+                           [area], (0, 0), 24)
+    np.testing.assert_array_equal(clean, base)
+
+
+def test_tight_erase_recovers_one_unrecognized_source_glyph_under_an_overlay():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    blank = np.full((70, 90, 3), 246, np.uint8)
+    source = blank.copy()
+    cv2.putText(source, "X", (32, 45), cv2.FONT_HERSHEY_SIMPLEX, .65, (18,)*3, 2, cv2.LINE_AA)
+    clean = source.copy()
+    translated = clean.copy()
+    cv2.putText(translated, "T", (32, 44), cv2.FONT_HERSHEY_SIMPLEX, .65, (45,)*3, 2, cv2.LINE_AA)
+    area = lettering.drawn_region(quad(26, 24, 28, 28), blank.shape)
+    lettering._erase_drawn(clean, source, translated, np.zeros(blank.shape[:2], bool), [area], (0, 0), 20)
+    np.testing.assert_array_equal(clean, blank)
+
+
+def test_drawn_cleanup_restores_flattened_text_over_speed_lines_exactly():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    base = np.full((110, 170, 3), 232, np.uint8)
+    for x in range(10, 135, 8):
+        cv2.line(base, (x, 20), (x+25, 83), (75, 75, 75), 1, cv2.LINE_AA)
+    cv2.circle(base, (58, 55), 3, (25, 25, 25), -1)
+    translated = base.copy()
+    cv2.putText(translated, "GO!", (40, 68), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 3)
+    area = lettering.drawn_region(quad(30, 30, 95, 50), base.shape)
+    clean = base.copy()
+    restore = lettering._erase_drawn(clean, base, translated, np.zeros(base.shape[:2], bool),
+                                     [area], (0, 0), 30)
+    translated[restore] = clean[restore]
+    np.testing.assert_array_equal(translated, base)
+    np.testing.assert_array_equal(clean, base)
+
+
 @pytest.mark.parametrize(("shear", "stroke", "appearance", "style"), [
     (0., 11, "bold", "black_bold"),
     (.32, 11, "bold_italic", "black_bold_italic"),
