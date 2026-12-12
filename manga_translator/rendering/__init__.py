@@ -2750,7 +2750,7 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
 
 
 def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, typical, *, max_lines=None,
-                          preferred_center=None):
+                          preferred_center=None, fill_outline=False):
     rx, ry, w, h = find_largest_inscribed_rect(safe)
     if min(w, h) < 6:
         return None
@@ -2802,16 +2802,43 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
         return bitmap, x + fx, y + fy
 
     widths = tuple(dict.fromkeys((max(1, w - 4), max(1, round(w * .82)), min(safe.shape[1], round(w * 1.16)))))
-    for size in range(cap, floor - 1, -1):
-        result = try_size(size, widths[0], line_spacing)
-        if result is not None:
-            return result
-    if can_wrap:
-        for size in range(cap, floor - 1, -1):
-            for width in widths:
-                result = try_size(size, width, max(.80, line_spacing * .90))
+    if fill_outline:
+        # Probe upward first so a large selection with a long speech never
+        # allocates a trial text layer at the full height of the page.
+        def fit_at(size):
+            for width in widths if can_wrap else widths[:1]:
+                result = try_size(size, width, line_spacing)
                 if result is not None:
                     return result
+            return None
+
+        best = 0
+        size = floor
+        limit = max(floor, 2 * max(safe.shape))
+        while size <= limit and fit_at(size) is not None:
+            best = size
+            size *= 2
+        low, high = best + 1 if best else floor, min(limit, size - 1)
+        while low <= high:
+            middle = (low + high) // 2
+            if fit_at(middle) is None:
+                high = middle - 1
+            else:
+                best = middle
+                low = middle + 1
+        if best:
+            return fit_at(best)
+    else:
+        for size in range(cap, floor - 1, -1):
+            result = try_size(size, widths[0], line_spacing)
+            if result is not None:
+                return result
+        if can_wrap:
+            for size in range(cap, floor - 1, -1):
+                for width in widths:
+                    result = try_size(size, width, max(.80, line_spacing * .90))
+                    if result is not None:
+                        return result
     region.font_size = original_size
     region.translation = original_text
     region.translation_rich = original_rich
