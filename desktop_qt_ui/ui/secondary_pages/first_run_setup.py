@@ -1,14 +1,18 @@
 """First launch setup for the desktop Reader and translator."""
 
 from pathlib import Path
+import logging
+import os
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap
-from PyQt6.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, PrimaryPushButton, PushButton, SimpleCardWidget, TitleLabel, isDarkTheme, themeColor,
 )
 
+from manga_translator.mangat_embedding_install import InstallCancelled, database_ready, install_embedding, model_ready
+from manga_translator.mangat_rag import EmbeddingConnection, research_path
 from ui.widgets.motion_curves import motion_enabled, spring_curve
 from ui.widgets.wheel_filter import NoWheelComboBox
 
@@ -80,15 +84,43 @@ class EditorPreview(QLabel):
             painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
 
 
+class EmbeddingInstallThread(QThread):
+    progress = pyqtSignal(str, int)
+
+    def __init__(self, need_model, parent):
+        super().__init__(parent)
+        self.need_model = need_model
+        self.result = None
+
+    def run(self):
+        previous = None
+
+        def progress(phase, percent):
+            nonlocal previous
+            if previous != (phase, percent):
+                previous = (phase, percent)
+                self.progress.emit(phase, percent)
+
+        try:
+            install_embedding(research_path(), self.need_model, progress, self.isInterruptionRequested)
+            self.result = "installed"
+        except InstallCancelled:
+            self.result = "cancelled"
+        except Exception as error:
+            logging.getLogger(__name__).warning("Embedding setup failed", exc_info=True)
+            self.result = "space" if str(error) == "insufficient-space" else "failed"
+
+
 class FirstRunSetup(QDialog):
-    STEPS = ("Welcome", "Editor", "Preferences", "API connection", "Ready")
+    STEPS = ("Welcome", "Editor", "Preferences", "API connection", "Embedding", "Ready")
     TITLES = ("Welcome to MangaT", "Edit with precision", "Make MangaT yours",
-              "Connect when you want to translate", "Start reading")
+              "Connect when you want to translate", "Add translation context", "Start reading")
     DESCRIPTIONS = (
         "Import manga, read it in your library, and translate dialogue into your chosen language.",
         "Fine-tune translated images with tools for text, formatting and masks.",
         "Choose the language of the app and the language you want to read translations in.",
         "Reading and importing work without an API key. Set up a connection before using translation that requires a provider.",
+        "Use Vietnamese dialogue examples to guide tone and forms of address in Reader translations.",
         "Open the library to import your first manga. You can change these preferences any time.",
     )
 
@@ -98,6 +130,12 @@ class FirstRunSetup(QDialog):
         self.translate = translate
         self.step = 0
         self.open_api = False
+        self.embedding_thread = None
+        self.embedding_result = None
+        self.embedding_present = False
+        self.embedding_needs_db = True
+        self.embedding_needs_model = True
+        self.close_after_install = False
         self._original_locale = config.app.ui_language
         self._current_locale = current_locale
         self.setModal(True)
@@ -223,6 +261,19 @@ class FirstRunSetup(QDialog):
             page_layout.addWidget(self.cockpit_tip)
             self.api_scroll.setWidget(self.api_page)
         layout.addWidget(self.api_scroll, 1)
+        self.embedding_card = SimpleCardWidget(self)
+        embedding_layout = QVBoxLayout(self.embedding_card)
+        embedding_layout.setContentsMargins(16, 14, 16, 14)
+        self.embedding_details = BodyLabel(self.embedding_card)
+        self.embedding_details.setWordWrap(True)
+        self.embedding_status = CaptionLabel(self.embedding_card)
+        self.embedding_status.setWordWrap(True)
+        self.embedding_progress = QProgressBar(self.embedding_card)
+        self.embedding_progress.hide()
+        embedding_layout.addWidget(self.embedding_details)
+        embedding_layout.addWidget(self.embedding_status)
+        embedding_layout.addWidget(self.embedding_progress)
+        layout.addWidget(self.embedding_card)
         self.summary = BodyLabel(self)
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
@@ -296,7 +347,10 @@ class FirstRunSetup(QDialog):
                                      interface=self.locale.currentText(), target=self.target.currentText()))
         self.back.setText(self._t("Back"))
         self.alternate.setText(self._t("Open API Connections" if current == 3 else "Skip setup"))
-        self.next.setText(self._t(("Get started", "Continue", "Continue", "Set up later", "Open the Library")[current]))
+        self.next.setText(self._t(("Get started", "Continue", "Continue", "Continue",
+                                  "Install embedding", "Open the Library")[current]))
+        if current == 4:
+            self._refresh_embedding()
 
     def _show_step(self, step):
         self.step = step
@@ -315,9 +369,12 @@ class FirstRunSetup(QDialog):
             self.api_page.open_editor()
         fills_page = step == 1 or (step == 3 and self.api_page is not None)
         self.setup_layout.setStretch(self.page_spacer, int(not fills_page))
-        self.summary.setVisible(step == 4)
+        self.embedding_card.setVisible(step == 4)
+        if step == 4:
+            self._check_embedding()
+        self.summary.setVisible(step == 5)
         self.back.setEnabled(step > 0)
-        self.alternate.setVisible(step in (0, 3))
+        self.alternate.setVisible(step in (0, 3, 4))
         self.progress.go_to(step)
         self._refresh_text()
         if step == 3 and self.api_page is not None:
@@ -330,7 +387,9 @@ class FirstRunSetup(QDialog):
             self.api_scroll.verticalScrollBar().setValue(0)
 
     def _next_step(self):
-        if self.step == 4:
+        if self.step == 4 and not self.embedding_present:
+            self._start_embedding()
+        elif self.step == 5:
             self.accept()
         else:
             self._show_step(self.step + 1)
@@ -338,9 +397,96 @@ class FirstRunSetup(QDialog):
     def _alternate_action(self):
         if self.step == 0:
             self.reject()
-        else:
+        elif self.step == 3:
             self.open_api = True
-            self.accept()
+            self._show_step(4)
+        elif self.embedding_thread:
+            self._cancel_embedding()
+        else:
+            self._show_step(5)
+
+    def _check_embedding(self):
+        config_service = getattr(self.parent(), "config_service", None)
+        environment = {**os.environ, **(config_service.load_env_vars() if config_service else {})}
+        self.embedding_needs_db = not database_ready(research_path())
+        self.embedding_needs_model = not (EmbeddingConnection.from_env(environment).is_configured() or model_ready())
+        self.embedding_present = not (self.embedding_needs_db or self.embedding_needs_model)
+
+    def _refresh_embedding(self):
+        running = self.embedding_thread is not None
+        cancelling = running and self.embedding_thread.isInterruptionRequested()
+        if self.embedding_present:
+            details = "MangaT found a compatible embedding database and model or connection."
+        elif not self.embedding_needs_model:
+            details = "Download the research database (about 1.3 GB) and use your existing embedding connection."
+        elif not self.embedding_needs_db:
+            details = "MangaT found a compatible database. Download the remaining files (about 1.2 GB) to enable local embedding."
+        else:
+            details = "Download about 2.5 GB to enable local retrieval. No embedding API key is required."
+        self.embedding_details.setText(self._t(details))
+        messages = {
+            "installed": "Embedding is ready for Reader translations.",
+            "failed": "The download could not be installed. Try again or continue setup.",
+            "space": "There is not enough free disk space to install embedding.",
+            "cancelled": "Download cancelled. You can retry or continue setup.",
+        }
+        self.embedding_status.setText(self._t("Cancelling…" if cancelling else
+            "Some translation workflows still require a translator connection." if not self.embedding_result else
+            messages[self.embedding_result]))
+        self.embedding_progress.setVisible(running)
+        self.embedding_progress.setAccessibleName(self._t("Embedding install progress"))
+        self.back.setEnabled(not running)
+        self.next.setEnabled(not running)
+        self.next.setText(self._t("Continue" if self.embedding_present else
+                                 "Try again" if self.embedding_result in ("failed", "space") else "Install embedding"))
+        self.alternate.setVisible(not self.embedding_present or running)
+        self.alternate.setEnabled(not cancelling)
+        self.alternate.setText(self._t("Cancel download" if running else "Skip for now"))
+
+    def _start_embedding(self):
+        if self.embedding_thread is not None:
+            return
+        self.embedding_result = None
+        self.embedding_thread = EmbeddingInstallThread(self.embedding_needs_model, self)
+        self.embedding_thread.progress.connect(self._embedding_progress)
+        self.embedding_thread.finished.connect(self._embedding_finished)
+        self.embedding_progress.setRange(0, 0)
+        self._refresh_embedding()
+        self.embedding_status.setText(self._t("Preparing download…"))
+        self.embedding_thread.start()
+
+    def _embedding_progress(self, phase, percent):
+        if self.embedding_thread is None or self.embedding_thread.isInterruptionRequested():
+            return
+        labels = {"database": "Downloading the embedding database…",
+                  "extract": "Extracting the embedding database…", "model": "Downloading files for local embedding…"}
+        self.embedding_status.setText(self._t(labels[phase]))
+        self.embedding_progress.setRange(0, 0 if percent < 0 else 100)
+        if percent >= 0:
+            self.embedding_progress.setValue(percent)
+
+    def _embedding_finished(self):
+        thread = self.embedding_thread
+        self.embedding_thread = None
+        self.embedding_result = thread.result
+        thread.deleteLater()
+        if self.close_after_install:
+            super().reject()
+            return
+        self._check_embedding()
+        self._refresh_embedding()
+        self.next.setFocus()
+
+    def _cancel_embedding(self):
+        self.embedding_thread.requestInterruption()
+        self._refresh_embedding()
+
+    def reject(self):
+        if self.embedding_thread:
+            self.close_after_install = True
+            self._cancel_embedding()
+        else:
+            super().reject()
 
     def _show_editor_image(self):
         if self._editor_snapshot is None:

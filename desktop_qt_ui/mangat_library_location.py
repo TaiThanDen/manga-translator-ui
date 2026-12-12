@@ -11,6 +11,13 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from . import mangat_store as store
 
 
+class LibraryLocationError(ValueError):
+    def __init__(self, key, **values):
+        super().__init__(key.format(**values))
+        self.key = key
+        self.values = values
+
+
 def check_writable(root):
     # Test the filesystem itself, including read-only mounts and removable drives.
     with NamedTemporaryFile(prefix=".mangat-write-", dir=root) as probe:
@@ -20,18 +27,18 @@ def check_writable(root):
 
 def copy_verified(source, target):
     if source.is_symlink():
-        raise ValueError(f"Không thể chuyển liên kết tượng trưng {source.name}.")
+        raise LibraryLocationError("Cannot move symbolic link {name}.", name=source.name)
     if source.is_dir():
         target.mkdir()
         for entry in source.iterdir():
             copy_verified(entry, target / entry.name)
         return
     if not source.is_file():
-        raise ValueError(f"Không thể sao chép tệp {source.name}.")
+        raise LibraryLocationError("Cannot copy file {name}.", name=source.name)
     shutil.copyfile(source, target)
     with source.open("rb") as original, target.open("rb") as copy:
         if hashlib.file_digest(original, "sha256").digest() != hashlib.file_digest(copy, "sha256").digest():
-            raise OSError(f"Bản sao của {source.name} không khớp với bản gốc.")
+            raise LibraryLocationError("The copy of {name} does not match the original.", name=source.name)
 
 
 def relocated_path(value, source, destination):
@@ -61,19 +68,19 @@ def rewrite_sidecars(staging, source, destination):
 
 def verify_database(db):
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise ValueError("Kiểm tra tính toàn vẹn SQLite thất bại.")
+        raise LibraryLocationError("The SQLite integrity check failed.")
     if db.execute("PRAGMA foreign_key_check").fetchone():
-        raise ValueError("SQLite có bản ghi liên kết bị thiếu.")
+        raise LibraryLocationError("The SQLite database has missing related records.")
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"works", "chapters", "translations", "memory", "inbox"} <= tables:
-        raise ValueError("Thư mục đã chọn chưa có cơ sở dữ liệu thư viện MangaT hợp lệ.")
+        raise LibraryLocationError("The selected folder does not contain a valid MangaT library database.")
 
 
 def rewrite_database(db, source, staging, destination):
     def rewrite(value):
         copied = relocated_path(value, source, staging)
         if copied != value and not Path(copied).is_file():
-            raise ValueError(f"Thiếu tệp thư viện {Path(value).name}.")
+            raise LibraryLocationError("Library file {name} is missing.", name=Path(value).name)
         return relocated_path(value, source, destination)
 
     columns = [("works", "cover"), ("translations", "path"), ("chapters", "pages")]
@@ -108,9 +115,9 @@ def move_library(destination, *, history=None):
         if source == destination:
             return False
         if source.is_relative_to(destination) or destination.is_relative_to(source):
-            raise ValueError("Chọn một thư mục riêng, nằm ngoài thư viện hiện tại.")
+            raise LibraryLocationError("Choose a folder outside the current library.")
         if not destination.is_dir() or any(destination.iterdir()):
-            raise ValueError("Chọn một thư mục trống để chuyển thư viện.")
+            raise LibraryLocationError("Choose an empty folder for the library.")
         check_writable(destination)
         if not (source / store.DB_NAME).is_file():
             # The original default has never been opened.
@@ -147,7 +154,7 @@ def move_library(destination, *, history=None):
                 rewrite_sidecars(staging, source, destination)
 
             if any(entry != staging for entry in destination.iterdir()):
-                raise ValueError("Thư mục đích đã có thêm tệp trong lúc sao chép.")
+                raise LibraryLocationError("Files were added to the destination while the library was being copied.")
             published = []
             try:
                 for entry in staging.iterdir():

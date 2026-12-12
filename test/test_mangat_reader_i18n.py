@@ -5,14 +5,16 @@ import json
 from pathlib import Path
 from string import Formatter
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import QCoreApplication
-from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLabel
+from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLabel, QMessageBox
 
 from desktop_qt_ui.ui import mangat_i18n
 from services.i18n_service import I18nManager
+from ui.main_page.pages.settings_page import create_settings_page
 from ui.qt_localization import VietnameseQtTranslator
 
 LOCALE = Path(mangat_i18n.LOCALE_DIR) / "vi_VN.json"
@@ -80,6 +82,46 @@ class I18nTests(unittest.TestCase):
                 )
             manager = I18nManager(locale_dir=tmp, config_language="vi_VN")
             self.assertEqual(manager.translate("example"), "English label")
+
+    def test_library_settings_follow_language_changes(self):
+        app = QApplication.instance() or QApplication([])
+        manager = I18nManager(config_language="en_US")
+        view = SimpleNamespace(_t=manager.translate, controller=Mock())
+        with TemporaryDirectory() as tmp, patch(
+            "desktop_qt_ui.ui.mangat_library_settings.library_root", return_value=Path(tmp)
+        ):
+            page = create_settings_page(view)
+            next(button for name, button, _ in page.sections.values() if name == "Library").click()
+            card = view.library_location
+            card.attach_library(Mock(location_error="", location_busy=Mock(return_value=False)))
+            card.show_feedback("Library file {name} is missing.", name="page.png")
+            for locale, expected in (
+                ("en_US", ("Library storage location", "Open library folder", "Move library…",
+                           "Open existing library…", "Choose an empty folder for the library",
+                           "Copy the entire library to this folder? The original will be kept.",
+                           "Output Directory", "Library file page.png is missing.")),
+                ("vi_VN", ("Vị trí lưu thư viện", "Mở thư mục", "Chuyển thư viện…",
+                           "Mở thư viện có sẵn…", "Chọn thư mục trống để chuyển thư viện",
+                           "Sao chép toàn bộ thư viện vào thư mục này? Bản cũ sẽ được giữ lại.",
+                           "Thư mục đầu ra", "Thiếu tệp thư viện page.png.")),
+            ):
+                with self.subTest(locale=locale):
+                    manager.set_locale(locale)
+                    page.refresh_texts()
+                    app.processEvents()
+                    self.assertEqual(card.path.text(), tmp)
+                    self.assertEqual(
+                        (card.title.text(), card.open_button.text(), card.move_button.text(),
+                         card.restore_button.text()), expected[:4],
+                    )
+                    self.assertIn(expected[6], card.hint.text())
+                    self.assertEqual(card.feedback.text(), expected[7])
+                    with patch.object(QFileDialog, "getExistingDirectory", return_value=tmp) as picker, \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm:
+                        card.move_button.click()
+                        self.assertEqual(picker.call_args.args[1], expected[4])
+                        self.assertEqual(confirm.call_args.args[1:], (expected[0], expected[5]))
+            page.close()
 
     def test_qt_dialog_controls_and_missing_source_are_translated_correctly(self):
         app = QApplication.instance() or QApplication([])

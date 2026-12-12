@@ -322,7 +322,7 @@ def _continues_dialogue(first, second):
     h = max(12, float(np.median(np.ptp(first.source_lines, axis=1)[:, 1])))
     text = _one_dialogue_text(first)
     return (text and not re.search(r'[.!?…:][”\"’)]*$', text)
-            and 0 <= b[:, 1].min()-a[:, 1].max() <= h*.85
+            and -h*.15 <= b[:, 1].min()-a[:, 1].max() <= h*.85
             and min(a[:, 0].max(), b[:, 0].max())-max(a[:, 0].min(), b[:, 0].min()) > 0
             and not first.data.get("translation_rich") and not second.data.get("translation_rich"))
 

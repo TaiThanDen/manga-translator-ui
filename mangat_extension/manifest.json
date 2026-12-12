@@ -1,12 +1,25 @@
 {
   "manifest_version": 3,
   "name": "MangaT · Gửi truyện từ trình duyệt",
-  "version": "0.2.0",
+  "version": "0.2.6",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA48h7h3D2yyWTeZnoUb6rNr1UqvPyNStbTDDajUA6dC4I4gE8rcY6pKtOGEi/ADSN0SNTT4AftmvSBRxsKYhsaW1bZmuWoKLmy/6RjRLyrVMh2le0ujWQLosd0sQSp0+zOjI26ihqq0aj0uD7ZjNG7QhQ9f1NClmaHa6goWd3CVjbqJw5dIP3jvNxDdI948DARBvmeKYjoDP+o1dSBNulhvEUzbSNGAR6yg823GL2oEvEhB3FaL70+l3fm6i6xcfk7XrpPn5LxxiBD0gEhSBB+GftsHk+CB9G73bS3Xs5ar6JpRXT/SyFjhGGy9c4EWFgu1Ns7DPyxV/QIEDmF1IwYQIDAQAB",
   "description": "Xem thông tin truyện và nhập ảnh từ tab đang đọc sang thư viện MangaT.",
   "permissions": ["contextMenus", "nativeMessaging", "storage", "activeTab", "scripting", "alarms"],
-  "host_permissions": ["https://api.mangadex.org/*"],
+  "host_permissions": ["https://api.mangadex.org/*", "https://comix.li/*", "https://comix.to/*"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": {"service_worker": "worker.js"},
-  "action": {"default_title": "MangaT", "default_popup": "status.html"}
+  "icons": {
+    "16": "icons/mangat-16.png",
+    "32": "icons/mangat-32.png",
+    "48": "icons/mangat-48.png",
+    "128": "icons/mangat-128.png"
+  },
+  "action": {
+    "default_title": "MangaT",
+    "default_popup": "status.html",
+    "default_icon": {
+      "16": "icons/mangat-16.png",
+      "32": "icons/mangat-32.png"
+    }
+  }
 }

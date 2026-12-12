@@ -16,7 +16,7 @@ from unittest import mock
 import mangat_native as native
 import mangat_store as store
 from desktop_qt_ui.mangat_library_location import move_library
-from theme_registry import companion_theme_path, save_companion_theme
+from theme_registry import companion_theme_path, save_companion_language, save_companion_theme
 
 EN = "33333333-3333-3333-3333-333333333333"
 VI = "44444444-4444-4444-4444-444444444444"
@@ -135,6 +135,20 @@ class CachedCoverTests(NativeCase):
         result, _ = self.run_handle(frame({"kind": "cover", "page": "title", "id": EN}))
         self.assertEqual(result, {"ok": True})
 
+    def test_cover_can_come_from_a_confirmed_linked_work(self):
+        alias = "local-work-tab-cover"
+        cover = store.ROOT / "covers" / alias / "cover.png"
+        cover.parent.mkdir(parents=True)
+        cover.write_bytes(self.cover.read_bytes())
+        request = frame({"kind": "cover", "page": "title", "id": EN})
+        with store.database() as db:
+            db.execute("INSERT INTO works(id,cover) VALUES(?,?)", (alias, str(cover)))
+            db.execute("UPDATE works SET cover=? WHERE id=?", (str(cover), EN))
+        self.assertEqual(self.run_handle(request)[0], {"ok": True})
+        with store.database() as db:
+            store.link_work(db, EN, alias)
+        self.assertEqual(base64.b64decode(self.run_handle(request)[0]["cover"].split(",")[1]), cover.read_bytes())
+
 
 class HandleTests(NativeCase):
     def test_wrong_origin(self):
@@ -213,6 +227,22 @@ ID3 = "55555555-5555-5555-5555-555555555555"
 
 
 class BrowserCaptureTests(NativeCase):
+    def test_only_recognized_reader_page_queries_are_retained(self):
+        from mangat_browser_capture import rendered_source
+
+        self.assertEqual(rendered_source({"source": "https://www.gunnerkrigg.com/?p=17"}),
+                         "https://www.gunnerkrigg.com/?p=17")
+        self.assertEqual(rendered_source({"source": "https://rice-boy.com/rb/index.php?c=001"}),
+                         "https://rice-boy.com/rb/index.php?c=001")
+        for source in ("https://other.example/?p=17",
+                       "https://rice-boy.com/rb/index.php?c=001&token=secret",
+                       "https://rice-boy.com/rb/index.php?c=1",
+                       "https://rice-boy.com/rb/?c=001",
+                       "https://www.gunnerkrigg.com/?p=17&token=secret",
+                       "https://www.gunnerkrigg.com/archives/?p=17"):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                rendered_source({"source": source})
+
     def capture_frames(self, url=None):
         from PIL import Image
 
@@ -349,9 +379,124 @@ class BrowserCaptureTests(NativeCase):
         self.assertEqual([tuple(chapter) for chapter in chapters], [(work["id"], "2"), (work["id"], "3")])
         self.assertEqual(receive(messages[0]), {"ok": True, "pages": 1})
         self.assertEqual([job["state"] for job in self.inbox()], ["done", "done"])
+        self.assertEqual([job["role"] for job in self.inbox()], ["download", "download"])
 
         with self.assertRaisesRegex(ValueError, "cùng website"):
             receive(dict(messages[0], seriesSource="https://other.example/manga/xyz"))
+
+    def test_browser_series_links_across_hosts_only_with_matching_pages(self):
+        from PIL import Image
+
+        def receive(host, number, color):
+            series = f"https://{host}/books/ga-dem"
+            capture, _, _, finish = self.capture_frames()
+            capture.update(mode="rendered", count=3, source=f"{series}/chapter-{number}",
+                           chapter=str(number), seriesSource=series)
+            packets = [capture]
+            for page in range(1, 4):
+                image = io.BytesIO()
+                Image.new("RGB", (2 + page, 3), color).save(image, "PNG")
+                packets.extend(({"kind": "chunk", "data": base64.b64encode(image.getvalue()).decode()},
+                                {"kind": "page", "number": page}))
+            with mock.patch.object(native, "write_reply"):
+                result, _ = self.run_handle(b"".join(map(frame, [*packets, finish])))
+            self.assertEqual(result["pages"], 3)
+
+        receive("reader.example", 11, "white")
+        receive("reader-duplicate.example", 11, "black")
+        receive("reader-new.example", 12, "blue")
+        receive("reader-new.example", 11, "white")
+        receive("reader-new.example", 13, "blue")
+        with store.database() as db:
+            saved = {row["description"]: store.canonical_work(db, row["id"])
+                     for row in db.execute("SELECT id,description FROM works")}
+            original, moved, duplicate = (saved[f"https://{host}/books/ga-dem"] for host in
+                                          ("reader.example", "reader-new.example", "reader-duplicate.example"))
+            self.assertEqual(original, moved)
+            self.assertNotEqual(original, duplicate)
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT number FROM chapters WHERE work=? ORDER BY number", (original,))], ["11", "11", "12", "13"])
+
+    def test_comix_import_repairs_split_works_by_source_id_and_keeps_progress(self):
+        from desktop_qt_ui.mangat_catalog import read_catalog
+
+        old = "local-work-tab-old"
+        duplicate = "local-work-tab-duplicate"
+        other = "local-work-tab-other"
+        with store.database() as db:
+            for work_id, source in (
+                (old, "https://comix.li/title/19zzd-old-slug/9074840-chapter-115"),
+                (duplicate, "https://comix.to/title/19zzd-new-slug/9074842-chapter-116"),
+                (other, "https://comix.to/title/another-book/1-chapter-115"),
+            ):
+                db.execute("INSERT INTO works(id,title,description) VALUES(?,?,?)", (work_id, "Ga Đêm", source))
+            db.execute("INSERT INTO chapters(id,work,number,resume) VALUES('old-115',?,'115',8)", (old,))
+            db.execute("INSERT INTO chapters(id,work,number) VALUES('old-116',?,'116')", (duplicate,))
+            db.execute("INSERT INTO reading_history(work,chapter) VALUES(?,'old-115')", (old,))
+            db.execute("INSERT INTO translations VALUES('old-115','VIN',0,'saved.png')")
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+        for chapter, source in (
+            ("117", "https://comix.li/title/19zzd-new-slug/3-chapter-117"),
+            ("118", "https://comix.to/title/19zzd-another-slug/4-chapter-118"),
+        ):
+            capture.update(mode="rendered", source=source, chapter=chapter, backgroundCapture=True)
+            with mock.patch.object(native, "write_reply"):
+                result, launch = self.run_handle(b"".join(map(frame, (capture, chunk, page, finish))))
+                self.assertTrue(result["ok"])
+                self.assertTrue(launch.call_args.kwargs["background"])
+        with store.database() as db:
+            chapters = db.execute("SELECT DISTINCT work FROM chapters").fetchall()
+            canonical, = chapters
+            work_id = canonical[0]
+            self.assertEqual(len(read_catalog(db, "VIN")), 2)
+            self.assertEqual(db.execute("SELECT resume FROM chapters WHERE id='old-115'").fetchone()[0], 8)
+            self.assertEqual(db.execute("SELECT chapter FROM reading_history WHERE work=?", (work_id,)).fetchone()[0],
+                             "old-115")
+            self.assertEqual(db.execute("SELECT path FROM translations WHERE chapter='old-115'").fetchone()[0],
+                             "saved.png")
+            self.assertEqual({r[0] for r in db.execute("SELECT alias FROM browser_work_redirects")}, {old, duplicate})
+            self.assertEqual([tuple(r) for r in db.execute("SELECT role,metadata FROM inbox")],
+                             [("translate", '{"background":true}')] * 2)
+
+    def test_cross_source_merge_routes_future_browser_and_mangadex_imports(self):
+        from desktop_qt_ui.mangat_catalog import read_catalog
+
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+
+        def receive(source, number, series=None):
+            message = dict(capture, mode="rendered", source=source, chapter=str(number), seriesSource=series)
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, (message, chunk, page, finish))))[0]
+
+        legacy = "local-work-tab-legacy"
+        legacy_url = "https://comix.to/title/abc-old-slug/115-chapter-115"
+        with store.database() as db:
+            db.executemany("INSERT INTO works(id,title,description) VALUES(?,'Ga Đêm',?)",
+                           [(EN, "Synopsis"), (legacy, legacy_url)])
+            db.execute("INSERT INTO chapters(id,work,number,resume) VALUES('saved-115',?,'115',8)", (legacy,))
+            db.execute("INSERT INTO translations VALUES('saved-115','VIN',0,'translated.png')")
+            store.link_work(db, EN, legacy)
+        self.assertTrue(receive("https://comix.li/title/abc-new-slug/116-chapter-116", 116)["ok"])
+
+        series = "https://reader.example/series/ga-dem"
+        self.assertTrue(receive(series + "/chapter-117", 117, series)["ok"])
+        with store.database() as db:
+            other = db.execute("SELECT work FROM chapters WHERE number='117'").fetchone()[0]
+            store.link_work(db, EN, other)
+        self.assertTrue(receive(series + "/chapter-118", 118, series)["ok"])
+        with store.database() as db:
+            db.execute("INSERT INTO works(id,title) VALUES(?,'Ga Đêm')", (VI,))
+            store.link_work(db, EN, VI)
+            store.MangaDex.chapter_record(db, {
+                "id": VI, "attributes": {"chapter": "114", "translatedLanguage": "en"}, "relationships": [],
+            }, VI)
+            self.assertEqual([tuple(row) for row in db.execute("SELECT number,work FROM chapters ORDER BY number")],
+                             [(str(number), EN) for number in range(114, 119)])
+            self.assertEqual(db.execute("SELECT resume FROM chapters WHERE id='saved-115'").fetchone()[0], 8)
+            self.assertEqual(db.execute("SELECT path FROM translations").fetchone()[0], "translated.png")
+            self.assertEqual([work.id for work in read_catalog(db, "VIN")], [EN])
 
 
 class StatusAndDuplicateTests(NativeCase):
@@ -406,6 +551,18 @@ class StatusAndDuplicateTests(NativeCase):
         self.assertEqual(result["jobs"], [])
         with self.assertRaises(ValueError):
             self.send({"kind": "status"}, caller="chrome-extension://evil/")
+
+    def test_ui_language_follows_desktop_and_is_available_while_library_is_busy(self):
+        with mock.patch.object(native, "companion_gate", side_effect=store.LibraryBusy):
+            result, _ = self.send({"kind": "ui-language"}, python=False)
+            self.assertIsNone(result["uiLanguage"])
+            for locale, expected in (("vi_VN", "vi"), ("en_US", "en"), ("vi_VN", "vi"), ("ja_JP", "en")):
+                save_companion_language(locale)
+                result, launch = self.send({"kind": "ui-language"}, python=False)
+                self.assertEqual(result["uiLanguage"], expected)
+                launch.assert_not_called()
+            with self.assertRaises(ValueError):
+                self.send({"kind": "ui-language"}, caller="chrome-extension://evil/")
 
     def test_status_reports_current_desktop_theme_and_ignores_invalid_state(self):
         result, _ = self.send({"kind": "status"})

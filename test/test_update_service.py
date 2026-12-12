@@ -1,8 +1,11 @@
 import _bootstrap  # noqa: F401, I001
 import builtins
+import hashlib
 import importlib.util
 import io
 import json
+from threading import Event
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
@@ -57,10 +60,10 @@ def test_update_info_reports_only_newer_release_as_available():
     assert not unknown.is_update_available
 
 
-def test_fetch_latest_release_reads_published_fork_release(monkeypatch):
+def test_fetch_latest_release_reads_distribution_release(monkeypatch):
     def fake_urlopen(request, *, timeout):
         assert request.full_url == (
-            "https://api.github.com/repos/TaiThanDen/manga-translator-ui/releases/latest"
+            "https://api.github.com/repos/TaiThanDen/MangaT/releases/latest"
         )
         assert timeout == 10
         release = {"tag_name": "v2.2.10", "body": "MangaT release notes"}
@@ -73,8 +76,61 @@ def test_fetch_latest_release_reads_published_fork_release(monkeypatch):
     assert info.is_update_available
     assert info.release_notes == "MangaT release notes"
     assert info.release_url == (
-        "https://github.com/TaiThanDen/manga-translator-ui/releases/tag/v2.2.10"
+        "https://github.com/TaiThanDen/MangaT/releases/tag/v2.2.10"
     )
+
+
+@pytest.mark.parametrize("platform,name", list(update_service.INSTALLER_NAMES.items()))
+def test_release_installer_requires_expected_asset_and_digest(platform, name):
+    url = f"{update_service.REPOSITORY_URL}/releases/download/v3.0.9/{name}"
+    asset = dict(name=name, browser_download_url=url, size=20, digest="sha256:" + "a" * 64, state="uploaded")
+
+    assert update_service._release_installer([asset], "v3.0.9", platform) == (
+        update_service.ReleaseInstaller(name, url, 20, "a" * 64)
+    )
+    for invalid in (
+        {**asset, "browser_download_url": "https://example.test/installer"},
+        {**asset, "digest": None},
+        {**asset, "state": "new"},
+    ):
+        assert update_service._release_installer([invalid], "v3.0.9", platform) is None
+
+
+@pytest.mark.parametrize("body,expected", [(b"installer", True), (b"different", False), (b"installer-extra", False), (b"short", False)])
+def test_download_reports_progress_and_verifies_the_asset(monkeypatch, tmp_path, body, expected):
+    data = b"installer"
+    asset = update_service.ReleaseInstaller(
+        "installer", "https://github.com/example", len(data), hashlib.sha256(data).hexdigest(),
+    )
+    monkeypatch.setattr(update_service, "build_opener", lambda *_: SimpleNamespace(open=lambda *_, **__: io.BytesIO(body)))
+    path = tmp_path / asset.name
+    progress = []
+    if expected:
+        assert update_service.download_installer(asset, path, progress.append, Event())
+        assert path.read_bytes() == data
+        assert progress[-1] == 100
+    else:
+        with pytest.raises(OSError, match="SHA-256"):
+            update_service.download_installer(asset, path, progress.append, Event())
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_installer_waits_for_the_window_to_accept_shutdown(monkeypatch, tmp_path, accepted):
+    events = []
+    marker = tmp_path / "ready"
+    asset = update_service.ReleaseInstaller("installer", "https://github.com/example", 20, "a" * 64)
+    info = UpdateInfo("3.0.8", "3.0.9", "", "", asset)
+    process = SimpleNamespace(poll=lambda: None, terminate=lambda: events.append("stopped"), wait=lambda **_: None)
+    monkeypatch.setattr(update_service.sys, "platform", "linux")
+    monkeypatch.setattr(update_service, "installed_update_command", lambda: (tmp_path / "helper",))
+    monkeypatch.setattr(update_service.subprocess, "Popen", lambda *_, **__: process)
+
+    def close():
+        assert marker.read_bytes() == b""
+        return accepted
+
+    assert update_service.install_after_close(SimpleNamespace(close=close), tmp_path / asset.name, info) is accepted
+    assert (marker.read_bytes(), events) == ((b"1", []) if accepted else (b"", ["stopped"]))
 
 
 @pytest.mark.parametrize("flag", ["draft", "prerelease"])

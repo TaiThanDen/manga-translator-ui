@@ -1,5 +1,4 @@
-from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QVBoxLayout,
@@ -19,6 +18,7 @@ from ui.main_page.pages.about_page import (
     _open_about_url,
     create_about_page,
     refresh_about_page_texts,
+    report_update_result,
     set_about_update_status,
     show_update_dialog,
 )
@@ -66,6 +66,7 @@ class MainView(QObject):
     _refresh_about_page_texts = refresh_about_page_texts
     _set_about_update_status = set_about_update_status
     _show_update_dialog = show_update_dialog
+    _report_update_result = report_update_result
     _open_about_directory = _open_about_directory
     _open_about_url = _open_about_url
     _on_about_system_proxy_changed = _on_about_system_proxy_changed
@@ -172,6 +173,7 @@ class MainView(QObject):
         self.config_service.config_changed.connect(self._sync_translation_target)
         QTimer.singleShot(100, self.update_start_button_text) # Set initial text
         QTimer.singleShot(100, self._sync_workflow_mode_from_config) # Sync workflow mode dropdown
+        QTimer.singleShot(1500, self._report_update_result)
         QTimer.singleShot(5000, self._maybe_auto_check_updates)
 
     def _create_translation_interface(self, translation_page: QWidget) -> QWidget:
@@ -252,9 +254,9 @@ class MainView(QObject):
     def _on_update_check_failed(self, message: str):
         self._set_about_update_status("Update Check Failed", error=message)
 
-    def open_latest_release(self):
-        if self._latest_update_info:
-            QDesktopServices.openUrl(QUrl(self._latest_update_info.release_url))
+    def show_latest_update(self):
+        if self._latest_update_info and self._latest_update_info.is_update_available:
+            self._show_update_dialog(self._latest_update_info)
 
     def _dialog_parent(self) -> QWidget | None:
         """返回可用作对话框/控件父级的 QWidget。

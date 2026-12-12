@@ -43,13 +43,34 @@ def read_companion_theme():
     return None
 
 
+def _companion_language_path():
+    return companion_theme_path().with_name("companion-language")
+
+
+def read_companion_language():
+    try:
+        with _companion_language_path().open(encoding="ascii") as source:
+            language = source.read(8).strip()
+    except (OSError, UnicodeError):
+        return None
+    return language if language in ("vi", "en") else None
+
+
+def save_companion_language(locale):
+    language = "vi" if locale == "vi_VN" else "en"
+    _write_companion_preference(_companion_language_path(), language)
+
+
 def save_companion_theme(mode, accent):
-    path = companion_theme_path()
+    _write_companion_preference(companion_theme_path(), f"{mode} {accent}")
+
+
+def _write_companion_preference(path, value):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="ascii", dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
-            output.write(f"{mode} {accent}\n")
+            output.write(f"{value}\n")
             output.close()
             temporary.replace(path)
         finally:

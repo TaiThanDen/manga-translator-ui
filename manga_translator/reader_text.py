@@ -237,7 +237,11 @@ def group_dialogue_lines(lines, balloons):
     """Group adjacent aligned rows, leaving distinct lobes and columns separate."""
     groups = {}
     for index, line in enumerate(lines):
-        if line.direction != 'h' or not any('A' <= c <= 'Z' for c in line.text.upper()):
+        # A single Latin glyph (e.g. English "I") can be taller than wide.
+        # Its box alone cannot establish the direction of the dialogue.
+        word = line.text.strip()
+        single_letter = len(word) == 1 and word.isascii() and word.isalpha()
+        if (line.direction != 'h' and not single_letter) or not any('A' <= c <= 'Z' for c in word.upper()):
             continue
         points = np.asarray(line.pts)
         owner = balloons.owner(points)
@@ -268,7 +272,7 @@ def group_dialogue_lines(lines, balloons):
             else:
                 tracks.append([row])
         for track in tracks:
-            if len(track) > 1:
+            if len(track) > 1 and any(lines[row[4]].direction == 'h' for row in track):
                 yield [row[4] for row in track]
 
 

@@ -45,7 +45,7 @@
   </svg>
 
   <header class="topbar">
-    <h1 class="brand"><svg class="icon" aria-hidden="true"><use href="#icon-layers"/></svg>MangaT</h1>
+    <h1 class="brand"><img src="icons/mangat-48.png" width="25" height="25" alt="">MangaT</h1>
     <span id="conn" class="connection" role="status" aria-live="polite">Đang kiểm tra…</span>
     <button id="settingsButton" class="icon-button" type="button" aria-label="Cài đặt" aria-controls="settingsBox" aria-expanded="false">
       <svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg>
@@ -99,6 +99,7 @@
             <p id="webSeriesSite" class="eyebrow"></p>
             <h2 id="webSeriesTitle"></h2>
           </div>
+          <button id="guideCatalog" hidden type="button">Tìm mục lục bằng AI</button>
           <p id="seriesUnavailable" class="hint">Đang nhận diện trang…</p>
           <div id="webRange" class="web-range" hidden>
             <h3>Phạm vi tải</h3>
@@ -218,7 +219,7 @@
       </form>
       <details id="permBox" class="disclosure">
         <summary>
-          <span>Quyền / Permissions</span>
+          <span>Quyền</span>
           <svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
         </summary>
         <div id="perms"></div>
@@ -233,9 +234,11 @@
     </button>
   </footer>
 
+  <script src="locale.js"></script>
   <script src="common.js"></script>
   <script src="mangadex_tab.js"></script>
   <script src="mangaplus_tab.js"></script>
+  <script src="reader_guide.js"></script>
   <script src="reader_tab.js"></script>
   <script src="status.js"></script>
 </body>

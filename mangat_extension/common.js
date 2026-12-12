@@ -211,6 +211,7 @@ const MT = (() => {
   const nativeCode = text => /not found/i.test(text) ? 'host-missing'
     : /forbidden/i.test(text) ? 'host-forbidden'
     : /exit|disconnect/i.test(text) ? 'host-exited' : 'host-error';
+  const isLibraryBusy = error => error?.message?.startsWith('Thư viện đang bận.');
 
   async function sendNative(message) {
     let reply;
@@ -238,24 +239,24 @@ const MT = (() => {
 
   function describe(e) {
     const code = (e && e.code) || 'unknown';
-    const run = 'Trong thư mục runtime, chạy: ' + registerCommand();
+    const run = MTLocale.t('Trong thư mục runtime, chạy: ') + registerCommand();
     switch (code) {
-      case 'host-missing': return {text: 'Chưa đăng ký host MangaT với trình duyệt này.', fix: run};
-      case 'host-forbidden': return {text: 'Host MangaT không nhận extension này (sai ID).', fix: 'Nạp extension từ thư mục mangat_extension (có khóa cố định) rồi chạy lại. ' + run};
-      case 'host-exited': return {text: 'Host MangaT dừng đột ngột.', fix: 'Xem native-host.log trong thư mục dữ liệu MangaT hoặc chạy lại lệnh đăng ký. ' + run};
-      case 'host-old': return {text: 'Host MangaT là bản cũ, chưa hỗ trợ hàng đợi.', fix: 'Cập nhật runtime rồi đăng ký lại. ' + run};
-      case 'host-refused': return {text: (e && e.message) || 'Host từ chối yêu cầu.', fix: ''};
-      case 'rate': return {text: 'MangaDex đang giới hạn tốc độ (429); đã chờ và thử lại nhưng vẫn bị chặn.', fix: 'Đợi vài phút rồi thử lại, hoặc tăng khoảng nghỉ trong Cài đặt.'};
-      case 'timeout': return {text: 'MangaDex không trả lời kịp.', fix: 'Kiểm tra mạng rồi thử lại.'};
-      case 'network': return {text: 'Không kết nối được tới MangaDex.', fix: 'Kiểm tra mạng rồi thử lại.'};
-      case 'http': return {text: 'MangaDex báo lỗi (' + (e.message || '') + ').', fix: ''};
-      default: return {text: 'Lỗi không mong đợi.', fix: ''};
+      case 'host-missing': return {text: MTLocale.t('Chưa đăng ký host MangaT với trình duyệt này.'), fix: run};
+      case 'host-forbidden': return {text: MTLocale.t('Host MangaT không nhận extension này (sai ID).'), fix: MTLocale.t('Nạp extension từ thư mục mangat_extension (có khóa cố định) rồi chạy lại. ') + run};
+      case 'host-exited': return {text: MTLocale.t('Host MangaT dừng đột ngột.'), fix: MTLocale.t('Xem native-host.log trong thư mục dữ liệu MangaT hoặc chạy lại lệnh đăng ký. ') + run};
+      case 'host-old': return {text: MTLocale.t('Host MangaT là bản cũ, chưa hỗ trợ hàng đợi.'), fix: MTLocale.t('Cập nhật runtime rồi đăng ký lại. ') + run};
+      case 'host-refused': return {text: MTLocale.diagnostic(e?.message) || MTLocale.t('Host từ chối yêu cầu.'), fix: ''};
+      case 'rate': return {text: MTLocale.t('MangaDex đang giới hạn tốc độ (429); đã chờ và thử lại nhưng vẫn bị chặn.'), fix: MTLocale.t('Đợi vài phút rồi thử lại, hoặc tăng khoảng nghỉ trong Cài đặt.')};
+      case 'timeout': return {text: MTLocale.t('MangaDex không trả lời kịp.'), fix: MTLocale.t('Kiểm tra mạng rồi thử lại.')};
+      case 'network': return {text: MTLocale.t('Không kết nối được tới MangaDex.'), fix: MTLocale.t('Kiểm tra mạng rồi thử lại.')};
+      case 'http': return {text: MTLocale.t('MangaDex báo lỗi (') + (e.message || '') + ').', fix: ''};
+      default: return {text: MTLocale.t('Lỗi không mong đợi.'), fix: ''};
     }
   }
 
   return {HOST, DEFAULTS, MtError, parsePage, chapterId, retryDelay, apiGet, describePage, describeManga,
     normalizeFeedItem, selectSeries, fetchFeed, chapterCount, syncChapterTotal,
-    cleanSettings, loadSettings, saveSettings, sendNative,
+    cleanSettings, loadSettings, saveSettings, sendNative, isLibraryBusy,
     nativeCode, registerCommand, describe, sleep};
 })();
 if (typeof module !== 'undefined') module.exports = MT;

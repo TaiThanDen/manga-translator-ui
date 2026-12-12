@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, QSettings, QSignalBlocker, QSize, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -28,11 +27,13 @@ from ui.widgets.motion_widgets import Pivot, SwitchButton
 from ui.widgets.hover_hint import set_hover_hint
 from desktop_qt_ui.mangat_lettering import load_lettering_samples
 from desktop_qt_ui.mangat_store import (
-    ID, URL, MangaDex, available_pages, database, enqueue, has_vietnamese_reference, identifier, library_root,
-    numbered_chapter, order,
+    ID, URL, MangaDex, available_pages, canonical_work, companion_gate, database, enqueue,
+    has_vietnamese_reference, identifier, library_root, link_work, numbered_chapter, order,
 )
+from desktop_qt_ui.mangat_work_merge import merge_choices, merge_destination, work_url, work_urls
 from desktop_qt_ui.mangat_library_location import check_writable
 from desktop_qt_ui.mangat_catalog import read_catalog
+from desktop_qt_ui.mangat_browser_capture import comix_series, group_comix_works
 from desktop_qt_ui.mangat_memory import SUPPORTED, extract as extract_memory, read_pages, sample_pages
 from desktop_qt_ui.mangat_context import configured_source, linked_memory, save_context_note, work_context
 from desktop_qt_ui import mangat_continuation as continuation
@@ -54,7 +55,7 @@ from desktop_qt_ui.ui.mangat_reader_controls import (
 from desktop_qt_ui.ui.mangat_reader_shortcuts import ReaderShortcuts
 from desktop_qt_ui.ui.mangat_reader_strip import ReaderArtwork, ReaderStrip, fit_size, page_size, read_artwork
 from desktop_qt_ui.ui.mangat_translation_overlay import ChapterLoading, TranslationOverlay
-from desktop_qt_ui.ui.mangat_work_detail import CHAPTER_DATA, WorkDetail, text as detail_text
+from desktop_qt_ui.ui.mangat_work_detail import CHAPTER_DATA, MergeWorkDialog, WorkDetail, text as detail_text
 from desktop_qt_ui.ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 from ui.widgets.toast_notification import ToastManager
 from ui.widgets.wheel_filter import TopLevelComboBox
@@ -268,6 +269,7 @@ class Library(QWidget):
         self.back_to_catalog.clicked.connect(self.show_series_list)
         self.back_to_catalog.setToolTip(f"{self.back_to_catalog.text()} · Alt+←")
         self.work_page.tag_selected.connect(self.filter_library_tag)
+        self.work_page.merge.clicked.connect(self.merge_work)
         self.catalog_button = self.work_page.catalog_button
         self.catalog_button.clicked.connect(self.request_catalog)
         self.language_filter = self.work_page.language
@@ -1463,7 +1465,8 @@ class Library(QWidget):
         if job:
             self.job = dict(job)
             self.future = self.executor.submit(self.import_job, self.job)
-            if job["role"] != "download" and not (
+            background_capture = job["kind"] == "browser" and self.job["metadata"] == '{"background":true}'
+            if job["role"] != "download" and not background_capture and not (
                 job["role"] == "translate" and (job["kind"], job["item"]) in self.reader_jumps
             ):
                 self.window.switchTo(self)
@@ -1485,7 +1488,7 @@ class Library(QWidget):
                     if not isinstance(work_id, str):
                         work_id = None
         progress = db.execute("SELECT completed,total FROM inbox_progress WHERE job=?", (job["id"],)).fetchone()
-        self.catalog.show_import(work_id, *(progress or (None, None)))
+        self.catalog.show_import(canonical_work(db, work_id) if work_id else None, *(progress or (None, None)))
 
     def finish_import_navigation(self, job, work, landing):
         if self.reader_row and self.reader_row["work"] == work:
@@ -1532,6 +1535,9 @@ class Library(QWidget):
 
     def refresh_works(self, selected=None):
         selected = selected or self.work_id
+        if selected:
+            with database() as db:
+                selected = canonical_work(db, selected)
         works = self.refresh_catalog_cards()
         if selected not in {work.id for work in works}:
             if self.catalog_pages.currentWidget() is self.work_page:
@@ -1541,34 +1547,27 @@ class Library(QWidget):
 
     def open_work(self, work_id):
         previous = self.work_id
-        self.work_id = work_id
         if work_id:
             with database() as db:
+                work_id = canonical_work(db, work_id)
                 work = db.execute("""
                     SELECT w.*, c.tags, c.status FROM works w
                     LEFT JOIN work_catalog c ON c.work=w.id WHERE w.id=?
                 """, (work_id,)).fetchone()
                 languages = db.execute("SELECT DISTINCT language FROM chapters WHERE work=? ORDER BY language",
                                        (work_id,)).fetchall()
+                sources = work_urls(db, work_id)
         else:
             work = None
-        if work is None:
-            self.work_id = None
-        else:
+        self.work_id = work_id if work is not None else None
+        if work is not None:
             description = work["description"] or ""
-            source = ""
-            if ID.fullmatch(work_id):
-                source = f"https://mangadex.org/title/{work_id}"
-            elif work_id.startswith("local-work-tab-"):
-                try:
-                    url = urlsplit(description)
-                except ValueError:
-                    url = None
-                if url and url.scheme in ("https", "http") and url.hostname and not url.username and not url.password:
-                    source, description = description, ""
+            if not ID.fullmatch(work_id) and work_url(work_id, description):
+                description = ""
             self.work_page.set_work(work["title"] or work_id, work["cover"], (work["updated"] or "")[:10],
                                     dict(json.loads(work["tags"] or "[]")), work["status"], description,
-                                    source, changed=previous != work_id)
+                                    sources[0] if sources else "", changed=previous != work_id)
+            self.work_page.set_sources(sources)
             selected = self.language_filter.currentData() if previous == self.work_id else ""
             with QSignalBlocker(self.language_filter):
                 self.language_filter.clear()
@@ -1583,6 +1582,43 @@ class Library(QWidget):
         if previous != self.work_id:
             self.memory_editor.reject()
             self.refresh_memory()
+
+    def merge_work(self):
+        selected = self.work_id
+        if not selected:
+            return
+        with database() as db:
+            title = db.execute("SELECT title FROM works WHERE id=?", (selected,)).fetchone()
+            choices = merge_choices(db, selected)
+        if not title or not choices:
+            QMessageBox.information(self, detail_text("merge"), detail_text("merge_empty"))
+            return
+        dialog = MergeWorkDialog(title[0] or selected, choices, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not (other := dialog.selected_work()):
+            return
+        if self.location_busy():
+            QMessageBox.information(self, detail_text("merge"), detail_text("merge_busy"))
+            return
+        try:
+            with companion_gate(), database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                pair = merge_destination(canonical_work(db, selected), canonical_work(db, other))
+                work = link_work(db, *pair)
+                for series in {comix[0] for url in work_urls(db, work) if (comix := comix_series(url))}:
+                    group_comix_works(db, work, series)
+                if self.reader_row:
+                    reader_work = canonical_work(db, self.reader_row["work"])
+                    reader_title = db.execute("SELECT title FROM works WHERE id=?", (reader_work,)).fetchone()
+        except (OSError, ValueError, sqlite3.Error):
+            QMessageBox.warning(self, detail_text("merge"), detail_text("merge_failed"))
+            return
+        if self.reader_row and reader_title:
+            self.reader_row.update(work=reader_work, work_title=reader_title[0])
+            self.update_reader_title()
+            self.refresh_reader_chapters()
+        self.refresh_works(work)
+        self.show_work(work)
+        self.status.setText(detail_text("merge_done"))
 
     def request_catalog(self):
         if self.work_id and ID.fullmatch(self.work_id):
@@ -1741,10 +1777,7 @@ class Library(QWidget):
     def refresh_reader_chapters(self):
         current = self.reader_row
         with database() as db:
-            rows = db.execute(
-                "SELECT id, number, title, groups_text FROM chapters WHERE work=? AND language=?",
-                (current["work"], current["language"]),
-            ).fetchall()
+            rows = self.reader_releases(db, current)
         self.chapter_options = list(self.ordered_releases(rows, current).values())
         if all(row["id"] != current["id"] for row in self.chapter_options):
             self.chapter_options.append(current)
@@ -1756,9 +1789,20 @@ class Library(QWidget):
         self.chapter_picker.blockSignals(False)
 
     @staticmethod
+    def reader_releases(db, current, *, references=True):
+        language = current["language"] or ""
+        return db.execute("""
+            SELECT id, number, title, groups_text, language FROM chapters
+            WHERE work=? AND (? OR COALESCE(reference, 0)=0) AND (
+                language IS ? OR (id LIKE 'local-tab-%' AND COALESCE(language, '')='') OR
+                (?='' AND ? LIKE 'local-tab-%')
+            )
+        """, (current["work"], references, current["language"], language, current["id"])).fetchall()
+
+    @staticmethod
     def ordered_releases(rows, current):
         choices = {}
-        for row in sorted(rows, key=lambda r: (r["id"] == current["id"],
+        for row in sorted(rows, key=lambda r: (r["id"] == current["id"], r["language"] == current["language"],
                                                 r["groups_text"] == current["groups_text"], r["id"])):
             chapter = order(row["number"])
             if chapter >= 0:
@@ -2243,10 +2287,7 @@ class Library(QWidget):
     def later_translation_chapters(self, source, after):
         number = order(after)
         with database() as db:
-            releases = db.execute("""
-                SELECT id, number, groups_text FROM chapters
-                WHERE work=? AND language IS ? AND COALESCE(reference, 0)=0
-            """, (source["work"], source["language"])).fetchall()
+            releases = self.reader_releases(db, source, references=False)
         return deque((release["id"], release["number"])
                      for key, release in self.ordered_releases(releases, source).items() if key > number >= 0)
 

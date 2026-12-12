@@ -18,7 +18,7 @@ from mangat_store import (
     DB_NAME, FILENAME, HOST, ID, LibraryBusy, LibraryUnavailable, companion_gate, database,
     available_pages, enqueue, identifier, library_root, save_chapter_total, settings_dir,
 )
-from theme_registry import read_companion_theme
+from theme_registry import read_companion_language, read_companion_theme
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
@@ -46,6 +46,8 @@ def origin():
 
 
 def venv_python():
+    if os.environ.get("MANGAT_INSTALLED_ENTRY"):
+        return Path(sys.executable)
     return RUNTIME / (".venv/Scripts/python.exe" if sys.platform == "win32" else ".venv/bin/python")
 
 
@@ -159,15 +161,19 @@ def failure(error):
     return "MangaT gặp lỗi không mong đợi."
 
 
-def launch(python):
+def launch(python, *, background=False):
+    entry = os.environ.get("MANGAT_INSTALLED_ENTRY")
+    command = [str(python), "-I", "-B", entry] if entry else [str(python), "-m", "desktop_qt_ui.main"]
     with open(os.devnull, "wb") as output:
         options = {"cwd": RUNTIME, "stdin": subprocess.DEVNULL, "stdout": output, "stderr": output}
+        if background:
+            options["env"] = {**os.environ, "MANGAT_BACKGROUND_IMPORT": "1"}
         if sys.platform == "win32":
             # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             options["creationflags"] = 0x00000008 | 0x00000200
         else:
             options["start_new_session"] = True
-        subprocess.Popen([str(python), "-m", "desktop_qt_ui.main"], **options)
+        subprocess.Popen(command, **options)
 
 
 def known_state(kind, item, role):
@@ -301,17 +307,22 @@ def cached_cover(request):
                               (title,)).fetchall()
             if len(rows) == 1:
                 row = rows[0]
-    if not row or not ID.fullmatch(row[0]) or not row[1]:
-        return {"ok": True}
-    covers = root.resolve() / "covers" / row[0]
-    try:
-        path = Path(row[1]).resolve(strict=True)
-        if path.parent != covers or not FILENAME.fullmatch(path.name) or not path.is_file():
+        if not row or not ID.fullmatch(row[0]) or not row[1]:
             return {"ok": True}
-        with path.open("rb") as image:
-            data = image.read(COVER_LIMIT + 1)
-    except (OSError, RuntimeError):
-        return {"ok": True}
+        try:
+            path = Path(row[1]).resolve(strict=True)
+            if path.parent.parent != root.resolve() / "covers" or not FILENAME.fullmatch(path.name):
+                return {"ok": True}
+            if path.parent.name != row[0] and not db.execute("""
+                SELECT 1 FROM browser_work_redirects WHERE alias=? AND work=?
+            """, (path.parent.name, row[0])).fetchone():
+                return {"ok": True}
+            if not path.is_file():
+                return {"ok": True}
+            with path.open("rb") as image:
+                data = image.read(COVER_LIMIT + 1)
+        except (OSError, RuntimeError, sqlite3.OperationalError):
+            return {"ok": True}
     if len(data) > COVER_LIMIT:
         return {"ok": True}
     mime = next((mime for prefix, mime in (
@@ -325,10 +336,43 @@ def cached_cover(request):
     return {"ok": True}
 
 
+def reader_ai(request):
+    roles, rows = request.get("roles"), request.get("candidates")
+    if (not isinstance(roles, list) or not 1 <= len(roles) <= 5
+            or (roles != ["step"] and not all(role in ("reader", "title", "cover", "catalog", "chapters") for role in roles))
+            or not isinstance(rows, list) or not 1 <= len(rows) <= 300):
+        raise ValueError("Dữ liệu nhận diện trang không hợp lệ.")
+    candidates = []
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict) or row.get("id") != index
+                or row.get("kind") not in (("open", "use_groups", "use_image", "reveal") if roles == ["step"] else ("reader", "title", "image", "link"))
+                or not isinstance(row.get("label"), str) or len(row["label"]) > 180):
+            raise ValueError("Dữ liệu nhận diện trang không hợp lệ.")
+        candidates.append(dict(id=index, kind=row["kind"], label=row["label"]))
+    entry = os.environ.get("MANGAT_INSTALLED_ENTRY")
+    command = ([str(venv_python()), "-I", "-B", entry, "--reader-ai"] if entry else
+               [str(venv_python()), "-m", "desktop_qt_ui.mangat_reader_ai"])
+    try:
+        run = subprocess.run(command, cwd=RUNTIME, input=json.dumps(dict(roles=roles, candidates=candidates)),
+                             text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=90 if roles == ["step"] else 55, check=True)
+        return {"ok": True, "selection": json.loads(run.stdout)}
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 29:
+            raise ValueError("API AI đã giới hạn yêu cầu (HTTP 429). Hãy thử lại sau.") from None
+        raise ValueError("Không gọi được model nhận diện đã cấu hình trong MangaT.") from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("Không gọi được model nhận diện đã cấu hình trong MangaT.") from None
+
+
 def handle(caller):
     if caller != origin():
         raise ValueError("Tiện ích Chrome không được đăng ký.")
     request = read_request()
+    if isinstance(request, dict) and request.get("kind") == "ui-language":
+        return {"ok": True, "uiLanguage": read_companion_language()}
+    if isinstance(request, dict) and request.get("kind") == "reader-ai":
+        return reader_ai(request)
     with companion_gate():
         return handle_request(request)
 
@@ -351,7 +395,7 @@ def handle_request(request):
         from mangat_browser_capture import receive
 
         result = receive(request, read_capture_frame, write_reply)
-        launch(python)
+        launch(python, background=request.get("backgroundCapture") is True)
         return result
     if request["kind"] == "batch":
         return batch(request, python)

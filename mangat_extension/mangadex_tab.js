@@ -206,16 +206,23 @@ const MTTab = (() => {
     return chrome.permissions.request({origins});
   }
 
-  async function fetchRemoteImage(page) {
+  async function fetchRemoteImage(page, siteOrigin, timeout = 25000, cache = 'force-cache') {
+    const readerAsset = siteOrigin === 'https://globalcomix.com' &&
+      new URL(page.url).origin === 'https://reader-cdn.globalcomix.com';
     const response = await fetch(page.url, {
-      credentials: 'omit', redirect: 'error', cache: 'force-cache', signal: AbortSignal.timeout(25000)
+      credentials: readerAsset ? 'include' : 'omit',
+      redirect: 'error', cache, signal: AbortSignal.timeout(timeout)
     });
-    if (!response.ok || !response.body) throw Error('Máy chủ ảnh trả HTTP ' + response.status + '.');
+    if (!response.ok || !response.body) {
+      const error = new Error('Máy chủ ảnh trả HTTP ' + response.status + '.');
+      error.status = response.status;
+      throw error;
+    }
     if (Number(response.headers.get('content-length')) > MAX_IMAGE) throw Error('Ảnh vượt giới hạn 24 MiB.');
     return response;
   }
 
-  async function sendRemoteImage(response, send) {
+  async function* imageChunks(response) {
     const reader = response.body.getReader();
     let size = 0;
     try {
@@ -224,13 +231,36 @@ const MTTab = (() => {
         if (done) break;
         size += value.length;
         if (size > MAX_IMAGE) throw Error('Ảnh vượt giới hạn 24 MiB.');
-        for (let offset = 0; offset < value.length; offset += CHUNK) {
-          const chunk = value.subarray(offset, offset + CHUNK);
-          await send({kind: 'chunk', data: btoa(String.fromCharCode(...chunk))});
-        }
+        yield value;
       }
     } finally {
       await reader.cancel().catch(() => {});
+    }
+  }
+
+  async function fetchArchiveImage(page, siteOrigin) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await fetchRemoteImage(page, siteOrigin, 60000, attempt ? 'reload' : 'force-cache');
+        const chunks = [];
+        for await (const chunk of imageChunks(response)) chunks.push(chunk);
+        // A disconnected source cannot leave a partial image in the native stream.
+        return new Response(new Blob(chunks));
+      } catch (error) {
+        const transient = ['TypeError', 'TimeoutError', 'NetworkError', 'AbortError'].includes(error.name) ||
+          error.status === 408 || error.status >= 500;
+        if (!transient || attempt >= 2) throw error;
+        await MT.sleep(500 * (attempt + 1));
+      }
+    }
+  }
+
+  async function sendRemoteImage(response, send) {
+    for await (const value of imageChunks(response)) {
+      for (let offset = 0; offset < value.length; offset += CHUNK) {
+        const chunk = value.subarray(offset, offset + CHUNK);
+        await send({kind: 'chunk', data: btoa(String.fromCharCode(...chunk))});
+      }
     }
   }
 
@@ -240,10 +270,14 @@ const MTTab = (() => {
     try {
       const url = new URL(source, snapshot.source || snapshot.url);
       if (url.protocol !== 'https:' || url.username || url.password) return;
+      const globalCover = url.origin === 'https://globalcomix.com' &&
+        url.pathname.startsWith('/img/processed/comic-cover/');
       const response = await fetch(url.href, {
-        credentials: 'omit', redirect: 'error', cache: 'force-cache', signal: AbortSignal.timeout(8000)
+        credentials: 'omit', redirect: globalCover ? 'follow' : 'error',
+        cache: 'force-cache', signal: AbortSignal.timeout(8000)
       });
       if (!response.ok || !response.body) return;
+      if (globalCover && !['https://globalcomix.com', 'https://img.globalcomix.com'].includes(new URL(response.url).origin)) return;
       const chunks = [];
       let size = 0;
       const reader = response.body.getReader();
@@ -283,8 +317,9 @@ const MTTab = (() => {
     }
   }
 
-  async function sendImages(snapshot, info, onProgress, readImage, remoteOrigins = new Set()) {
-    const cover = captureCover(snapshot);
+  async function sendImages(snapshot, info, onProgress, readImage, remoteOrigins = new Set(), readCover) {
+    const cover = readCover ? readCover().catch(() => null).then(data => data || captureCover(snapshot)) :
+      captureCover(snapshot);
     const native = chrome.runtime.connectNative(MT.HOST);
     let pending;
     let disconnected;
@@ -297,24 +332,25 @@ const MTTab = (() => {
       else resolve(reply);
     };
     native.onMessage.addListener(reply => release(reply?.ok ? null :
-      new Error(reply?.error || 'MangaT từ chối dữ liệu ảnh.'), reply));
+      new Error(reply?.error || MTLocale.t('MangaT từ chối dữ liệu ảnh.')), reply));
     native.onDisconnect.addListener(() => {
       const reason = chrome.runtime.lastError?.message;
       const message = reason ? MT.describe(new MT.MtError(MT.nativeCode(reason))).text : '';
-      disconnected = new Error(message || 'Mất kết nối với MangaT khi gửi ảnh.');
+      disconnected = new Error(message || MTLocale.t('Mất kết nối với MangaT khi gửi ảnh.'));
       release(disconnected);
     });
     function send(message) {
       if (disconnected) return Promise.reject(disconnected);
       return new Promise((resolve, reject) => {
-        pending = {resolve, reject, timer: setTimeout(() => release(new Error('MangaT không trả lời kịp.')), 30000)};
+        pending = {resolve, reject, timer: setTimeout(() => release(new Error(MTLocale.t('MangaT không trả lời kịp.'))), 30000)};
         try { native.postMessage(message); } catch (e) { release(e); }
       });
     }
 
     try {
       const capture = readImage ? {mode: 'rendered', source: snapshot.source,
-        seriesSource: snapshot.seriesSource, batchCapture: snapshot.batchCapture} : {id: snapshot.id};
+        seriesSource: snapshot.seriesSource, batchCapture: snapshot.batchCapture,
+        backgroundCapture: snapshot.backgroundCapture} : {id: snapshot.id};
       await send({
         ...capture, kind: 'browser-capture', count: snapshot.pages.length,
         title: info?.title || snapshot.title, chapter: info?.chapter || snapshot.chapter,
@@ -324,9 +360,11 @@ const MTTab = (() => {
         onProgress(index + 1, snapshot.pages.length);
         let response;
         if (!readImage) response = await fetchRemoteImage(page);
-        else if (page.url && remoteOrigins.has(new URL(page.url).origin)) {
+        else if ((snapshot.archive || snapshot.guideRule) && page.url && remoteOrigins.has(new URL(page.url).origin)) {
+          response = await fetchArchiveImage(page, new URL(snapshot.source).origin);
+        } else if (page.url && remoteOrigins.has(new URL(page.url).origin)) {
           // Try the tab if the CDN refuses a request made from the popup's origin.
-          response = await fetchRemoteImage(page).catch(() => null);
+          response = await fetchRemoteImage(page, new URL(snapshot.source).origin).catch(() => null);
         }
         if (response) {
           await sendRemoteImage(response, send);
@@ -345,5 +383,5 @@ const MTTab = (() => {
     }
   }
 
-  return {inspect, fromTabTitle, loadCatalog, requestImages, sendImages};
+  return {inspect, fromTabTitle, loadCatalog, requestImages, sendImages, captureCover};
 })();

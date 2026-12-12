@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Callable
 
 from desktop_qt_ui.core.git_update_helpers import current_commit
-from services.update_service import REPOSITORY_URL as GITHUB_REPOSITORY_URL
+from services.update_service import (
+    REPOSITORY_URL as GITHUB_REPOSITORY_URL,
+    InstallerDownload,
+    install_after_close,
+    installed_update_command,
+)
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QPixmap
@@ -14,7 +23,9 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QSizePolicy,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -22,8 +33,10 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    Dialog,
     IconWidget,
     PrimaryPushButton,
+    ProgressBar,
     PushButton,
     ScrollArea,
     StrongBodyLabel,
@@ -406,11 +419,11 @@ def create_about_page(self) -> QWidget:
     update_buttons.setSpacing(8)
     self.about_check_updates_button = PrimaryPushButton(self._t("Check for Updates"))
     self.about_check_updates_button.setIcon(FIF.SYNC)
-    self.about_open_release_button = PushButton(self._t("Open Release Page"))
+    self.about_open_release_button = PushButton(self._t("View Update"))
     self.about_open_release_button.setIcon(FIF.LINK)
     self.about_open_release_button.setVisible(False)
     self.about_check_updates_button.clicked.connect(self.check_for_updates)
-    self.about_open_release_button.clicked.connect(self.open_latest_release)
+    self.about_open_release_button.clicked.connect(self.show_latest_update)
     update_buttons.addWidget(self.about_check_updates_button)
     update_buttons.addWidget(self.about_open_release_button)
     update_buttons.addStretch(1)
@@ -504,7 +517,7 @@ def refresh_about_page_texts(self):
         if getattr(self, "_update_check_in_progress", False)
         else self._t("Check for Updates")
     )
-    self.about_open_release_button.setText(self._t("Open Release Page"))
+    self.about_open_release_button.setText(self._t("View Update"))
     status_key, status_values = self._about_update_status_message
     self.about_update_status.setText(self._t(status_key, **status_values))
     self.about_commit_label.setText(
@@ -548,30 +561,68 @@ def set_about_update_status(self, key: str, **kwargs):
 
 
 def show_update_dialog(self, info):
-    dialog_parent = normalize_dialog_parent(self._dialog_parent())
-    dialog = UpdateDialog(info, self._t, dialog_parent)
-    dialog.exec()
+    window = self._dialog_parent()
+    dialog = UpdateDialog(info, self._t, normalize_dialog_parent(window))
+    accepted = dialog.exec()
+    target = dialog.downloaded_installer
+    dialog.deleteLater()
+    if not accepted or target is None:
+        return
+    installing = False
+    try:
+        library = getattr(window, "mangat_library", None)
+        if library and (library.changing_location or library.location_busy()):
+            QMessageBox.information(
+                window, self._t("Software Updates"), self._t("Finish active tasks before updating MangaT."),
+            )
+            return
+        installing = install_after_close(window, target, info)
+    except (OSError, subprocess.SubprocessError) as error:
+        QMessageBox.warning(
+            window, self._t("Software Updates"),
+            self._t("Could not start the MangaT installer. {error}", error=str(error)),
+        )
+    finally:
+        if not installing:
+            shutil.rmtree(target.parent, ignore_errors=True)
 
 
-class UpdateDialog:
+def report_update_result(self):
+    result = os.environ.pop("MANGAT_UPDATE_RESULT", "")
+    cleanup = os.environ.pop("MANGAT_UPDATE_CLEANUP", "")
+    if cleanup and sys.platform == "win32":
+        directory = Path(cleanup)
+        if directory.name.startswith("mangat-update-") and directory.parent.resolve() == Path(tempfile.gettempdir()).resolve():
+            try:
+                (directory / "MangaTUpdater.exe").unlink(missing_ok=True)
+                directory.rmdir()
+            except OSError:
+                pass
+    if result and result != "0":
+        message = self._t("MangaT could not install the update. Installer exit code: {code}.", code=result)
+        if result == "126" and sys.platform == "linux":
+            message = self._t("The update was cancelled in the Ubuntu authorization dialog.")
+        if result == "3010" and sys.platform == "win32":
+            message = self._t("Restart Windows to finish updating MangaT.")
+        QMessageBox.warning(self._dialog_parent(), self._t("Software Updates"), message)
+
+
+class UpdateDialog(Dialog):
     """Modal release summary shown when a newer version is available."""
 
-    def __new__(
-        cls,
-        info,
-        translate: Callable[..., str],
-        parent=None,
-    ):
-        from PyQt6.QtWidgets import QTextBrowser
-        from qfluentwidgets import Dialog
+    def __init__(self, info, translate: Callable[..., str], parent=None):
+        super().__init__("", "", parent)
+        self.translate = translate
+        self.info = info
+        self.downloaded_installer = None
+        self.download = None
+        self.setWindowTitle(translate("Update Available"))
+        self.titleLabel.hide()
+        self.contentLabel.hide()
+        self.setTitleBarVisible(False)
+        self.textLayout.setSpacing(8)
 
-        dialog = Dialog("", "", parent)
-        dialog.setWindowTitle(translate("Update Available"))
-        dialog.titleLabel.hide()
-        dialog.contentLabel.hide()
-        dialog.textLayout.setSpacing(8)
-
-        heading = SubtitleLabel(translate("New Version Available"), dialog)
+        heading = SubtitleLabel(translate("New Version Available"), self)
         heading.setWordWrap(True)
         summary = BodyLabel(
             translate(
@@ -579,14 +630,14 @@ class UpdateDialog:
                 current=info.current_version,
                 latest=info.latest_version,
             ),
-            dialog,
+            self,
         )
         summary.setWordWrap(True)
-        dialog.textLayout.addWidget(heading)
-        dialog.textLayout.addWidget(summary)
+        self.textLayout.addWidget(heading)
+        self.textLayout.addWidget(summary)
 
-        log_heading = StrongBodyLabel(translate("Update Log"), dialog)
-        dialog.textLayout.addWidget(log_heading)
+        log_heading = StrongBodyLabel(translate("Update Log"), self)
+        self.textLayout.addWidget(log_heading)
 
         markdown = info.release_notes or translate("No Release Notes")
         markdown_lines = markdown.splitlines()
@@ -595,7 +646,7 @@ class UpdateDialog:
             while markdown_lines and not markdown_lines[0].strip():
                 markdown_lines.pop(0)
 
-        notes = QTextBrowser(dialog)
+        notes = QTextBrowser(self)
         notes.setOpenExternalLinks(True)
         notes.document().setDefaultStyleSheet(
             "body { font-size: 14px; } "
@@ -606,17 +657,67 @@ class UpdateDialog:
         )
         notes.setMarkdown("\n".join(markdown_lines))
         notes.setMinimumHeight(240)
-        dialog.textLayout.addWidget(notes, 1)
+        self.textLayout.addWidget(notes, 1)
 
-        dialog.yesButton.hide()
-        dialog.cancelButton.setText(translate("Later"))
-        release_button = PushButton(translate("Open Release Page"), dialog.buttonGroup)
-        release_button.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(info.release_url))
-        )
-        dialog.buttonLayout.insertWidget(1, release_button, 1)
+        self.status = BodyLabel("", self)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        self.status.hide()
+        self.textLayout.addWidget(self.status)
+        self.progress = ProgressBar(self)
+        self.progress.setRange(0, 100)
+        self.progress.hide()
+        self.textLayout.addWidget(self.progress)
 
-        _apply_flexible_size(dialog, 640, 460)
-        dialog.setContentCopyable(True)
-        dialog._update_info = info
-        return dialog
+        self.yesButton.clicked.disconnect()
+        self.cancelButton.setText(translate("Later"))
+        if info.installer and installed_update_command():
+            self.yesButton.setText(translate("Update Now"))
+            self.yesButton.clicked.connect(self.start_download)
+            if sys.platform == "linux":
+                self.status.setText(translate("Ubuntu may ask for your password when installing the update."))
+                self.status.show()
+        else:
+            self.yesButton.setText(translate("Open Release Page"))
+            self.yesButton.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(info.release_url)))
+        _apply_flexible_size(self, 640, 460)
+
+    def start_download(self):
+        self.yesButton.setEnabled(False)
+        self.cancelButton.setText(self.translate("Cancel"))
+        self.progress.setValue(0)
+        self.progress.show()
+        self.status.setText(self.translate("Downloading update…"))
+        self.status.show()
+        self.download = InstallerDownload(self.info.installer, self)
+        self.download.progress.connect(self.progress.setValue)
+        self.download.finished.connect(self.download_finished)
+        self.download.start()
+
+    def download_finished(self):
+        download = self.download
+        self.download = None
+        download.deleteLater()
+        if download.cancelled.is_set():
+            if download.path:
+                shutil.rmtree(download.path.parent, ignore_errors=True)
+            super().reject()
+        elif download.path:
+            self.downloaded_installer = download.path
+            self.accept()
+        else:
+            self.progress.hide()
+            self.status.setText(self.translate(
+                "Could not download or verify the update. {error}", error=download.error,
+            ))
+            self.cancelButton.setText(self.translate("Later"))
+            self.yesButton.setText(self.translate("Retry Download"))
+            self.yesButton.setEnabled(True)
+
+    def reject(self):
+        if self.download is None:
+            super().reject()
+            return
+        self.download.cancelled.set()
+        self.cancelButton.setEnabled(False)
+        self.status.setText(self.translate("Cancelling download…"))

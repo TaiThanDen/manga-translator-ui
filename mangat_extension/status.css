@@ -113,7 +113,6 @@ button:disabled { cursor: default; opacity: .58; }
 }
 
 .brand { display: flex; align-items: center; gap: 10px; font-size: 22px; letter-spacing: -.03em; line-height: 1.1; }
-.brand .icon { width: 25px; height: 25px; }
 .connection {
   margin-inline-start: auto;
   display: inline-flex;

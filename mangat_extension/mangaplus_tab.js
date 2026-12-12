@@ -146,7 +146,7 @@ const MTMangaPlus = (() => {
       readerNotice: !total ? 'Chưa thấy chương có thể đọc trên web. Hãy mở chương trong MANGA Plus trước.' :
         !vertical ? 'Chọn chế độ cuộn dọc trong trình đọc MANGA Plus rồi mở lại tiện ích.' :
           !supported ? 'MANGA Plus chưa hiển thị ảnh trang truyện.' :
-            'MangaT sẽ cuộn và kiểm tra các khung để tìm đủ ảnh truyện. Giữ popup mở đến khi nhập xong.',
+            'MangaT sẽ cuộn và kiểm tra đủ các khung ảnh. Bạn có thể đóng popup khi tiện ích đã nhận lượt quét.',
       pages: [], mangaPlusReady: supported && total <= 100,
       overLimit: total > 100};
   }

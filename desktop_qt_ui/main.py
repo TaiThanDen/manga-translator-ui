@@ -189,7 +189,7 @@ def _set_windows_app_user_model_id():
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            'manga.translator.ui.1.0'
+            "com.mangat.MangaT"
         )
     except Exception:
         logging.exception("Failed to set Windows AppUserModelID")
@@ -430,6 +430,9 @@ def main():
         _apply_windows_window_class_icon(main_window, icon_relative_path)
     
 
+    background_import = os.environ.pop("MANGAT_BACKGROUND_IMPORT", "") == "1"
+    if background_import:
+        main_window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     main_window.show()
 
     # 避免在 Windows 初始 show 流程内同步处理事件。
@@ -508,8 +511,17 @@ def main():
 
     # 只调度一次：250ms 后的第二轮完整激活序列对已显示窗口毫无必要，
     # 且是启动阶段窗口闪烁的来源
-    QTimer.singleShot(0, finalize_window_activation)
-    QTimer.singleShot(0, main_window.show_first_run_setup)
+    if not background_import:
+        QTimer.singleShot(0, finalize_window_activation)
+    if not background_import or app.applicationState() == Qt.ApplicationState.ApplicationActive:
+        QTimer.singleShot(0, main_window.show_first_run_setup)
+    else:
+        def show_setup_when_active(state):
+            if state == Qt.ApplicationState.ApplicationActive:
+                app.applicationStateChanged.disconnect(show_setup_when_active)
+                QTimer.singleShot(0, main_window.show_first_run_setup)
+
+        app.applicationStateChanged.connect(show_setup_when_active)
 
     # 4. 启动事件循环
     ret = app.exec()

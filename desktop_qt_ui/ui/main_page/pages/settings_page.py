@@ -268,6 +268,7 @@ class SettingsPage(QWidget):
             button.setAccessibleName(t(title))
             button.setToolTip(t(title))
         self._refresh_section_text()
+        self.view.library_location.refresh_texts()
         if self.description is None:
             self.show_description()
 
@@ -357,7 +358,7 @@ def create_settings_page(self) -> SettingsPage:
         page.add_section(tab["title"], scroll)
         if index == 0:
             library_scroll, library_rows = _create_settings_tab_page()
-            self.library_location = LibraryLocationCard(library_rows)
+            self.library_location = LibraryLocationCard(library_rows, self._t)
             library_rows.layout().insertWidget(0, self.library_location)
             page.add_section("Library", library_scroll)
     page.refresh_texts()

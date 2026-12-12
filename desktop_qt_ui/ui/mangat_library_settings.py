@@ -1,5 +1,6 @@
 """MangaT's library location controls in desktop Settings."""
 
+import logging
 import sqlite3
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
@@ -7,12 +8,14 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, IndeterminateProgressBar, PushButton, StrongBodyLabel
 
-from desktop_qt_ui.mangat_library_location import move_library, open_existing_library
-from desktop_qt_ui.mangat_store import library_root
+from desktop_qt_ui.mangat_library_location import LibraryLocationError, move_library, open_existing_library
+from desktop_qt_ui.mangat_store import LibraryBusy, LibraryUnavailable, library_root
 
 
-TITLE = "Vị trí lưu thư viện"
-BUSY = "Hãy đợi tác vụ dịch, tải hoặc xử lý thư viện hoàn tất rồi thử lại."
+TITLE = "Library storage location"
+BUSY = "Wait for translation, downloads, or library tasks to finish, then try again."
+UNAVAILABLE = "Cannot access the MangaT library. Check the drive and write permissions."
+logger = logging.getLogger(__name__)
 
 
 class CopyProgress(QDialog):
@@ -22,17 +25,16 @@ class CopyProgress(QDialog):
 
 
 class LibraryLocationCard(CardWidget):
-    def __init__(self, parent):
+    def __init__(self, parent, translate):
         super().__init__(parent)
+        self._t = translate
         self.library = None
         layout = QVBoxLayout(self)
-        layout.addWidget(StrongBodyLabel(TITLE, self))
-        hint = BodyLabel(
-            "Lưu truyện, ảnh và dữ liệu đọc của trình đọc và tiện ích trình duyệt. "
-            "Bản dịch tệp thông thường vẫn dùng mục Thư mục đầu ra.", self
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        self.title = StrongBodyLabel(self)
+        layout.addWidget(self.title)
+        self.hint = BodyLabel(self)
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
         self.path = CaptionLabel(self)
         self.path.setTextFormat(Qt.TextFormat.PlainText)
         self.path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -43,9 +45,9 @@ class LibraryLocationCard(CardWidget):
         self.feedback.setWordWrap(True)
         layout.addWidget(self.feedback)
         actions = QHBoxLayout()
-        self.open_button = PushButton("Mở thư mục", self)
-        self.move_button = PushButton("Chuyển thư viện…", self)
-        self.restore_button = PushButton("Mở thư viện có sẵn…", self)
+        self.open_button = PushButton(self)
+        self.move_button = PushButton(self)
+        self.restore_button = PushButton(self)
         self.open_button.clicked.connect(self.open_folder)
         self.move_button.clicked.connect(self.choose_destination)
         self.restore_button.clicked.connect(lambda: self.choose_destination(existing=True))
@@ -55,27 +57,40 @@ class LibraryLocationCard(CardWidget):
         layout.addLayout(actions)
         self.refresh()
 
+    def refresh_texts(self):
+        self.title.setText(self._t(TITLE))
+        self.hint.setText(self._t(
+            "Stores manga, images, and reading data for the reader and browser extension. "
+            "Regular file translations use the Output Directory setting."
+        ))
+        self.open_button.setText(self._t("Open library folder"))
+        self.move_button.setText(self._t("Move library…"))
+        self.restore_button.setText(self._t("Open existing library…"))
+        self.show_feedback(self.feedback_key, **self.feedback_values)
+
     def attach_library(self, library):
         self.library = library
         library.availability_changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self, *_):
-        error = self.library.location_error if self.library else ""
+        error = UNAVAILABLE if self.library and self.library.location_error else ""
         try:
             root = library_root(require_available=False)
-        except OSError as exc:
+        except OSError:
             root = None
-            error = str(exc)
+            error = "Could not read the saved library location."
         self.path.setText(str(root) if root else "")
         self.open_button.setEnabled(bool(root and root.is_dir() and not error))
         self.move_button.setEnabled(bool(self.library and not error))
         self.restore_button.setEnabled(self.library is not None)
         self.show_feedback(error)
 
-    def show_feedback(self, message):
-        self.feedback.setText(message)
-        self.feedback.setVisible(bool(message))
+    def show_feedback(self, key, **values):
+        self.feedback_key = key
+        self.feedback_values = values
+        self.feedback.setText(self._t(key, **values) if key else "")
+        self.feedback.setVisible(bool(key))
 
     def open_folder(self):
         try:
@@ -83,7 +98,7 @@ class LibraryLocationCard(CardWidget):
             if not root.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(root))):
                 raise OSError()
         except OSError:
-            self.show_feedback("Không mở được thư mục. Kiểm tra ổ đĩa và quyền truy cập.")
+            self.show_feedback("Could not open the folder. Check the drive and access permissions.")
 
     def choose_destination(self, *, existing=False):
         if self.library.location_busy():
@@ -93,13 +108,14 @@ class LibraryLocationCard(CardWidget):
             current = library_root(require_available=False)
         except OSError:
             current = None
-        label = "Chọn thư mục thư viện có sẵn" if existing else "Chọn thư mục trống để chuyển thư viện"
+        label = (self._t("Choose an existing library folder") if existing else
+                 self._t("Choose an empty folder for the library"))
         destination = QFileDialog.getExistingDirectory(self, label, str(current) if current and current.is_dir() else "")
         if not destination:
             return
-        question = ("Dùng thư viện đã lưu trong thư mục này?" if existing else
-                    "Sao chép toàn bộ thư viện vào thư mục này? Bản cũ sẽ được giữ lại.")
-        if QMessageBox.question(self, TITLE, question) != QMessageBox.StandardButton.Yes:
+        question = (self._t("Use the library saved in this folder?") if existing else
+                    self._t("Copy the entire library to this folder? The original will be kept."))
+        if QMessageBox.question(self, self._t(TITLE), question) != QMessageBox.StandardButton.Yes:
             return
         # The folder picker and confirmation run their own event loops. A job may have started.
         if self.library.location_busy():
@@ -110,11 +126,11 @@ class LibraryLocationCard(CardWidget):
     def change_location(self, destination, *, existing):
         self.library.changing_location = True
         dialog = CopyProgress(self)
-        dialog.setWindowTitle(TITLE)
+        dialog.setWindowTitle(self._t(TITLE))
         dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(BodyLabel("Đang kiểm tra thư viện…" if existing else
-                                   "Đang sao chép và kiểm tra thư viện…", dialog))
+        layout.addWidget(BodyLabel(self._t("Checking the library…") if existing else
+                                   self._t("Copying and verifying the library…"), dialog))
         layout.addWidget(IndeterminateProgressBar(dialog))
         timer = QTimer(dialog)
         try:
@@ -133,16 +149,24 @@ class LibraryLocationCard(CardWidget):
             dialog.exec()
             changed = future.result()
             self.library.reload_location(reopen=not existing)
-        except (OSError, ValueError, sqlite3.Error) as error:
-            self.show_feedback(f"Không thể đổi vị trí thư viện. {error}")
+        except LibraryLocationError as error:
+            self.show_feedback(error.key, **error.values)
+        except LibraryBusy:
+            self.show_feedback(BUSY)
+        except LibraryUnavailable:
+            self.show_feedback(UNAVAILABLE)
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("Could not change the library location")
+            self.show_feedback("Could not change the library location. Check the selected folder and permissions.")
         else:
             self.refresh()
             if changed is False:
-                self.show_feedback("Thư mục này đang được dùng.")
+                self.show_feedback("This folder is already in use.")
                 return
-            self.show_feedback(self.library.location_error or (
-                "Đã mở thư viện đã chọn." if existing else "Đã chuyển thư viện. Bản cũ vẫn còn ở thư mục trước đó."
-            ))
+            if not self.library.location_error:
+                self.show_feedback(
+                    "Opened the selected library." if existing else "Library moved. The original remains in its previous folder."
+                )
         finally:
             timer.stop()
             self.library.changing_location = False

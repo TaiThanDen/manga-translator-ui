@@ -95,6 +95,34 @@ def identifier(value):
     return value
 
 
+def canonical_work(db, work):
+    row = db.execute("SELECT work FROM browser_work_redirects WHERE alias=?", (work,)).fetchone()
+    return row[0] if row else work
+
+
+def link_work(db, destination, source):
+    """Move library ownership inside the caller's write transaction."""
+    destination, source = canonical_work(db, destination), canonical_work(db, source)
+    if destination == source:
+        return destination
+    rows = {row["id"]: row["cover"] for row in db.execute(
+        "SELECT id,cover FROM works WHERE id IN (?,?)", (destination, source))}
+    if len(rows) != 2:
+        raise ValueError("work not found")
+
+    for table in ("chapters", "memory"):
+        db.execute(f"UPDATE {table} SET work=? WHERE work=?", (destination, source))
+    for table in ("reading_history", "reader_lettering_samples", "context_overrides", "work_catalog"):
+        # Keep the original source preference when the destination already has its own.
+        db.execute(f"UPDATE OR IGNORE {table} SET work=? WHERE work=?", (destination, source))
+    if rows[source] and (not rows[destination] or not Path(rows[destination]).is_file()):
+        db.execute("UPDATE works SET cover=? WHERE id=?", (rows[source], destination))
+    db.execute("UPDATE browser_work_redirects SET work=? WHERE work=?", (destination, source))
+    db.execute("INSERT INTO browser_work_redirects(alias,work) VALUES(?,?)", (source, destination))
+    db.execute("UPDATE works SET updated=CURRENT_TIMESTAMP WHERE id=?", (destination,))
+    return destination
+
+
 @contextmanager
 def database():
     selected = selected_library()
@@ -121,6 +149,10 @@ def database():
             CREATE TABLE IF NOT EXISTS works (
                 id TEXT PRIMARY KEY, title TEXT, cover TEXT, original_lang TEXT,
                 description TEXT, updated TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS browser_work_redirects (
+                alias TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+                work TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS work_catalog (
                 work TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
@@ -455,7 +487,7 @@ class MangaDex:
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 volume=excluded.volume, number=excluded.number, title=excluded.title,
                 language=excluded.language, groups_text=excluded.groups_text
-        """, (identifier(data["id"]), work, attrs.get("volume"), attrs.get("chapter"),
+        """, (identifier(data["id"]), canonical_work(db, work), attrs.get("volume"), attrs.get("chapter"),
               attrs.get("title"), attrs.get("translatedLanguage"), ", ".join(groups)))
 
     def catalog(self, work):
@@ -516,7 +548,7 @@ class MangaDex:
                 progress(index, total)
         with database() as db:
             db.execute("UPDATE chapters SET pages=? WHERE id=?", (json.dumps(paths), item))
-        return work
+            return canonical_work(db, work)
 
     def process(self, job, progress=None):
         if job["kind"] == "browser":
@@ -532,7 +564,8 @@ class MangaDex:
         self.work(job["item"], json.loads(job["metadata"]))
         if job["kind"] in ("title", "catalog"):
             self.catalog(job["item"])
-        return job["item"]
+        with database() as db:
+            return canonical_work(db, job["item"])
 
     def pair(self, source, reference):
         source, reference = identifier(source), identifier(reference)

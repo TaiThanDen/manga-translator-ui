@@ -17,7 +17,7 @@ from services import (
     get_state_manager,
 )
 from services.file_list_data_service import FileCatalogSnapshot, FileListDataService
-from theme_registry import THEME_OPTIONS
+from theme_registry import THEME_OPTIONS, save_companion_language
 from ui.frameless_resize import FramelessResizeMixin
 from ui.main_page.view import MainView
 from ui.qt_localization import VietnameseQtTranslator
@@ -718,7 +718,11 @@ class MainWindow(FramelessResizeMixin, FluentWindow):
             self.logger.info(f"Language switched to: {locale_code}")
 
     def _apply_qt_translator(self, locale_code: str):
-        """加载 Qt 内建控件翻译（如 QColorDialog），使其跟随应用语言。"""
+        """Apply the interface locale to Qt controls and publish it to the companion."""
+        try:
+            save_companion_language(locale_code)
+        except OSError:
+            self.logger.warning("Could not share the interface language with the companion.", exc_info=True)
         app = QApplication.instance()
         if app is None:
             return

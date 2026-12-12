@@ -44,6 +44,7 @@ def read_catalog(db, target):
             SELECT w.id,w.title,w.cover,w.original_lang,w.description,m.status,m.tags,t.total
             FROM works w LEFT JOIN work_catalog m ON w.id=m.work
             LEFT JOIN mangadex_chapter_totals t ON w.id=t.work
+            WHERE NOT EXISTS (SELECT 1 FROM browser_work_redirects r WHERE r.alias=w.id)
             ORDER BY w.updated DESC, w.title, w.id
         """)
     }

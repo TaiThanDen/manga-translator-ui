@@ -61,6 +61,7 @@ $RECYCLE.BIN/
 # Tests
 /test/**
 !/test/*.py
+!/test/test_mangat_archive.cjs
 /tests/
 
 # Python eggs

@@ -2,6 +2,8 @@
 
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import lru_cache
+from threading import Lock
 import getpass
 from itertools import groupby
 import json
@@ -16,6 +18,8 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 import requests
+
+from .mangat_embedding_install import DATABASE_NAME, database_ready, embedding_directory, managed_model, model_ready
 
 logger = logging.getLogger(__name__)
 QWEN_MODEL = 'Qwen/Qwen3-Embedding-0.6B'
@@ -117,8 +121,35 @@ class EmbeddingConnection:
 
 
 def research_path():
-    fallback = Path('/run/media') / getpass.getuser() / 'MANGAT/canonical_rag_v2_vec.sqlite3'
-    return Path(os.environ.get('MANGAT_RAG_DB') or fallback)
+    fallback = Path('/run/media') / getpass.getuser() / 'MANGAT' / DATABASE_NAME
+    explicit = os.environ.get('MANGAT_RAG_DB')
+    installed = embedding_directory() / DATABASE_NAME
+    if explicit and (not installed.is_file() or database_ready(Path(explicit).expanduser())):
+        return Path(explicit).expanduser()
+    return installed if installed.is_file() else fallback
+
+
+_local_model_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def _load_local_model(path):
+    from transformers import AutoModel, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, padding_side='left')
+    model = AutoModel.from_pretrained(path, local_files_only=True, use_safetensors=True).eval()
+    return tokenizer, model
+
+
+def _embed_local(queries):
+    import torch
+
+    with _local_model_lock:
+        tokenizer, model = _load_local_model(managed_model())
+        inputs = tokenizer(queries, padding=True, truncation=True, max_length=2048, return_tensors='pt')
+        with torch.inference_mode():
+            hidden = model(**inputs).last_hidden_state[:, -1].float().cpu().numpy()
+    return _normalize_vectors(hidden, len(queries))
 
 
 def _queries(texts):
@@ -210,7 +241,8 @@ def style_examples(work, texts):
     path = research_path()
     connection = EmbeddingConnection.from_env(os.environ)
     queries = _queries(texts)
-    if not (connection.is_configured() and queries and path.is_file()):
+    remote = connection.is_configured()
+    if not (queries and path.is_file() and (remote or model_ready())):
         return []
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
@@ -218,10 +250,11 @@ def style_examples(work, texts):
             db.execute('SELECT vectors FROM vec_turns_vector_chunks00 LIMIT 0')
             db.execute('SELECT m.vec_rowid, t.text FROM vec_turn_map m JOIN dialogue_turns t ON t.turn_id=m.turn_id LIMIT 0')
             db.execute('SELECT chunk_id, chunk_offset FROM vec_turns_rowids LIMIT 0')
-            examples = _rank_examples(db, work, connection.embed(queries))
+            vectors = connection.embed(queries) if remote else _embed_local(queries)
+            examples = _rank_examples(db, work, vectors)
         logger.info('[MangaT RAG] Retrieved %d style examples for %d query turns', len(examples), len(queries))
         return examples
-    except (OSError, sqlite3.Error, ValueError, KeyError, IndexError, TypeError, OverflowError) as error:
+    except (OSError, sqlite3.Error, ValueError, KeyError, IndexError, TypeError, OverflowError, ImportError, RuntimeError) as error:
         # Log the class only. API failures can contain account or request data.
         logger.warning('[MangaT RAG] Style retrieval unavailable (%s); using existing context', type(error).__name__)
         return []

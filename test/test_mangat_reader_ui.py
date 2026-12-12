@@ -471,6 +471,24 @@ class ReaderUITests(unittest.TestCase):
         with mangat_store.database() as db:
             self.assertEqual(db.execute("SELECT state FROM inbox WHERE item=?", (item,)).fetchone()[0], "done")
 
+    def test_background_browser_import_keeps_desktop_focus_unchanged(self):
+        reader = self.reader
+        with mangat_store.database() as db:
+            db.execute(
+                "INSERT INTO inbox(kind,item,role,metadata) VALUES ('browser','2','translate',?)",
+                ('{"background":true}',),
+            )
+        future = Future()
+        with patch.object(reader.executor, "submit", return_value=future), \
+                patch.object(reader.window, "activateWindow") as activate, \
+                patch.object(reader.window, "raise_") as raise_window:
+            reader.poll_jobs()
+            future.set_result("work")
+            reader.poll_jobs()
+        activate.assert_not_called()
+        raise_window.assert_not_called()
+        self.assertEqual(reader.chapter_id, "2")
+
     def test_import_card_animates_from_queue_progress_and_reveals_saved_work(self):
         reader = self.reader
         reader.tabs.setCurrentIndex(0)
@@ -703,6 +721,43 @@ class ReaderUITests(unittest.TestCase):
         QTest.mouseClick(reader.tabs.pivot.widget("0"), Qt.MouseButton.LeftButton)
         self.assertEqual(reader.tabs.currentIndex(), 0)
         self.assertIs(reader.catalog_pages.currentWidget(), reader.catalog)
+
+    def test_merge_uses_title_suggestion_and_reader_can_advance_across_sources(self):
+        reader = self.reader
+        remote = "44444444-4444-4444-4444-444444444444"
+        browser = "local-work-tab-catalog"
+        local = "local-tab-115"
+        cover = reader.pages[0]
+        paths = json.dumps(reader.pages)
+        with mangat_store.database() as db:
+            db.execute("INSERT INTO works(id,title) VALUES(?,'Some Manga - The Story')", (remote,))
+            db.execute("INSERT INTO works(id,title,description,cover) VALUES(?,?,?,?)",
+                       (browser, "Some Manga The Story", "https://reader.example/title/some-manga", cover))
+            db.executemany("INSERT INTO chapters(id,work,number,language,groups_text,pages) VALUES(?,?,?,?,?,?)",
+                           [("chapter-114", remote, "114", "en", "", paths),
+                            (local, browser, "115", "", "", paths)])
+        self.assertTrue(reader.open_chapter("chapter-114"))
+        reader.tabs.setCurrentIndex(0)
+        reader.show_work(browser)
+        selected = []
+
+        def select_match():
+            dialog = QApplication.activeModalWidget()
+            item = dialog.matches.item(0)
+            selected.append(item.text())
+            dialog.matches.setCurrentItem(item)
+            dialog.accept()
+
+        QTimer.singleShot(0, select_match)
+        with patch.object(reader, "location_busy", return_value=False):
+            reader.work_page.merge.click()
+        self.assertIn("Tên trùng khớp", selected[0])
+        self.assertEqual(reader.work_id, remote)
+        self.assertEqual(reader.work_page.sources.count(), 2)
+        self.assertEqual(reader.work_page.art_path, cover)
+        self.assertEqual([row["id"] for row in reader.chapter_options], ["chapter-114", local])
+        self.assertTrue(reader.open_chapter(local))
+        self.assertEqual([row["id"] for row in reader.chapter_options], ["chapter-114", local])
 
     def test_work_detail_retains_completed_progress_and_downloads_without_opening(self):
         reader = self.reader

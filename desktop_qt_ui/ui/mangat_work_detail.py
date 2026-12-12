@@ -1,15 +1,19 @@
 """Series details and chapter navigation for the desktop library."""
 
+from urllib.parse import urlsplit
+
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImageReader, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMenu, QPushButton,
+    QApplication, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QPushButton,
     QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import FlowLayout, FluentIcon, isDarkTheme
 from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
 
 from desktop_qt_ui.ui.mangat_catalog_view import STATUS_COLORS, tag_name, words
+from desktop_qt_ui.mangat_catalog import search_text
 from desktop_qt_ui.ui.mangat_i18n import tr
 from desktop_qt_ui.ui.mangat_reader_controls import (
     DARK_READER_BACKGROUND, DARK_READER_BORDER, DARK_READER_INK, DARK_READER_MUTED,
@@ -242,6 +246,55 @@ class ChapterRowPainter(QStyledItemDelegate):
         painter.restore()
 
 
+class MergeWorkDialog(QDialog):
+    def __init__(self, title, choices, parent):
+        super().__init__(parent)
+        self.setWindowTitle(text("merge"))
+        self.resize(630, 410)
+        layout = QVBoxLayout(self)
+        heading = plain(text("merge_with", title=title))
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        query = QLineEdit()
+        query.setPlaceholderText(text("merge_search"))
+        query.setAccessibleName(text("merge_search"))
+        layout.addWidget(query)
+        self.matches = QListWidget()
+        self.matches.setAccessibleName(text("merge_results"))
+        layout.addWidget(self.matches, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        accept = buttons.addButton(text("merge"), QDialogButtonBox.ButtonRole.AcceptRole)
+        accept.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.matches.currentItemChanged.connect(lambda item, _: accept.setEnabled(item is not None))
+        layout.addWidget(buttons)
+
+        def filter_choices(value):
+            self.matches.clear()
+            terms = search_text(value).split()
+            for work, name, url, match, _ in choices:
+                searchable = search_text(f"{name} {url}")
+                if not all(term in searchable for term in terms):
+                    continue
+                label = f"{name} · {text('merge_suggested')}" if match else name
+                if url:
+                    address = urlsplit(url)
+                    label += f"\n{address.netloc}{address.path}"
+                item = QListWidgetItem(label)
+                item.setData(ROLE, work)
+                item.setToolTip(url or name)
+                self.matches.addItem(item)
+
+        filter_choices("")
+        query.textChanged.connect(filter_choices)
+        query.setFocus()
+
+    def selected_work(self):
+        item = self.matches.currentItem()
+        return item.data(ROLE) if item else None
+
+
 class WorkDetail(QScrollArea):
     tag_selected = pyqtSignal(str)
 
@@ -263,6 +316,8 @@ class WorkDetail(QScrollArea):
         self.back = command(words("back"), "workBack", FluentIcon.LEFT_ARROW)
         nav.addWidget(self.back)
         nav.addStretch()
+        self.merge = command(text("merge"))
+        nav.addWidget(self.merge)
         panel.addLayout(nav)
         self.hero = QFrame()
         self.hero.setObjectName("workHero")
@@ -349,6 +404,10 @@ class WorkDetail(QScrollArea):
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(12)
         self.source_box, source = self.section("source")
+        self.sources = ComboBox()
+        self.sources.setAccessibleName(text("sources"))
+        self.sources.currentIndexChanged.connect(self.pick_source)
+        source.addWidget(self.sources)
         self.source_url = QLineEdit()
         self.source_url.setObjectName("workSource")
         self.source_url.setReadOnly(True)
@@ -506,6 +565,18 @@ class WorkDetail(QScrollArea):
         if source:
             QApplication.clipboard().setText(source)
             copy_confirmation(self.copy_source)
+
+    def set_sources(self, urls):
+        self.sources.clear()
+        for url in urls:
+            self.sources.addItem(urlsplit(url).hostname or url, userData=url)
+        self.sources.setVisible(len(urls) > 1)
+        self.pick_source()
+        self.source_box.setVisible(bool(urls))
+
+    def pick_source(self, *_):
+        self.source_url.setText(self.sources.currentData() or "")
+        self.source_url.setCursorPosition(0)
 
     def expand_description(self, expanded):
         self.description.setText(self.full_description if expanded else self.preview)

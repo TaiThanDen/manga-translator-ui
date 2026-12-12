@@ -2,6 +2,7 @@
 
 import base64
 import errno
+import filecmp
 import hashlib
 import json
 import re
@@ -9,13 +10,20 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
-import mangat_store as store
+if __package__:
+    from . import mangat_store as store
+else:
+    import mangat_store as store
 
 MAX_PAGES = 100
 MAX_PAGE_BYTES = 24 * 1024 * 1024
 MAX_CAPTURE_BYTES = 300 * 1024 * 1024
 MAX_CHUNK_BYTES = 36 * 1024
 PAGE_PATH = re.compile(r"/data(?:-saver)?/([a-f0-9]{32,128})/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|gif)", re.I)
+COMIX_PATH = re.compile(
+    r"/title/([a-z0-9]+)(?:-[a-z0-9-]+)?(?:/(\d+)(?:-chapter-[a-z0-9.,-]+)?)?/?",
+    re.I,
+)
 IMAGE_SUFFIXES = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
 
 
@@ -29,10 +37,94 @@ def rendered_source(request, key="source"):
     if not value or re.search(r"[\x00-\x20\x7f\\]", value):
         raise ValueError("Địa chỉ trang đọc không hợp lệ.")
     parts = urlsplit(value)
+    gunner_page = (
+        key == "source" and parts.scheme == "https" and parts.netloc == "www.gunnerkrigg.com"
+        and parts.path == "/" and re.fullmatch(r"p=[1-9]\d{0,5}", parts.query)
+    )
+    rice_boy_page = (
+        key == "source" and parts.scheme == "https" and parts.netloc == "rice-boy.com"
+        and parts.path == "/rb/index.php" and re.fullmatch(r"c=[0-9]{3}", parts.query)
+    )
     if (parts.scheme not in ("https", "http") or not parts.hostname or
-            parts.username is not None or parts.password is not None or parts.query or parts.fragment):
+            parts.username is not None or parts.password is not None or (parts.query and not (gunner_page or rice_boy_page)) or parts.fragment):
         raise ValueError("Địa chỉ trang đọc không hợp lệ.")
     return parts.geturl()
+
+
+def comix_series(source):
+    try:
+        url = urlsplit(source or "")
+    except ValueError:
+        return None
+    if url.scheme != "https" or url.netloc not in ("comix.li", "comix.to"):
+        return None
+    match = COMIX_PATH.fullmatch(url.path)
+    if not match:
+        return None
+    return match[1].lower(), f"{url.scheme}://{url.netloc}/title/{url.path.split('/')[2]}"
+
+
+def group_comix_works(db, work, series_id):
+    # Keep aliases so selections by the old work ID remain valid. Chapter IDs
+    # and file paths stay intact, including existing reads and translations.
+    rows = db.execute("""
+        SELECT id, description FROM works
+        WHERE id LIKE 'local-work-tab-%' AND id<>?
+          AND (description LIKE 'https://comix.li/title/%' OR description LIKE 'https://comix.to/title/%')
+          AND NOT EXISTS (SELECT 1 FROM browser_work_redirects r WHERE r.alias=works.id)
+        ORDER BY updated DESC, id
+    """, (work,)).fetchall()
+    for row in rows:
+        source = comix_series(row["description"])
+        if not source or source[0] != series_id:
+            continue
+        store.link_work(db, work, row["id"])
+
+
+def linked_comix_destination(db, current, series_id):
+    if store.canonical_work(db, current) != current:
+        return store.canonical_work(db, current)
+    rows = db.execute("""
+        SELECT r.work, w.description FROM browser_work_redirects r
+        JOIN works w ON w.id=r.alias
+        WHERE w.description LIKE 'https://comix.li/title/%' OR w.description LIKE 'https://comix.to/title/%'
+    """)
+    destinations = {row["work"] for row in rows if (url := comix_series(row["description"])) and url[0] == series_id}
+    if len(destinations) == 1:
+        return store.link_work(db, destinations.pop(), current)
+    return current
+
+
+def linked_rendered_destination(db, work, source, title, number, pages):
+    """Require matching page bytes from a numbered release before linking across hosts."""
+    current = store.canonical_work(db, work)
+    if current != work or not title or not number or len(pages) < 3:
+        return current
+    source_host = urlsplit(source).hostname
+    rows = db.execute("""
+        SELECT w.id, w.description, c.pages
+        FROM works w JOIN chapters c ON c.work=w.id
+        WHERE w.id LIKE 'local-work-tab-%' AND w.id<>? AND w.title=? COLLATE NOCASE AND c.number=?
+        LIMIT 17
+    """, (work, title, number)).fetchall()
+    if len(rows) > 16:
+        return current
+    destinations = set()
+    for row in rows:
+        try:
+            other = urlsplit(row["description"] or "")
+            if other.scheme not in ("https", "http") or not other.hostname or other.hostname == source_host:
+                continue
+            existing = store.available_pages(row["pages"])
+            if len(existing) == len(pages) and all(
+                filecmp.cmp(old, new, shallow=False) for old, new in zip(existing, pages)
+            ):
+                destinations.add(row["id"])
+        except (OSError, ValueError, TypeError):
+            continue
+    if len(destinations) == 1:
+        return store.link_work(db, destinations.pop(), work)
+    return current
 
 
 def cache_cover(encoded, work):
@@ -78,7 +170,8 @@ def receive(request, read, reply):
             chapter_site, series_site = urlsplit(source_url), urlsplit(series_url)
             if (chapter_site.scheme, chapter_site.netloc.lower()) != (series_site.scheme, series_site.netloc.lower()):
                 raise ValueError("Danh sách chương phải nằm trên cùng website với chương.")
-            edition_key += "\nseries:" + series_url
+            if not comix_series(source_url):
+                edition_key += "\nseries:" + series_url
     elif mode == "mangadex":
         edition_key = store.identifier(request.get("id"))
         source_url = f"https://mangadex.org/chapter/{edition_key}"
@@ -167,7 +260,12 @@ def receive(request, read, reply):
 
 
 def register_capture(request, edition_key, source_url, identity, pages, numbers, series_url="", *, cover_data=None):
-    work_key = "series:" + series_url if series_url else edition_key
+    comix = comix_series(source_url) if request.get("mode") == "rendered" else None
+    if comix:
+        comix_id, series_url = comix
+        work_key = "comix:" + comix_id
+    else:
+        work_key = "series:" + series_url if series_url else edition_key
     edition = hashlib.sha256(work_key.encode()).hexdigest()[:20]
     work = "local-work-tab-" + edition
     chapter = "local-tab-" + identity[:24]
@@ -187,17 +285,35 @@ def register_capture(request, edition_key, source_url, identity, pages, numbers,
         db.execute(
             "INSERT INTO works(id,title,cover,original_lang,description) VALUES(?,?,?,NULL,?) "
             "ON CONFLICT(id) DO UPDATE SET title=coalesce(?,works.title), "
-            "cover=coalesce(excluded.cover,works.cover), updated=CURRENT_TIMESTAMP",
-            (work, name or urlsplit(source_url).hostname, cover, series_url or source_url, name or None),
+            "cover=coalesce(excluded.cover,works.cover), "
+            "description=coalesce(?,works.description), updated=CURRENT_TIMESTAMP",
+            (work, name or urlsplit(source_url).hostname, cover, series_url or source_url, name or None,
+             series_url if comix else None),
         )
+        if comix:
+            destination = linked_comix_destination(db, work, comix_id)
+        elif series_url:
+            destination = linked_rendered_destination(db, work, source_url, name, number, pages)
+        else:
+            destination = store.canonical_work(db, work)
+        if destination != work and cover:
+            current = db.execute("SELECT cover FROM works WHERE id=?", (destination,)).fetchone()[0]
+            if not current or not Path(current).is_file():
+                db.execute("UPDATE works SET cover=? WHERE id=?", (cover, destination))
+        work = destination
+        if comix:
+            group_comix_works(db, work, comix_id)
         db.execute(
             "INSERT OR IGNORE INTO chapters(id,work,number,title,language,groups_text,pages) "
             "VALUES(?,?,?,?,?,?,?)",
             (chapter, work, number, title, language, field(request, "group", 300), json.dumps(pages)),
         )
-        conflict = "DO NOTHING" if request.get("batchCapture") is True else "DO UPDATE SET state='pending', error=''"
+        batch = request.get("batchCapture") is True
+        role = "download" if batch else "translate"
+        metadata = '{"background":true}' if request.get("backgroundCapture") is True else None
+        conflict = "DO NOTHING" if batch else "DO UPDATE SET state='pending', error='', metadata=excluded.metadata"
         db.execute(
-            "INSERT INTO inbox(kind,item,role,metadata) VALUES('browser',?,'translate',NULL) "
-            "ON CONFLICT(kind,item,role) " + conflict, (chapter,)
+            "INSERT INTO inbox(kind,item,role,metadata) VALUES('browser',?,?,?) "
+            "ON CONFLICT(kind,item,role) " + conflict, (chapter, role, metadata)
         )
     return {"ok": True, "pages": len(pages)}

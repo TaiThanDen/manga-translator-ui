@@ -361,6 +361,18 @@ def test_reader_moves_a_layer_to_available_space_inside_the_balloon():
     assert rendering._reader_ink_position(safe, ink, 4, 6) == (20, 6)
 
 
+def test_narrow_latin_subject_joins_aligned_horizontal_dialogue():
+    from manga_translator.reader_text import group_dialogue_lines
+
+    rows = [Quadrilateral(quad(x, y, w, h), text, .98) for x, y, w, h, text in [
+        (223, 590, 14, 18, "I"), (181, 608, 98, 20, "GUARANTEE"),
+        (213, 627, 33, 22, "ITS"), (180, 649, 99, 18, "DURABILITY."),
+    ]]
+    balloons = ReaderBalloons(np.ones((700, 300), np.uint8))
+    assert rows[0].direction == "v"
+    assert list(group_dialogue_lines(rows, balloons)) == [[0, 1, 2, 3]]
+
+
 def test_propose_missed_horizontal_row_even_with_no_prior_ocr_box():
     mask = np.zeros((115, 180), np.uint8)
     mask[7:105, 12:167] = 255

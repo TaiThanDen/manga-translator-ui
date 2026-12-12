@@ -106,7 +106,7 @@ class LibraryLocationTests(unittest.TestCase):
         with store.companion_gate(), self.assertRaises(store.LibraryBusy):
             location.move_library(self.target)
         (self.target / "existing.txt").write_text("do not alter")
-        with self.assertRaisesRegex(ValueError, "thư mục trống"):
+        with self.assertRaisesRegex(ValueError, "empty folder"):
             location.move_library(self.target)
         self.assertEqual((self.target / "existing.txt").read_text(), "do not alter")
         self.assertIsNone(store.selected_library())
