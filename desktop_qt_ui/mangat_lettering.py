@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from desktop_qt_ui.mangat_store import database
 from manga_translator.config import Config
 from manga_translator.reader_text import (
-    READER_LETTERING_STYLES, ReaderBalloons, flat_dialogue_cleanup, proposed_ocr_lines,
+    READER_LETTERING_STYLES, ReaderBalloons, dark_dialogue_room, flat_dialogue_cleanup, proposed_ocr_lines,
     reader_lettering_sample, set_reader_lettering_style,
 )
 from manga_translator.rendering import _fit_reader_lettering, _paste_premultiplied_rgba, render
@@ -100,23 +100,32 @@ def _rgb(path):
         return np.array(ImageOps.exif_transpose(image).convert("RGB"))
 
 
-def load_lettering_page(source_path, translated_path, language):
+def lettering_metadata_path(source_path, translated_path):
     translated_path = Path(translated_path)
-    metadata_path = translated_path.with_suffix(".lettering.json")
-    legacy = not metadata_path.is_file()
-    if legacy:
-        metadata_path = find_json_path(source_path)
+    sidecar = translated_path.with_suffix(".lettering.json")
+    return sidecar if sidecar.is_file() else find_json_path(source_path)
+
+
+def load_lettering_metadata(source_path, translated_path):
+    translated_path = Path(translated_path)
+    metadata_path = lettering_metadata_path(source_path, translated_path)
     if not metadata_path:
         raise ValueError("Trang này thiếu dữ liệu dàn chữ để sửa riêng từng vùng.")
     raw = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Dữ liệu dàn chữ trên trang này không đọc được.")
     metadata = raw if isinstance(raw.get("regions"), list) else next(iter(raw.values()), {})
-    if not isinstance(metadata, dict):
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("regions"), list):
         raise ValueError("Dữ liệu dàn chữ trên trang này không đọc được.")
     recorded = metadata.get("last_output_path")
-    if legacy and recorded and Path(recorded).resolve() != translated_path.resolve():
+    if recorded and Path(recorded).resolve() != translated_path.resolve():
         raise ValueError("Dữ liệu dàn chữ đã lưu thuộc một bản dịch khác.")
+    return metadata
+
+
+def load_lettering_page(source_path, translated_path, language):
+    translated_path = Path(translated_path)
+    metadata = load_lettering_metadata(source_path, translated_path)
     clean_name = metadata.get("reader_clean_background")
     if clean_name and isinstance(clean_name, str) and Path(clean_name).name == clean_name:
         clean_path = translated_path.with_name(clean_name)
@@ -314,7 +323,15 @@ def _lobe_boundary(inside, first, second):
 
 
 def _one_dialogue_text(region):
-    return " ".join(region.data["translation"].split())
+    text = region.data["translation"]
+    saved = region.data.get("reader_layout_fallback") or {}
+    if saved.get("reason") == "no_readable_fit" and not region.data.get("translation_rich"):
+        # The failed layout may contain its own [BR] markers. Fit the saved
+        # sentence again so those breaks do not constrain the repair.
+        plain = saved.get("text") or region.data.get("translation_pre_layout")
+        if plain:
+            text = plain.upper() if text.isupper() else plain
+    return " ".join(text.split())
 
 
 def _continues_dialogue(first, second):
@@ -398,7 +415,8 @@ def _clear_trailing_marks(paper, source_gray, polygons, room):
 
 
 def _clear_balloon_text(page, region, geometry, inside, background):
-    _, (x, y), sl, _ = geometry
+    owner, (x, y), sl, _ = geometry
+    dark = owner == -1
     offset = np.array((x, y))
     polygons = np.rint(region.source_lines-offset).astype(np.int32).reshape(-1, 4, 2)
     paper = background.copy()
@@ -407,15 +425,16 @@ def _clear_balloon_text(page, region, geometry, inside, background):
         cv2.fillPoly(guide, polygons, 1)
     gray = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY)
     src_gray = cv2.cvtColor(page.source[sl], cv2.COLOR_RGB2GRAY)
-    source_ink = (guide > 0) & (src_gray < 170) & inside
-    residual = source_ink & (gray < 185)
+    source_ink = (guide > 0) & ((src_gray > 150) if dark else (src_gray < 170)) & inside
+    residual = source_ink & ((gray > 115) if dark else (gray < 185))
     if np.count_nonzero(residual) > max(6, np.count_nonzero(source_ink)*.025):
         trusted = cv2.dilate(guide, np.ones((5, 5), np.uint8))
         paper, _, _ = flat_dialogue_cleanup(paper, trusted, ReaderBalloons(inside),
                                             [SimpleNamespace(lines=polygons)])
-    if len(polygons) and re.search(r'[!?…]|\.{2,}', _one_dialogue_text(region)[-5:]):
+    if not dark and len(polygons) and re.search(r'[!?…]|\.{2,}', _one_dialogue_text(region)[-5:]):
         _clear_trailing_marks(paper, src_gray, polygons, inside)
-    remaining = residual & (cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY) < 185)
+    cleaned_gray = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY)
+    remaining = residual & ((cleaned_gray > 115) if dark else (cleaned_gray < 185))
     if np.count_nonzero(remaining) > max(6, np.count_nonzero(source_ink)*.035):
         raise DialogueNeedsInput("Còn vết chữ cũ. Khoanh phần chữ thừa để làm sạch rồi xem lại.", "erase")
     return paper
@@ -553,7 +572,7 @@ def _erase_drawn(clean, source, translated, protected, areas, offset, line_heigh
     return restore
 
 
-def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_outlines=()):
+def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_outlines=(), config=None):
     areas = [drawn_region(outline, page.clean.shape) for outline in erase_outlines]
     horizontal = region.data.get("direction", "h") == "h" and region.data.get("perspective_quad") is None
     search = list(areas)
@@ -566,7 +585,8 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
         geometry = None
     else:
         try:
-            geometry = _dialogue_balloon(page, region)
+            dark_room = dark_dialogue_room(page.source, region.source_lines)
+            geometry = (-1, *dark_room) if dark_room else _dialogue_balloon(page, region)
         except DialogueNeedsInput:
             if not erase_outlines:
                 raise
@@ -582,7 +602,7 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
         return DialoguePreview(region.bounds, pixels, lettering_patches(page, region)[1], data)
 
     owner, (x, y), _, inside = geometry
-    if owner:
+    if owner > 0:
         try:
             room, members = _editable_balloon(page, region, geometry)
         except DialogueNeedsInput:
@@ -591,7 +611,7 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
             x, y, right, bottom = region.bounds
             owner = 0
             inside = np.ones((bottom-y, right-x), bool)
-    if not owner:
+    if owner <= 0:
         room, members = inside.copy(), [region]
     margin = 2 if target_outline is not None else max(3, round(min(inside.shape)*.035))
     room = cv2.erode(room.astype(np.uint8), np.ones((margin*2+1, margin*2+1), np.uint8),
@@ -637,9 +657,15 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
                           areas, (left, top), line_height)
     cleanup = np.any(clean != page.clean[patch], axis=2)
     restore = cleanup | erased
+    interior = np.zeros_like(restore)
+    interior[local_balloon] = inside
     for member in members:
         a, b, c, d = member.bounds
-        restore[b-top:d-top, a-left:c-left] = True
+        member_slice = np.s_[b-top:d-top, a-left:c-left]
+        if owner == -1 and member.data.get("reader_layout_fallback"):
+            restore[member_slice] |= interior[member_slice]
+        else:
+            restore[member_slice] = True
     background[restore & ~protected] = clean[restore & ~protected]
 
     local = background[local_balloon]
@@ -647,7 +673,8 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
     # strokes. The renderer also checks every nontransparent glyph pixel.
     obstacle = protected[local_balloon].copy()
     if owner:
-        obstacle |= cv2.cvtColor(local, cv2.COLOR_RGB2GRAY) < 205
+        gray = cv2.cvtColor(local, cv2.COLOR_RGB2GRAY)
+        obstacle |= gray > 75 if owner == -1 else gray < 205
     blocked = cv2.dilate(obstacle.astype(np.uint8), np.ones((5, 5), np.uint8)) != 0
     room &= ~blocked
     block = _text_block(region)
@@ -679,10 +706,11 @@ def preview_dialogue(page, region, style, ink, *, target_outline=None, erase_out
         preferred = np.concatenate(
             [member.source_lines for member in members], axis=0,
         ).mean(axis=(0, 1))
-    fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
+    config = config or Config()
+    fit = _fit_reader_lettering(page.clean, block, region.points, config, (plain, rich), room, x, y, typical,
                                 max_lines=preserve_words, preferred_center=preferred, fill_outline=target_outline is not None)
     if fit is None and target_outline is None:
-        fit = _fit_reader_lettering(page.clean, block, region.points, Config(), (plain, rich), room, x, y, typical,
+        fit = _fit_reader_lettering(page.clean, block, region.points, config, (plain, rich), room, x, y, typical,
                                     preferred_center=preferred)
     if fit is None:
         raise DialogueNeedsInput("Chữ chưa vừa vùng đã chọn. Khoanh vùng đặt chữ rộng hơn.", "target")
@@ -754,7 +782,7 @@ def load_lettering_samples(db, work, language):
 
 
 def publish_lettering(chapter, language, index, old_path, page, region, patch, data,
-                      *, appearance=None, style=None, revision=None):
+                      *, appearance=None, style=None, revision=None, added_regions=()):
     old_path = Path(old_path)
     path = old_path.with_name(f"{old_path.stem.split('.lettering-')[0]}.lettering-{uuid4().hex}.png")
     metadata_path = path.with_suffix(".lettering.json")
@@ -764,7 +792,15 @@ def publish_lettering(chapter, language, index, old_path, page, region, patch, d
     canvas[y0:y1, x0:x1] = patch
     metadata = dict(page.metadata, last_output_path=str(path), prior_lettering_output=str(old_path))
     metadata["regions"] = list(page.metadata["regions"])
-    metadata["regions"][region.index] = data
+    if added_regions:
+        metadata["regions"].extend(added_regions)
+        from manga_translator.reader_ocr_memory import source_styles
+        from .mangat_missed_dialogue import remember_ocr_styles
+
+        ocr_styles = source_styles(page.source, added_regions)
+    else:
+        ocr_styles = ()
+        metadata["regions"][region.index] = data
     try:
         if revision is not None:
             for merged in revision.merged:
@@ -785,6 +821,8 @@ def publish_lettering(chapter, language, index, old_path, page, region, patch, d
                 raise ValueError("Bản dịch đã thay đổi. Hãy mở lại trang để sửa.")
             if appearance and style:
                 save_global_lettering_sample(db, language, appearance, style)
+            if ocr_styles:
+                remember_ocr_styles(db, chapter, index, path, ocr_styles)
     except BaseException:
         path.unlink(missing_ok=True)
         metadata_path.unlink(missing_ok=True)

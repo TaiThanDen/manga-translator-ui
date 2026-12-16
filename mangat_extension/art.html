@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8"><title>Ảnh đối chiếu · MangaT</title>
+<h1>Tìm ảnh đối chiếu</h1>
+<img id="preview" alt="Vùng truyện sẽ gửi tới Google" width="320">
+<form action="https://lens.google.com/v3/upload" method="POST" enctype="multipart/form-data" target="_blank">
+<input id="query" name="encoded_image" type="file" hidden><button id="search" disabled>Tìm bằng Google Lens</button></form>
+<p>Mở ảnh kết quả, bấm chuột phải và chọn “Dùng ảnh đối chiếu trong MangaT”. Bạn cũng có thể gửi một ảnh đã tải về.</p>
+<input type="file" id="chosen" accept="image/*"><p id="status" role="status"></p>
+<script src="art.js"></script></html>

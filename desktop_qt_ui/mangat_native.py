@@ -377,7 +377,36 @@ def handle(caller):
         return handle_request(request)
 
 
+def art_search(request):
+    import re
+    folder = settings_dir() / "art-search"
+    job = (folder / "active").read_text(encoding="ascii")
+    if not re.fullmatch(r"[0-9a-f]{32}", job):
+        raise ValueError("Yêu cầu tìm ảnh không hợp lệ.")
+    query = folder / (job + ".jpg")
+    if not query.exists():
+        raise ValueError("Mở vùng tìm ảnh trong MangaT trước.")
+    if request["kind"] == "art-query":
+        return {"ok": True, "job": job, "image": base64.b64encode(query.read_bytes()).decode("ascii")}
+    if request.get("job") != job:
+        raise ValueError("Vùng chọn đã thay đổi.")
+    from io import BytesIO
+    from PIL import Image
+    data = base64.b64decode(request["image"], validate=True)
+    with Image.open(BytesIO(data)) as image:
+        if image.format != "JPEG" or max(image.size) > 1600:
+            raise ValueError("Ảnh đối chiếu không hợp lệ.")
+        image.verify()
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=folder, delete=False) as output:
+        output.write(data)
+    Path(output.name).replace(folder / (job + ".result"))
+    return {"ok": True}
+
+
 def handle_request(request):
+    if isinstance(request, dict) and request.get("kind") in ("art-query", "art-result"):
+        return art_search(request)
     if isinstance(request, dict) and request.get("kind") == "status":
         return status(request.get("chapter"))
     if isinstance(request, dict) and request.get("kind") == "cover":
@@ -385,6 +414,14 @@ def handle_request(request):
     if isinstance(request, dict) and request.get("kind") == "chapter-total":
         with database() as db:
             save_chapter_total(db, request.get("id"), request.get("total"))
+        return {"ok": True}
+    if isinstance(request, dict) and request.get("kind") in ("browser-capture-start", "browser-capture-stop"):
+        from mangat_browser_capture import start_capture_progress, stop_capture_progress
+
+        if request["kind"] == "browser-capture-start":
+            start_capture_progress(request)
+        else:
+            stop_capture_progress(identifier(request.get("captureId")))
         return {"ok": True}
     if not isinstance(request, dict) or request.get("kind") not in (*KINDS, "browser-capture"):
         raise ValueError("Chỉ nhận link truyện hoặc chapter MangaDex.")

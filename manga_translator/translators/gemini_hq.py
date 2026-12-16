@@ -636,6 +636,11 @@ class GeminiHighQualityTranslator(CommonTranslator):
                     raise Exception(f"{self._log_provider_name()} returned empty content ({diagnostics_text})")
 
 
+                if evidence:
+                    ctx.mangat_address_image_sent = send_images
+                    self._remember_reader_address(ctx, result_text, [])
+                    return []
+
                 # 使用通用函数解析响应（支持JSON和纯文本，以及术语提取）
                 translations, new_terms = parse_hq_response(result_text)
                 
@@ -713,8 +718,6 @@ class GeminiHighQualityTranslator(CommonTranslator):
                     await self._sleep_with_cancel_polling(2)
                     continue
 
-                if evidence:
-                    ctx.mangat_address_image_sent = send_images
                 self._remember_reader_address(ctx, result_text, translations)
                 return translations[:len(texts)]
 

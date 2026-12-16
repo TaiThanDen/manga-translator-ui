@@ -36,6 +36,7 @@ import requests
 from shapely import affinity
 from shapely.geometry import MultiPoint, Polygon
 
+from ..runtime_paths import get_application_dir
 from .image_modes import normalize_rgb_image, pil_image_has_alpha
 
 try:
@@ -47,12 +48,8 @@ except AttributeError: # Supports Python versions below 3.8
 MODULE_PATH = os.path.dirname(os.path.realpath(__file__))
 EXIF_ORIENTATION_TAG = 274
 
-# Runtime resources live beside the executable in packaged builds.  PyInstaller's
-# _internal directory is reserved for Python/native dependencies.
-if getattr(sys, 'frozen', False):
-    BASE_PATH = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    BASE_PATH = os.path.abspath(os.path.join(MODULE_PATH, '..', '..'))
+# Keep the launcher-provided writable runtime path even when its code is symlinked.
+BASE_PATH = get_application_dir()
 
 # Adapted from argparse.Namespace
 class Context(dict):

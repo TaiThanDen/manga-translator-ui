@@ -189,9 +189,9 @@ class BaseAPIRenderer:
             image = Image.fromarray(np.asarray(image).astype(np.uint8))
         return normalize_ai_image(image)
 
-    def _image_to_png_bytes(self, image: Image.Image) -> bytes:
+    def _image_to_png_bytes(self, image: Image.Image, *, preserve_alpha: bool = False) -> bytes:
         buffer = io.BytesIO()
-        self._to_pil(image).save(buffer, format="PNG")
+        (image if preserve_alpha else self._to_pil(image)).save(buffer, format="PNG")
         return buffer.getvalue()
 
     async def _fetch_image_from_url(self, url: str) -> Image.Image:
@@ -332,6 +332,9 @@ class OpenAIRenderer(BaseAPIRenderer):
         image: Image.Image,
         prompt_text: str,
         runtime_config=None,
+        *,
+        mask: Optional[Image.Image] = None,
+        references: Optional[list[Image.Image]] = None,
     ) -> Image.Image:
         custom_api_params = resolve_custom_api_params(
             runtime_config,
@@ -354,6 +357,9 @@ class OpenAIRenderer(BaseAPIRenderer):
             provider_name=self.PROVIDER_NAME,
             logger=self.logger,
             extra_request_params=request_params,
+            mask_bytes=self._image_to_png_bytes(mask, preserve_alpha=True) if mask is not None else None,
+            extra_images=[{"image_bytes": self._image_to_png_bytes(reference)}
+                          for reference in references or ()],
         )
 
 

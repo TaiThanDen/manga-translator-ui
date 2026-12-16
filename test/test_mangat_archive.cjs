@@ -71,6 +71,57 @@ test('an interrupted archive image retries before any bytes reach the native hos
   assert.equal(sent[1].data, 'AQID');
 });
 
+for (const {chapter, recover, failures, errorMessage} of [
+  {chapter: 202, recover: true, failures: ['503']},
+  {chapter: 203, recover: true, failures: ['timeout']},
+  {chapter: 204, recover: false, failures: ['500', '502', '503'], errorMessage: 'Máy chủ ảnh trả HTTP 503.'},
+  {chapter: 205, recover: false, failures: ['timeout', 'timeout', 'timeout'], errorMessage: 'Hết thời gian tải ảnh.'},
+  {chapter: 206, recover: false, failures: ['403'], errorMessage: 'Máy chủ ảnh trả HTTP 403.'}
+]) {
+  test(`web image retry and diagnostic for fixture chapter ${chapter}`, async () => {
+    const sent = [];
+    const attempts = [];
+    let acknowledge;
+    const port = {
+      onMessage: {addListener(listener) { acknowledge = listener; }},
+      onDisconnect: {addListener() {}},
+      postMessage(frame) {
+        sent.push(frame);
+        queueMicrotask(() => acknowledge({ok: true}));
+      },
+      disconnect() {}
+    };
+    const origin = 'https://images.example';
+    const snapshot = {source: `https://reader.example/chapters/${chapter}`, chapter,
+      pages: [{url: origin + '/1.jpg', number: 1}, {url: origin + '/2.jpg', number: 2}]};
+    const fetch = async (url, options) => {
+      if (url.endsWith('/1.jpg')) return new Response(Uint8Array.of(1));
+      const outcome = failures[attempts.length];
+      attempts.push(options.cache);
+      if (outcome === 'timeout') throw new DOMException('The operation timed out.', 'TimeoutError');
+      if (outcome) return new Response(null, {status: Number(outcome)});
+      return new Response(Uint8Array.of(2));
+    };
+    let tabAttempts = 0;
+    const readTab = async () => {
+      tabAttempts++;
+      throw new Error('Trình duyệt không đọc được ảnh này từ trang.');
+    };
+    const chrome = {runtime: {connectNative: () => port}};
+    const script = fs.readFileSync(path.join(__dirname, '../mangat_extension/mangadex_tab.js'), 'utf8');
+    const tab = vm.runInNewContext(script + '\nMTTab', {URL, AbortSignal, Response, Blob, btoa,
+      clearTimeout, setTimeout, chrome, fetch, MT: {sleep: async () => {}}});
+    const run = tab.sendImages(snapshot, {}, () => {}, readTab, new Set([origin]));
+    if (recover) await run;
+    else await assert.rejects(run, {message: errorMessage, imagePage: 2});
+    assert.deepEqual(attempts, ['force-cache', ...Array(failures.length + Number(recover) - 1).fill('reload')]);
+    assert.deepEqual(sent.filter(frame => frame.kind === 'page').map(frame => frame.number), recover ? [1, 2] : [1]);
+    assert.equal(sent[0].chapter, chapter);
+    assert.equal(sent.at(-1).kind === 'finish', recover);
+    assert.equal(tabAttempts, recover ? 0 : 1);
+  });
+}
+
 test('guided discovery revisits a dead end with fresh evidence and excludes visited links', async () => {
   const start = 'https://reader.example/comic/12', dead = start + '/empty', archive = start + '/archive';
   const decisions = [];

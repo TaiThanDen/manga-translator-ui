@@ -1885,7 +1885,7 @@
   "reader.continuous_translation_off": "Dịch liên tục · Tắt",
   "reader.continuous_translation_hint": "Sau khi bấm Dịch chương, app tự tải ảnh MangaDex còn thiếu và dịch ngầm các chương sau cùng ngôn ngữ nguồn.",
   "reader.continuous_running": "Dịch liên tục · Chương {chapter}",
-  "reader.continuous_waiting_memory": "Đang cập nhật ngữ cảnh cho chương tiếp theo…",
+  "reader.continuous_waiting_memory": "Đang cập nhật ngữ cảnh chương {chapter} trước khi dịch tiếp…",
   "reader.continuous_loading_catalog": "Đang tìm chương tiếp theo trên MangaDex…",
   "reader.continuous_catalog_failed": "Không tải được danh sách chương MangaDex. Hãy bấm Dịch chương để thử lại.",
   "reader.continuous_downloading": "Đang tải ảnh nguồn chương {chapter}…",

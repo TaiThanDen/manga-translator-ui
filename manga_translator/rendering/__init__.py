@@ -2671,6 +2671,7 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
             inside.astype(np.uint8), np.ones((7, 7), np.uint8),
             borderType=cv2.BORDER_CONSTANT, borderValue=0,
         ).astype(bool)
+        dark = np.median(gray[sl][inside]) < 70
         for i in indices:
             region = regions[i]
             unwrapped = getattr(region, '_reader_unwrapped', None)
@@ -2707,8 +2708,9 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
             polygons = np.rint(region.lines).astype(np.int32) - (x, y)
             guide = np.zeros(interior.shape, np.uint8)
             cv2.fillPoly(guide, polygons, 1)
-            residual = (gray[sl] < 128) & (cleaned_gray[sl] < 130) & (guide > 0) & interior
-            source_ink = np.count_nonzero((gray[sl] < 128) & (guide > 0) & interior)
+            source_ink_mask = ((gray[sl] > 145) if dark else (gray[sl] < 128)) & (guide > 0) & interior
+            residual = source_ink_mask & ((cleaned_gray[sl] > 128) if dark else (cleaned_gray[sl] < 130))
+            source_ink = np.count_nonzero(source_ink_mask)
             if source_ink and np.count_nonzero(residual) > max(18, source_ink * .10):
                 result = None
                 reason = 'source_text_remains'
@@ -2722,7 +2724,8 @@ def _plan_reader_lettering(img, source, regions, destinations, config, bubble_ma
                     # when the two original blocks are offset diagonally.
                     room = safe & diagonal & ~occupied[sl]
                     extra = room & ~interior
-                    if not np.any(extra & (cleaned_gray[sl] < 130) & (gray[sl] < 128)):
+                    if not np.any(extra & ((cleaned_gray[sl] > 128) & (gray[sl] > 145) if dark
+                                           else (cleaned_gray[sl] < 130) & (gray[sl] < 128))):
                         result = _fit_reader_lettering(
                             img, region, destinations[i], config, unwrapped, room, x, y, typical,
                         )
@@ -2758,7 +2761,8 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
     original_text, original_rich = region.translation, region.translation_rich
     original_size = region.font_size
     fixed = _resolve_configured_fixed_font_size(config)
-    floor = max(12, math.ceil(min(img.shape[:2]) / 80))
+    configured_minimum = _resolve_configured_min_font_size(config)
+    floor = max(12, math.ceil(min(img.shape[:2]) / 80), configured_minimum)
     cap = min(round(max(typical * 1.17, region.original_font_size * 1.34)), int(h * .92))
     if fixed > 0:
         floor = cap = fixed
@@ -2784,7 +2788,7 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
             region.translation = wrapped
         capture = []
         render(img, region, origin, False, spacing, config.render.disable_font_border, config,
-               capture_layer=lambda *args: capture.append(args))
+               capture_layer=lambda *args: capture.append(args), fit_shape=safe.shape)
         if not capture:
             return None
         layer, px, py = capture[0]
@@ -2834,7 +2838,12 @@ def _fit_reader_lettering(img, region, points, config, unwrapped, safe, x, y, ty
             if result is not None:
                 return result
         if can_wrap:
-            for size in range(cap, floor - 1, -1):
+            # Narrow balloons can fit the full dialogue just below the preferred
+            # page size. Keep the search bounded and honor explicit font limits.
+            compact_floor = floor
+            if fixed <= 0:
+                compact_floor = max(math.ceil(floor * .75), configured_minimum)
+            for size in range(cap, compact_floor - 1, -1):
                 for width in widths:
                     result = try_size(size, width, max(.80, line_spacing * .90))
                     if result is not None:
@@ -3003,6 +3012,7 @@ def render(
     render_alpha: Optional[np.ndarray] = None,
     paint_part: str | None = None,
     capture_layer=None,
+    fit_shape: tuple[int, int] | None = None,
 ):
     # 区域只保存 family；字体文件在启动/导入阶段注册。
     region_font_family = getattr(region, 'font_family', '') or ''
@@ -3075,6 +3085,7 @@ def render(
         plain_equivalent = plain_equivalent_text(text_to_render)
         if plain_equivalent is not None:
             text_to_render = plain_equivalent
+    fit_options = {"fit_shape": fit_shape} if fit_shape is not None else {}
     if render_horizontally:
         temp_box = text_render.put_text_horizontal(
             region.font_size,
@@ -3093,6 +3104,7 @@ def render(
             stroke_width=region.stroke_width,
             letter_spacing=letter_spacing,
             paint_part=paint_part,
+            **fit_options,
         )
     else:
         temp_box = text_render.put_text_vertical(
@@ -3108,13 +3120,14 @@ def render(
             stroke_width=region.stroke_width,
             letter_spacing=letter_spacing,
             paint_part=paint_part,
+            **fit_options,
         )
     
     if temp_box is None:
         # The effects and stroke passes may intentionally have no pixels when
         # the region has no rich-text effect or the stroke is disabled.  The
         # fill pass is the one that determines whether text rendering failed.
-        if paint_part in (None, "fill"):
+        if fit_shape is None and paint_part in (None, "fill"):
             logger.warning(f"[RENDER SKIPPED] Text rendering returned None. Text: '{_translation_preview(region.translation, 100)}...'")
         return img
     

@@ -25,7 +25,7 @@ from .common import (
     draw_text_boxes_on_image,
     merge_glossary_to_file,
     parse_hq_response,
-    validate_openai_response,
+    require_openai_translation_text,
 )
 from .keys import OPENAI_API_KEY
 
@@ -421,16 +421,15 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                     if self.logger.isEnabledFor(logging.DEBUG):
                         self._emit_stream_json_preview("[OpenAI HQ Stream]", delta_text, source_texts=texts)
 
-                streamed_text = None
-                streamed_finish_reason = None
-                response = None
+                response_text = None
+                finish_reason = None
                 use_streaming = self._is_streaming_enabled(ctx)
 
                 async def _send_openai_request():
-                    nonlocal response, streamed_text, streamed_finish_reason
+                    nonlocal response_text, finish_reason
                     response = None
-                    streamed_text = None
-                    streamed_finish_reason = None
+                    response_text = None
+                    finish_reason = None
                     custom_api_params = self._resolve_translator_custom_api_params(self.model)
                     candidate_params = {**api_params, "model": self.model}
                     if not self._candidate_supports_images:
@@ -448,7 +447,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                             self._reset_stream_json_preview()
                             stream_params = dict(request_params)
                             stream_params["stream"] = True
-                            streamed_text, streamed_finish_reason = await self._run_unified_stream_transport(
+                            response_text, finish_reason = await self._run_unified_stream_transport(
                                 create_stream=lambda: self.client.chat.completions.create(**stream_params),
                                 extract_text=_extract_openai_stream_text,
                                 extract_finish_reason=_extract_openai_stream_finish_reason,
@@ -462,8 +461,8 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                             self._finish_stream_inline()
                             if is_rate_limit_cooldown_error(stream_error) or is_permanent_api_unavailable_error(stream_error):
                                 raise
-                            streamed_text = None
-                            streamed_finish_reason = None
+                            response_text = None
+                            finish_reason = None
                             self.logger.warning(f"Streaming request unavailable; fell back to a non-streaming request: {stream_error}")
                             response = await self._await_with_cancel_polling(
                                 self.client.chat.completions.create(**request_params),
@@ -478,17 +477,10 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                             on_cancel=self._abort_inflight_request,
                         )
 
-                    if streamed_text is not None:
-                        if not streamed_text.strip():
-                            raise RuntimeError("OpenAI HQ returned empty content")
-                    else:
-                        validate_openai_response(response, self.logger)
-                        has_response_content = bool(
-                            getattr(response, "choices", None)
-                            and response.choices[0].message.content
-                        )
-                        if not has_response_content:
-                            raise RuntimeError("OpenAI HQ returned empty content")
+                    if response_text is None:
+                        response_text, finish_reason = require_openai_translation_text(response, self.logger)
+                    elif not response_text.strip():
+                        raise RuntimeError("OpenAI HQ returned empty content")
 
                 await self._run_with_api_rotation(_send_openai_request, "translation request")
 
@@ -496,18 +488,10 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                 if self._MAX_REQUESTS_PER_MINUTE > 0:
                     OpenAIHighQualityTranslator._GLOBAL_LAST_REQUEST_TS[self._last_request_ts_key] = time.time()
 
-                if streamed_text is not None:
-                    finish_reason = streamed_finish_reason
-                    has_content = bool(streamed_text)
-                else:
-                    # 验证响应对象是否有效
-                    validate_openai_response(response, self.logger)
-                    # 检查成功条件：有内容就尝试处理，后续会有质量检查
-                    finish_reason = response.choices[0].finish_reason if (hasattr(response, 'choices') and response.choices) else None
-                    has_content = response.choices and response.choices[0].message.content
+                has_content = bool(response_text)
                  
                 if has_content:
-                    result_text = streamed_text.strip() if streamed_text is not None else response.choices[0].message.content.strip()
+                    result_text = response_text.strip()
                     
                     # 统一的编码清理（处理UTF-16-LE等编码问题）
                     from .common import sanitize_text_encoding
@@ -532,6 +516,11 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         send_images = False
                         raise Exception("OpenAI API returned empty text")
                     
+                    if evidence:
+                        ctx.mangat_address_image_sent = send_images and self._candidate_supports_images
+                        self._remember_reader_address(ctx, result_text, [])
+                        return []
+
                     # 解析翻译结果（支持提取翻译和术语）
                     translations, new_terms = parse_hq_response(result_text)
                     
@@ -617,8 +606,6 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         await self._sleep_with_cancel_polling(2)
                         continue
 
-                    if evidence:
-                        ctx.mangat_address_image_sent = send_images and self._candidate_supports_images
                     self._remember_reader_address(ctx, result_text, translations)
                     return translations[:len(texts)]
                 

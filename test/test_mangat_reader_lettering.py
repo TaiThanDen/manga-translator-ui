@@ -6,7 +6,9 @@ import pytest
 
 from manga_translator import rendering
 from manga_translator.config import Config
-from manga_translator.reader_text import ReaderBalloons, accept_padded_ocr, flat_dialogue_cleanup, proposed_ocr_lines
+from manga_translator.reader_text import (
+    ReaderBalloons, accept_padded_ocr, add_dark_dialogue_rooms, flat_dialogue_cleanup, proposed_ocr_lines,
+)
 from manga_translator.rendering.auto_linebreak import _calc_horizontal_layout, _insert_br_by_pixel_budget
 from manga_translator.rendering.rich_text import Paragraph, RichTextDocument, TextRun, TextStyle, ensure_rich_text_document
 from manga_translator.textline_merge import dispatch as merge
@@ -354,11 +356,101 @@ def test_flat_cleanup_keeps_pixels_it_has_not_painted_in_the_repair_mask():
     assert not np.any(applied[:, :13])
 
 
+def test_dark_balloon_recovers_saved_translation_and_preserves_bright_rim():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    source = np.full((340, 520, 3), 160, np.uint8)
+    cv2.ellipse(source, (180, 130), (90, 73), 0, 0, 360, (250, 250, 250), -1)
+    cv2.ellipse(source, (180, 130), (86, 69), 0, 0, 360, (12, 12, 12), -1)
+    cv2.putText(source, "HELLO", (132, 140), cv2.FONT_HERSHEY_SIMPLEX, .88, (245, 245, 245), 2)
+    region = dialogue_region(0, (130, 113, 92, 30), (176, 128), "XIN CHÀO!", size=20)
+    region.data.update(fg_colors=(245, 245, 245), reader_layout_fallback={
+        "reason": "outside_balloon", "text": "Xin chào!",
+    })
+    block = lettering._text_block(region)
+    bubble_mask = add_dark_dialogue_rooms(source, None, [block])
+    glyphs = np.zeros(source.shape[:2], np.uint8)
+    cv2.fillPoly(glyphs, [np.rint(region.source_lines[0]).astype(np.int32)], 255)
+    clean, _, changed = flat_dialogue_cleanup(source, glyphs, ReaderBalloons(bubble_mask), [block])
+    assert changed.any()
+    assert np.all(clean[changed] == 12)
+
+    page = lettering.LetteringPage(source, source, source, (region,), {})
+    preview = lettering.preview_dialogue(page, region, "white_plain", (245, 245, 245))
+    assert not preview.data["reader_layout_fallback"]
+    x, y, right, bottom = preview.bounds
+    rim = (source[y:bottom, x:right, 0] == 250)
+    assert np.array_equal(preview.pixels[rim], source[y:bottom, x:right][rim])
+    assert np.any(preview.pixels != preview.background)
+
+
 def test_reader_moves_a_layer_to_available_space_inside_the_balloon():
     safe = np.zeros((22, 36), dtype=bool)
     safe[5:17, 20:33] = True
     ink = np.ones((7, 9), dtype=bool)
     assert rendering._reader_ink_position(safe, ink, 4, 6) == (20, 6)
+
+
+def test_reader_rejects_oversized_text_before_allocating_a_layer(monkeypatch):
+    from manga_translator.rendering.text_render import _render
+
+    monkeypatch.setattr(_render, "_build_rich_horizontal_layout", lambda *args: [])
+    monkeypatch.setattr(_render, "_rich_horizontal_layout_geometry",
+                        lambda *args: {"paint_height": 35246, "paint_width": 4578})
+
+    def unexpected_allocation(*args, **kwargs):
+        pytest.fail("A text frame that cannot fit must be rejected before rasterization")
+
+    monkeypatch.setattr(_render.np, "zeros", unexpected_allocation)
+    assert _render.put_text_horizontal(
+        30, "Một lời dẫn dài.", 120, 80, "left", False, (0, 0, 0), None,
+        fit_shape=(80, 120),
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ('font_limits', 'fits'),
+    [({}, True), ({'font_size': 12}, False), ({'font_size_minimum': 12}, False)],
+)
+def test_reader_retries_compact_dialogue_inside_balloon(monkeypatch, font_limits, fits):
+    config = Config()
+    for setting, value in font_limits.items():
+        setattr(config.render, setting, value)
+    source = np.full((240, 220, 3), 255, dtype=np.uint8)
+    safe = np.ones((80, 22), dtype=bool)
+    points = quad(24, 48, 18, 30)[None]
+    text = 'Đợi một chút!'
+    region = TextBlock([points[0]], ['WAIT'], font_size=14, translation=text,
+                       target_lang='VIN', direction='h')
+    region.original_font_size = region.font_size
+
+    def capture(img, region, dst, *args, capture_layer, fit_shape):
+        assert fit_shape == safe.shape
+        size = region.font_size
+        region.dst_points = dst
+        capture_layer(np.full((size, 2 * size, 4), 255, dtype=np.uint8), 20, 30)
+
+    monkeypatch.setattr(rendering, 'render', capture)
+    result = rendering._fit_reader_lettering(source, region, points, config, (text, None), safe, 20, 30, 14)
+
+    if fits:
+        assert result is not None
+        assert region.font_size == 11
+        assert ' '.join(region.translation.split()) == text
+    else:
+        assert result is None
+        assert region.font_size == 14
+        assert region.translation == text
+        np.testing.assert_array_equal(region.dst_points, points)
+
+
+def test_reader_refits_saved_dialogue_without_breaks_from_the_failed_layout():
+    from desktop_qt_ui import mangat_lettering as lettering
+
+    region = dialogue_region(0, (65, 110, 95, 22), (115, 120), "ĐỢI[BR]MỘT CHÚT!")
+    region.data["reader_layout_fallback"] = {"reason": "no_readable_fit", "text": "Đợi một chút!"}
+
+    assert lettering._one_dialogue_text(region) == "ĐỢI MỘT CHÚT!"
 
 
 def test_narrow_latin_subject_joins_aligned_horizontal_dialogue():
@@ -586,3 +678,43 @@ def test_lama_cuda_oom_retries_on_cpu_and_keeps_using_cpu(monkeypatch):
     assert [call.args[5] for call in dispatch.await_args_list] == ['cuda', 'cpu', 'cpu']
     unload.assert_awaited_once_with(Inpainter.lama_large)
     assert worker.device == 'cuda'
+
+
+@pytest.mark.parametrize('detect_balloons', [True, False])
+def test_reader_preserves_art_and_records_translation_outside_balloons(detect_balloons):
+    from manga_translator.manga_translator import MangaTranslator
+    from manga_translator.utils import Context
+
+    worker = object.__new__(MangaTranslator)
+    worker._cancel_check_callback = None
+    worker._model_usage_timestamps = {}
+    worker.device = 'cpu'
+    worker.load_text = worker.verbose = False
+    worker.font_family = ''
+    config = Config()
+    config.render.mangat_reader_dialogue_style = True
+    source = np.full((120, 270, 3), 255, np.uint8)
+    cv2.circle(source, (75, 55), 18, (0, 0, 0), 2)
+    cv2.putText(source, 'HA   HA', (28, 53), 0, .65, (0, 0, 0), 1)
+    cv2.putText(source, 'HI', (187, 59), 0, .7, (0, 0, 0), 2)
+    balloon = np.zeros(source.shape[:2], np.uint8)
+    balloon[15:106, 139:255] = 255
+    repair = np.zeros_like(balloon)
+    repair[31:77, 20:130] = 255
+    repair[(source[:, :, 0] == 0) & (balloon > 0)] = 255
+    regions = [TextBlock([quad(*box)], [src], font_size=20, translation=vi, target_lang='VIN', direction='h')
+               for box, src, vi in [((21, 32, 108, 42), 'HA HA', 'Ha ha'),
+                                    ((182, 39, 36, 27), 'HI', 'Chào')]]
+    ctx = Context(img_rgb=source, mask=repair, text_regions=regions,
+                  bubble_mask=balloon if detect_balloons else None)
+    ctx.img_inpainted = asyncio.run(worker._run_inpainting(config, ctx))
+    assert np.array_equal(ctx.img_inpainted[:, :139], source[:, :139])
+    output = asyncio.run(worker._run_text_rendering(config, ctx))
+    assert np.array_equal(output[:, :139], source[:, :139])
+    assert regions[0].to_dict()['reader_layout_fallback']['text'] == 'Ha ha'
+    if detect_balloons:
+        assert regions[1].reader_layout_fallback is None
+        assert np.any(output[:, 139:] != source[:, 139:])
+    else:
+        assert regions[1].to_dict()['reader_layout_fallback']['text'] == 'Chào'
+        assert np.array_equal(output, source)

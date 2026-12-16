@@ -1,15 +1,19 @@
 import _bootstrap  # noqa: F401
 
 import asyncio
+import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from manga_translator.config import Config
+from manga_translator.api_key_rotation import APIEndpoint, APIRotationExhaustedError, run_with_api_candidates
+from manga_translator.config import Config, Ocr
 from manga_translator.manga_translator import MangaTranslator
-from manga_translator.utils import Context, TextBlock
+from manga_translator.translators.common import OpenAIChatHTTPError, _OpenAIResponse, require_openai_translation_text
+from manga_translator.utils import Context, Quadrilateral, TextBlock
 from manga_translator.utils.reader_checkpoints import ReaderPageCheckpoints, checkpoint_signature
 
 
@@ -18,6 +22,30 @@ def inputs(tmp_path, count):
     for path in paths:
         Image.new('RGB', (32, 32), 'white').save(path)
     return [(str(path), Config()) for path in paths]
+
+
+def test_reader_parallel_decode_preserves_metadata_order_and_page_errors(tmp_path):
+    worker = worker_with_local_stages([])
+    items = inputs(tmp_path, 4)
+    Image.new('RGBA', (21, 33), (17, 26, 35, 207)).save(items[0][0], dpi=(96, 96))
+    Path(items[1][0]).write_bytes(b'invalid image')
+    in_memory = Image.new('RGB', (18, 24))
+    items.insert(2, (in_memory, Config()))
+
+    sequential, sequential_errors = worker._materialize_batch_inputs(items)
+    parallel, parallel_errors = worker._materialize_batch_inputs(items, decode_workers=10)
+
+    assert [getattr(image, 'name', None) for image, _ in parallel] == [
+        items[0][0], None, items[3][0], items[4][0],
+    ]
+    assert parallel[1][0] is in_memory
+    for (actual, actual_config), (expected, expected_config) in zip(parallel, sequential, strict=True):
+        assert actual_config is expected_config
+        assert (actual.size, actual.mode, actual.info, actual.tobytes()) == (
+            expected.size, expected.mode, expected.info, expected.tobytes(),
+        )
+    assert [ctx.image_name for ctx in parallel_errors] == [items[1][0]]
+    assert parallel_errors[0].translation_error == sequential_errors[0].translation_error
 
 
 def worker_with_local_stages(events):
@@ -52,19 +80,97 @@ def save_info(tmp_path, revision, **reader):
             'overwrite': False, 'reader_resume': reader}
 
 
+def test_reader_png_pipeline_preserves_bytes_publication_order_and_encode_retry(tmp_path):
+    pages = inputs(tmp_path, 5)
+    Image.new('RGBA', (32, 32), (14, 28, 49, 200)).save(pages[1][0], dpi=(120, 120))
+
+    async def translate(text, *args, **kwargs):
+        return ['dịch ' + page for page in text]
+
+    def run(revision, batch_size, *, fail_once=False):
+        worker = worker_with_local_stages([])
+        worker._batch_translate_texts = translate
+        completed = []
+        worker.add_file_completed_hook(lambda ctx: completed.append(Path(ctx.image_name).stem))
+        if fail_once:
+            encode = worker._encode_reader_png
+
+            def encode_with_failure(image, source):
+                if source.mode == 'RGBA':
+                    raise OSError('fixture encoder failure')
+                return encode(image, source)
+
+            worker._encode_reader_png = encode_with_failure
+        results = asyncio.run(worker.translate_batch(pages, batch_size=batch_size,
+                                                     save_info=save_info(tmp_path, revision)))
+        assert all(ctx.success for ctx in results)
+        assert completed == ['01', '02', '03', '04', '05']
+        folder = tmp_path / 'translations' / revision
+        return [(folder / f'{page}.png').read_bytes() for page in completed]
+
+    assert run('parallel', 5) == run('retry', 5, fail_once=True) == run('serial', 1)
+
+
+def test_reader_local_ocr_can_recover_a_line_when_detection_returned_nothing(monkeypatch):
+    from manga_translator import manga_translator as engine
+
+    worker = worker_with_local_stages([])
+    config = Config()
+    config.ocr.ocr = Ocr.openai_ocr
+    config.render.mangat_reader_dialogue_style = True
+    quad = Quadrilateral(np.array([[4, 5], [35, 5], [35, 14], [4, 14]]), "", 0.)
+    image = np.full((50, 50, 3), 255, np.uint8)
+    ctx = Context(img_rgb=image, textlines=[], bubble_mask=np.ones((50, 50), np.uint8))
+    monkeypatch.setattr(worker, "_reader_ocr_review_available", lambda *_: True)
+    monkeypatch.setattr(engine, "proposed_ocr_lines", lambda *_: [(quad, None)])
+
+    async def recognize(key, image, proposals, config, device, **kwargs):
+        assert key == Ocr.ocr48px and device == "cpu"
+        assert proposals == [quad]
+        quad.text, quad.prob = "PLEASE WAIT", .98
+        return proposals
+
+    monkeypatch.setattr(engine, "dispatch_ocr", recognize)
+    result = asyncio.run(worker._run_ocr(config, ctx))
+    assert [line.text for line in result] == ["PLEASE WAIT"]
+    assert np.any(ctx.mask_raw)
+
+
 def test_reader_splits_503_by_page_and_saves_first_half_before_retrying_rest(tmp_path):
     events = []
     worker = worker_with_local_stages(events)
+    primary = APIEndpoint('translator', 'openai', 1, None, 'https://mock.invalid/v1', 'vision',
+                          'reader-timeout-primary', 'Primary')
+    fallback = APIEndpoint('translator', 'openai', 2, None, 'https://mock.invalid/v1', 'fallback',
+                           'reader-timeout-fallback', 'Fallback')
 
     async def translate(text, config, ctx, **kwargs):
         events.append(('request', tuple(text)))
-        if len(text) > 1:
+
+        async def complete(endpoint):
+            if len(text) > 1 and endpoint == primary:
+                raise OpenAIChatHTTPError(SimpleNamespace(status_code=503), 'blocking_operation_timeout', None)
+            response = _OpenAIResponse({'choices': [
+                {'finish_reason': 'stop'} if endpoint == fallback else {'message': {'content': 'dịch ' + text[0]}}
+            ]})
+            content, _ = require_openai_translation_text(response)
+            return [content]
+
+        try:
+            return await run_with_api_candidates(
+                endpoints=(primary, fallback), strategy='failover', operation=complete,
+                provider_name='OpenAI HQ', operation_name='translation request',
+                logger=logging.getLogger(__name__), retry_attempts=config.cli.attempts,
+            )
+        except APIRotationExhaustedError as exc:
             assert config.cli.attempts == 0
-            raise RuntimeError('API request failed with status 503')
-        return ['dịch ' + page for page in text]
+            assert 'Primary: API request failed with status 503' in str(exc)
+            assert 'Fallback: OpenAI translation response is missing choices[0].message' in str(exc)
+            assert exc.candidate_errors[0].status_code == 503
+            raise
 
     worker._batch_translate_texts = translate
-    results = asyncio.run(worker.translate_batch(inputs(tmp_path, 3), batch_size=3,
+    results = asyncio.run(worker.translate_batch(inputs(tmp_path, 5), batch_size=3,
                                                   save_info=save_info(tmp_path, 'one')))
     assert all(ctx.success for ctx in results)
     assert [event for event in events if event[0] != 'ocr'] == [
@@ -72,6 +178,8 @@ def test_reader_splits_503_by_page_and_saves_first_half_before_retrying_rest(tmp
         ('request', ('01',)), ('render', '01', 'dịch 01'),
         ('request', ('02', '03')), ('request', ('02',)), ('render', '02', 'dịch 02'),
         ('request', ('03',)), ('render', '03', 'dịch 03'),
+        ('request', ('04',)), ('render', '04', 'dịch 04'),
+        ('request', ('05',)), ('render', '05', 'dịch 05'),
     ]
 
 

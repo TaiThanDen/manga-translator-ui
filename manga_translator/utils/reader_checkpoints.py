@@ -34,6 +34,9 @@ def _file_digest(path):
 
 def checkpoint_signature(config, companion_paths=()):
     settings = config.model_dump(mode='json', exclude={'cli'})
+    ocr = settings['ocr']
+    if not ocr.get('mangat_reader_ocr_styles'):
+        ocr.pop('mangat_reader_ocr_styles', None)
     # Use model/endpoint configuration to invalidate a cache created with another provider.
     # Only the digest is stored and neither credentials nor endpoint values are written.
     backend = {

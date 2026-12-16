@@ -443,6 +443,7 @@ class CliConfig(BaseModel):
     """Translate existing JSON only: read original text from JSON, translate, and write back JSON"""
 
 class OcrConfig(BaseModel):
+    mangat_reader_ocr_styles: list[tuple[bool, bool, int, float, float]] = Field(default_factory=list)
     ocr: Ocr = Ocr.ocr48px
     """Optical character recognition (OCR) model to use"""
     use_hybrid_ocr: bool = False

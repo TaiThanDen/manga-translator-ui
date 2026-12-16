@@ -282,6 +282,29 @@ class BrowserCaptureTests(NativeCase):
         finally:
             client.http.close()
 
+    def test_capture_progress_is_available_before_any_pages_are_saved(self):
+        capture, chunk, page, finish = self.capture_frames()
+        source = "https://reader.example/series/chapter-11"
+        capture = dict(capture, mode="rendered", source=source, captureId=VI)
+        self.run_handle(frame(dict(capture, kind="browser-capture-start")))
+
+        def progress():
+            with store.database() as db:
+                return [tuple(row) for row in db.execute("SELECT id,completed,total FROM browser_capture_progress")]
+
+        self.assertEqual(progress(), [(VI, 0, 0)])
+        self.assertEqual(self.inbox(), [])
+        observed = []
+        with mock.patch.object(native, "write_reply", side_effect=lambda _: observed.append(progress())):
+            self.run_handle(b"".join(map(frame, (capture, chunk, page, finish))))
+        self.assertEqual(observed, [[(VI, 0, 1)], [(VI, 0, 1)], [(VI, 1, 1)]])
+        self.assertEqual(progress(), [])
+        self.assertEqual(len(self.inbox()), 1)
+
+        self.run_handle(frame(dict(capture, kind="browser-capture-start")))
+        self.run_handle(frame({"kind": "browser-capture-stop", "captureId": VI}))
+        self.assertEqual(progress(), [])
+
     def test_browser_capture_saves_images_in_the_selected_root(self):
         destination = self.tmp / "external"
         destination.mkdir()
@@ -303,6 +326,8 @@ class BrowserCaptureTests(NativeCase):
             with self.subTest(packets=packets), mock.patch.object(native, "write_reply"), self.assertRaises(ValueError):
                 self.run_handle(b"".join(map(frame, packets)))
         self.assertEqual(self.inbox(), [])
+        with store.database() as db:
+            self.assertEqual(list(db.execute("SELECT id FROM browser_capture_progress")), [])
         self.assertEqual(list((store.ROOT / "browser-captures").iterdir()), [])
 
     def test_other_readers_keep_their_source_url_and_separate_edition(self):
@@ -416,6 +441,35 @@ class BrowserCaptureTests(NativeCase):
             self.assertNotEqual(original, duplicate)
             self.assertEqual([row[0] for row in db.execute(
                 "SELECT number FROM chapters WHERE work=? ORDER BY number", (original,))], ["11", "11", "12", "13"])
+
+    def test_manhwabuddy_slash_variants_merge_without_redownloading_saved_chapter(self):
+        import mangat_browser_capture as browser
+
+        series = "https://manhwabuddy.com/manhwa/example"
+        capture, chunk, page, finish = self.capture_frames()
+        page.pop("url")
+
+        def receive(number, series_url):
+            request = dict(capture, mode="rendered", source=f"{series}/chapter-{number}/",
+                           chapter=str(number), seriesSource=series_url, batchCapture=True)
+            with mock.patch.object(native, "write_reply"):
+                return self.run_handle(b"".join(map(frame, (request, chunk, page, finish))))[0]
+
+        with mock.patch.object(browser, "manhwabuddy_series", return_value=""):
+            self.assertEqual(receive(202, series + "/")["pages"], 1)
+            self.assertEqual(receive(226, series)["pages"], 1)
+        with store.database() as db:
+            db.execute("UPDATE chapters SET resume=7 WHERE number='226'")
+            saved = tuple(db.execute("SELECT id, pages, resume FROM chapters WHERE number='226'").fetchone())
+
+        self.assertEqual(receive(226, series + "/")["pages"], 1)
+        self.assertEqual(receive(203, "")["pages"], 1)
+        with store.database() as db:
+            canonical = browser.browser_work_id("series:" + series + "/")
+            self.assertEqual(store.canonical_work(db, browser.browser_work_id("series:" + series)), canonical)
+            self.assertEqual([tuple(row) for row in db.execute("SELECT number, work FROM chapters ORDER BY number")],
+                             [(number, canonical) for number in ("202", "203", "226")])
+            self.assertEqual(tuple(db.execute("SELECT id, pages, resume FROM chapters WHERE number='226'").fetchone()), saved)
 
     def test_comix_import_repairs_split_works_by_source_id_and_keeps_progress(self):
         from desktop_qt_ui.mangat_catalog import read_catalog

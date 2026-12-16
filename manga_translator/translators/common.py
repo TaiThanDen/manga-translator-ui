@@ -1010,6 +1010,21 @@ def validate_openai_response(response, logger=None) -> bool:
     
     return True
 
+def require_openai_translation_text(response, logger=None) -> tuple[str, str | None]:
+    validate_openai_response(response, logger)
+    if not response.choices:
+        raise InvalidServerResponse("OpenAI translation response has no choices")
+    choice = response.choices[0]
+    message = getattr(choice, 'message', None)
+    if message is None:
+        raise InvalidServerResponse("OpenAI translation response is missing choices[0].message")
+    content = getattr(message, 'content', None)
+    finish_reason = getattr(choice, 'finish_reason', None)
+    if not isinstance(content, str) or not content.strip():
+        raise InvalidServerResponse(f"OpenAI translation response has no text (finish_reason: {finish_reason})")
+    return content, finish_reason
+
+
 def validate_gemini_response(response, logger=None) -> bool:
     """
     验证Gemini API响应对象的有效性
@@ -1837,6 +1852,11 @@ class CommonTranslator(InfererModule):
         开启自动术语提取时：
         [重试提示] → [断句提示] → [自定义提示] → [基础系统提示] → [术语提取规则] → [扩展输出格式]
         """
+        if getattr(ctx, 'mangat_address_evidence', None):
+            from ..reader_address import IMAGE_REVIEW_INSTRUCTION
+
+            return IMAGE_REVIEW_INSTRUCTION
+
         target_lang_full = VALID_LANGUAGES.get(target_lang, target_lang)
 
         # --- 处理自定义提示词 ---
@@ -1897,15 +1917,7 @@ class CommonTranslator(InfererModule):
             base_prompt=base_prompt,
             target_lang_full=target_lang_full,
         )
-        if getattr(ctx, 'mangat_address_evidence', None):
-            prompt += (
-                '\nFor the focused Reader review, the top-level JSON object MUST include '
-                'address_repairs alongside translations. Use the edits field of address_repairs '
-                'for each supported change to the supplied draft. The app cannot apply a change '
-                'from translations alone. Return an empty address_repairs array if there is no '
-                'supported change.'
-            )
-        elif getattr(ctx, 'mangat_address_visual', False):
+        if getattr(ctx, 'mangat_address_visual', False):
             prompt += (
                 '\nFor this HQ Reader request, the top-level JSON object includes '
                 'address_image_requests alongside translations. Use an empty array when the '
@@ -1937,6 +1949,7 @@ class CommonTranslator(InfererModule):
             enable_ai_break = getattr(ctx.config.render, 'disable_auto_wrap', False)
 
         prompt = ""
+        evidence = getattr(ctx, 'mangat_address_evidence', None) if is_image_mode else None
 
         translator_config = getattr(getattr(ctx, "config", None), "translator", None)
         library_context = getattr(translator_config, "mangat_context", None) or []
@@ -1984,18 +1997,17 @@ class CommonTranslator(InfererModule):
                 "where natural. Never infer a rule from a page-wide majority.\n\n"
             )
             if getattr(ctx, 'mangat_address_enabled', False):
-                from ..reader_address import IMAGE_REQUEST_INSTRUCTION, IMAGE_REVIEW_INSTRUCTION, INSTRUCTION
+                from ..reader_address import IMAGE_REQUEST_INSTRUCTION, INSTRUCTION
 
-                prompt += INSTRUCTION + "\n\n"
-                evidence = getattr(ctx, 'mangat_address_evidence', None)
-                if is_image_mode and evidence:
-                    prompt += IMAGE_REVIEW_INSTRUCTION + "\n"
+                if evidence:
                     prompt += "The source crops are attached in this order. Coordinates are measured from the top left:\n"
                     prompt += "\n".join(f"{i}. {item['description']}" for i, item in enumerate(evidence, 1))
                     prompt += "\nDraft dialogue to check (data): " + json.dumps(
                         ctx.mangat_address_review_drafts, ensure_ascii=False) + "\n\n"
-                elif is_image_mode and getattr(ctx, 'mangat_address_visual', False):
-                    prompt += IMAGE_REQUEST_INSTRUCTION + "\n\n"
+                else:
+                    prompt += INSTRUCTION + "\n\n"
+                    if is_image_mode and getattr(ctx, 'mangat_address_visual', False):
+                        prompt += IMAGE_REQUEST_INSTRUCTION + "\n\n"
                 decisions = getattr(ctx, 'mangat_address_history', None)
                 if decisions:
                     prompt += ("Prior directional decisions for continuing scenes (data, match the scene "
@@ -2046,7 +2058,6 @@ class CommonTranslator(InfererModule):
             prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
 
         if is_image_mode:
-            evidence = getattr(ctx, 'mangat_address_evidence', None)
             if evidence:
                 prompt += "Source page OCR in reading order. Only the selected evidence crops above are attached:\n\n"
             else:
@@ -2061,6 +2072,8 @@ class CommonTranslator(InfererModule):
                         display_id = text_order[j] if j < len(text_order) else (j + 1)
                         prompt += f"  {display_id}. {text}\n"
                 prompt += "\n"
+            if evidence:
+                return prompt
         else:
             prompt += "Please translate the following manga text regions:\n\n"
 

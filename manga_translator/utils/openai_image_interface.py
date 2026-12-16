@@ -25,6 +25,12 @@ _IMAGE_API_BACKEND_OPENROUTER = "openrouter"
 _OPENROUTER_DEFAULT_MAX_TOKENS = 2048
 
 
+class ImageEditHTTPError(RuntimeError):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 async def request_openai_image_with_fallback(
     *,
     session,
@@ -41,6 +47,7 @@ async def request_openai_image_with_fallback(
     logger,
     extra_images: Optional[list[dict]] = None,
     extra_request_params: Optional[dict] = None,
+    mask_bytes: Optional[bytes] = None,
 ) -> Image.Image:
     from curl_cffi import CurlMime
 
@@ -57,7 +64,7 @@ async def request_openai_image_with_fallback(
     extra_images = extra_images or []
     extra_request_params = _normalize_extra_request_params(extra_request_params)
     cache_key = (base_url, model_name)
-    candidate_interfaces = _build_candidate_interfaces(
+    candidate_interfaces = ["images/edits"] if mask_bytes is not None else _build_candidate_interfaces(
         cache_key=cache_key,
         has_extra_images=bool(extra_images),
         base_url=base_url,
@@ -69,7 +76,9 @@ async def request_openai_image_with_fallback(
         next_interface_name = candidate_interfaces[index + 1] if index + 1 < len(candidate_interfaces) else None
         if interface_name == "images/edits":
             backend = _detect_image_api_backend(base_url)
-            if extra_images and backend != _IMAGE_API_BACKEND_XAI:
+            if mask_bytes is not None and backend == _IMAGE_API_BACKEND_XAI:
+                raise ValueError("This image endpoint does not accept an OpenAI multipart edit mask.")
+            if mask_bytes is None and extra_images and backend != _IMAGE_API_BACKEND_XAI:
                 errors.append("images/edits skipped because reference images require chat/completions")
                 continue
             if backend == _IMAGE_API_BACKEND_XAI:
@@ -89,27 +98,28 @@ async def request_openai_image_with_fallback(
                 )
             else:
                 multipart = CurlMime()
-                multipart.addpart(
-                    name="image",
-                    filename=filename,
-                    content_type="image/png",
-                    data=image_bytes,
-                )
                 try:
+                    image_part = "image[]" if extra_images else "image"
+                    multipart.addpart(name=image_part, filename=filename, content_type="image/png",
+                                      data=image_bytes)
+                    for index, reference in enumerate(extra_images, 1):
+                        multipart.addpart(name=image_part, filename=f"reference-{index}.png",
+                                          content_type="image/png", data=reference["image_bytes"])
                     request_data = {
                         "model": model_name,
                         "prompt": prompt_text,
                         "response_format": "b64_json",
                     }
-                    if extra_request_params:
-                        request_data.update(
-                            {
-                                key: json.dumps(value, ensure_ascii=False)
-                                if isinstance(value, (dict, list))
-                                else value
-                                for key, value in extra_request_params.items()
-                            }
-                        )
+                    request_data.update({
+                        key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                        for key, value in extra_request_params.items()
+                    })
+                    if mask_bytes is not None:
+                        request_data["size"] = "1024x1024"
+                        request_data.pop("mask", None)
+                        request_data.pop("response_format", None)
+                        multipart.addpart(name="mask", filename="mask.png", content_type="image/png",
+                                          data=mask_bytes)
                     response = await session.post(
                         f"{base_url}/images/edits",
                         headers=headers,
@@ -133,12 +143,13 @@ async def request_openai_image_with_fallback(
                     fetch_remote_image=fetch_remote_image,
                 )
                 if image is not None:
-                    _OPENAI_IMAGE_INTERFACE_CACHE[cache_key] = interface_name
+                    if mask_bytes is None:
+                        _OPENAI_IMAGE_INTERFACE_CACHE[cache_key] = interface_name
                     return image
                 errors.append("images/edits returned 200 but did not contain image data")
                 continue
 
-            if _should_try_next_interface(response.status_code, response.text):
+            if mask_bytes is None and _should_try_next_interface(response.status_code, response.text):
                 _log_fallback(
                     logger=logger,
                     provider_name=provider_name,
@@ -149,11 +160,14 @@ async def request_openai_image_with_fallback(
                 errors.append(f"images/edits HTTP {response.status_code}")
                 continue
 
-            raise RuntimeError(
+            message = (
                 f"{provider_name} request failed at {base_url}/images/edits "
                 f"with status {response.status_code}: "
                 f"{_response_text_preview(response.text)}"
             )
+            if mask_bytes is not None:
+                raise ImageEditHTTPError(response.status_code, message)
+            raise RuntimeError(message)
 
         if interface_name == "images/generations":
             generation_candidates = _build_generation_request_candidates(
@@ -338,6 +352,8 @@ async def request_openai_image_with_fallback(
             f"{_response_text_preview(response.text)}"
         )
 
+    if mask_bytes is not None:
+        raise RuntimeError(f"{provider_name} /images/edits did not return an edited image.")
     attempts = ", ".join(errors) if errors else "no compatible image interface responded"
     raise RuntimeError(
         f"{provider_name} could not find a compatible image output interface under {base_url}. "

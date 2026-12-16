@@ -1,3 +1,4 @@
+importScripts('art.js');
 importScripts('locale.js', 'common.js', 'mangadex_tab.js', 'mangaplus_tab.js', 'reader_tab.js', 'reader_guide.js', 'web_batch.js');
 
 const mangaDex = 'https://mangadex.org/*';
@@ -32,6 +33,9 @@ const menus = [
   {
     id: 'translate', title: 'Dịch trong MangaT', contexts: ['page', 'link', 'image'],
     documentUrlPatterns: [mangaDex]
+  },
+  {
+    id: 'art-reference', title: 'Dùng ảnh đối chiếu trong MangaT', contexts: ['image']
   },
   {
     id: 'web-translate', title: 'Dịch chương này trong MangaT', contexts: ['page', 'link', 'image'],
@@ -109,6 +113,23 @@ async function metadata(item) {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === 'art-reference') {
+    try {
+      const {artJob} = await chrome.storage.session.get('artJob');
+      if (!artJob) throw Error('Mở tìm ảnh từ MangaT trước.');
+      const url = new URL(info.srcUrl);
+      if (url.protocol !== 'https:') throw Error('Hãy tải ảnh rồi chọn trong trang tìm ảnh MangaT.');
+      if (!await chrome.permissions.request({origins:[url.origin+'/*']})) throw Error('Thiếu quyền đọc ảnh.');
+      const result = await fetch(url.href, {credentials:'omit', referrerPolicy:'no-referrer'});
+      if (!result.ok) throw Error('Không tải được ảnh.');
+      await sendArt(await createImageBitmap(await result.blob()), artJob);
+      await chrome.action.setBadgeText({text:'OK'});
+    } catch (error) {
+      await chrome.action.setBadgeText({text:'!'});
+      await chrome.action.setTitle({title:error.message});
+    }
+    return;
+  }
   await syncLanguage();
   const item = MT.parsePage(info.linkUrl) || MT.parsePage(info.pageUrl);
   let message = MTLocale.t('Hãy mở trang truyện/chương MangaDex hoặc bấm phải vào link chương.');

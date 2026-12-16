@@ -146,6 +146,10 @@ def database():
                 job INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE,
                 completed INTEGER NOT NULL, total INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS browser_capture_progress (
+                id TEXT PRIMARY KEY, work TEXT NOT NULL,
+                completed INTEGER NOT NULL, total INTEGER NOT NULL, expires INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS works (
                 id TEXT PRIMARY KEY, title TEXT, cover TEXT, original_lang TEXT,
                 description TEXT, updated TEXT DEFAULT CURRENT_TIMESTAMP
@@ -195,6 +199,11 @@ def database():
             CREATE TABLE IF NOT EXISTS reader_global_lettering_samples (
                 language TEXT NOT NULL, appearance TEXT NOT NULL, style TEXT NOT NULL,
                 PRIMARY KEY(language, appearance)
+            );
+            CREATE TABLE IF NOT EXISTS reader_ocr_styles (
+                chapter TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL, revision TEXT NOT NULL, style TEXT NOT NULL,
+                PRIMARY KEY(chapter, style)
             );
             CREATE TABLE IF NOT EXISTS memory_sources (
                 memory_id INTEGER PRIMARY KEY REFERENCES memory(id),

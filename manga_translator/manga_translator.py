@@ -3,10 +3,16 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 import time
 import traceback
 import unicodedata
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from io import BytesIO
 from itertools import groupby
+from pathlib import Path
 from typing import Any, List, Optional
 
 import cv2
@@ -18,10 +24,14 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
+from .api_key_rotation import APIRotationExhaustedError
 from .config import Colorizer, Config, Detector, Inpainter, Ocr, Renderer, Translator
+from .image_formats import resolve_pil_image_format
 from . import reader_address
+from .reader_ocr_memory import accepted_crops, learned_crops
 from .reader_text import (
     ReaderBalloons,
+    add_dark_dialogue_rooms,
     accept_ocr_retries,
     accept_padded_ocr,
     flat_dialogue_cleanup,
@@ -653,6 +663,8 @@ class MangaTranslator:
         overwrite: bool = True,
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
+        *,
+        encoded_png: Optional[bytes] = None,
     ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
@@ -665,29 +677,46 @@ class MangaTranslator:
             mode_label: 模式标签（用于日志）
             
         Returns:
-            True when saved, None when a post-plan race created the output, otherwise False.
+            True when saved, None when a post-plan race created the output.
         """
         if not overwrite and os.path.exists(output_path):
             logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
             return None
         
+        output = Path(output_path)
+        temporary = None
         try:
-            save_pil_image(
-                image,
-                output_path,
-                source_image=source_image,
-                quality=self.save_quality,
-            )
-            logger.info(f"  -> ✅ [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
-            
-            # 更新翻译映射表
-            self._update_translation_map(image_path, output_path)
-            return True
-        except Exception as e:
-            logger.error(f"Error saving image to {output_path}: {e}")
-            return False
+            with tempfile.NamedTemporaryFile(dir=output.parent, prefix='.mangat-', suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                if encoded_png is None:
+                    save_pil_image(image, stream, source_image=source_image, quality=self.save_quality,
+                                   format=resolve_pil_image_format(output_path))
+                else:
+                    stream.write(encoded_png)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if overwrite:
+                os.replace(temporary, output)
+            else:
+                try:
+                    if os.name == 'nt':
+                        os.rename(temporary, output)
+                    else:
+                        os.link(temporary, output)
+                except FileExistsError:
+                    return None
+        except OSError as error:
+            raise RuntimeError(f"{output.name}: {error.strerror or error}") from error
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+        logger.info(f"  -> ✅ [{mode_label}] Saved successfully: {output.name}")
+        self._update_translation_map(image_path, output_path)
+        return True
     
-    def _save_and_cleanup_context(self, ctx: Context, save_info: dict, config: Config = None, mode_label: str = "BATCH") -> bool:
+    def _save_and_cleanup_context(self, ctx: Context, save_info: dict, config: Config = None,
+                                  mode_label: str = "BATCH", *, encoded_png: Optional[bytes] = None) -> bool:
         """
         统一的保存和清理方法：保存翻译结果、导出PSD并清理内存
         
@@ -719,6 +748,7 @@ class MangaTranslator:
                 overwrite,
                 mode_label,
                 source_image=ctx.input,
+                encoded_png=encoded_png,
             )
             if success is None:
                 ctx.output_path = final_output_path
@@ -726,16 +756,9 @@ class MangaTranslator:
                 ctx.skipped = True
                 ctx.skip_reason = 'existing_output_race'
                 ctx.skip_message = f"Output file appeared during processing: {os.path.basename(final_output_path)}"
-            elif success:
+            else:
                 ctx.output_path = final_output_path
                 ctx.success = True
-            else:
-                ctx.output_path = None
-                self._mark_context_failure(
-                    ctx,
-                    RuntimeError(f"Failed to save output file: {os.path.basename(final_output_path)}"),
-                    stage='saving',
-                )
             
             # 导出可编辑PSD（如果启用）
             if success and config and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
@@ -755,14 +778,14 @@ class MangaTranslator:
                 except Exception as psd_err:
                     logger.error(f"Error exporting PSD for {os.path.basename(ctx.image_name)}: {psd_err}")
             
-            # ✅ 保存后立即清理result以释放内存
-            ctx.result = None
-            
             return bool(ctx.success)
         except Exception as e:
             logger.error(f"Error in _save_and_cleanup_context: {e}")
+            ctx.output_path = None
             self._mark_context_failure(ctx, e, stage='saving')
             return False
+        finally:
+            ctx.result = None
 
     def _save_text_to_file(self, image_path: str, ctx: Context, config: Config = None) -> bool:
         """保存/回写文本区域到JSON（含translation、font_size等渲染后字段），使用新的目录结构"""
@@ -2558,27 +2581,39 @@ class MangaTranslator:
         ctx.error = ctx.translation_error
         return ctx
 
-    def _materialize_batch_inputs(self, batch_items: List[tuple]) -> tuple[list[tuple], list[Context]]:
+    def _materialize_batch_inputs(self, batch_items: List[tuple], *, decode_workers: int = 1) -> tuple[list[tuple], list[Context]]:
         """
         Lazily load path-based items so batching stays under backend control.
         """
         loaded_items: list[tuple] = []
         load_errors: list[Context] = []
 
-        for image_or_path, config in batch_items:
+        def load(item):
+            image_or_path, config = item
             if isinstance(image_or_path, str):
-                image_path = image_or_path
                 try:
-                    with open(image_path, 'rb') as f:
+                    with open(image_or_path, 'rb') as f:
                         image = open_pil_image(f, eager=True)
-                    image.name = image_path
-                    loaded_items.append((image, config))
+                    image.name = image_or_path
                 except Exception as exc:
-                    logger.error(f"Failed to load image {image_path}: {exc}")
-                    load_errors.append(self._build_image_load_error_context(image_path, exc, config))
-                continue
+                    return None, exc
+                return image, None
+            return image_or_path, None
 
-            loaded_items.append((image_or_path, config))
+        def collect(decoded):
+            for (image_or_path, config), (image, error) in zip(batch_items, decoded):
+                if error is not None:
+                    logger.error("Failed to load image %s: %s", image_or_path, error)
+                    load_errors.append(self._build_image_load_error_context(image_or_path, error, config))
+                else:
+                    loaded_items.append((image, config))
+
+        worker_count = min(decode_workers, sum(isinstance(source, str) for source, _ in batch_items))
+        if worker_count > 1:
+            with ThreadPoolExecutor(worker_count, thread_name_prefix='reader-decode') as executor:
+                collect(executor.map(load, batch_items))
+        else:
+            collect(map(load, batch_items))
 
         return loaded_items, load_errors
 
@@ -2704,7 +2739,7 @@ class MangaTranslator:
                 runtime_config=config,
                 bubble_mask=ctx.bubble_mask,
                 cancel_check=self._cancel_check_callback,
-            )
+            ) if ctx.textlines else []
 
             # --- BEGIN: HYBRID OCR LOGIC ---
             if config.ocr.use_hybrid_ocr:
@@ -2756,27 +2791,19 @@ class MangaTranslator:
                     self._cleanup_gpu_memory()
             # --- END: HYBRID OCR LOGIC ---
 
-            if (config.render.mangat_reader_dialogue_style and primary_ocr_engine == Ocr.ocr48px
-                    and ctx.bubble_mask is not None):
-                letters = ''.join(line.text for line in textlines if line.text)
-                latin = sum(c.isascii() and c.isalpha() for c in letters)
-                if latin >= .7 * max(1, sum(c.isalpha() for c in letters)):
-                    padded = padded_ocr_trials(ctx.img_rgb, textlines, ocr_prob_threshold)
-                    if padded:
-                        retries = await dispatch_ocr(
-                            primary_ocr_engine, ctx.img_rgb, [quad for trials in padded.values() for quad in trials],
-                            config.ocr, self.device, runtime_config=config, bubble_mask=ctx.bubble_mask,
-                        )
-                        textlines = accept_padded_ocr(textlines, padded, retries, ocr_prob_threshold)
-                    proposals = proposed_ocr_lines(ctx.img_rgb, ReaderBalloons(ctx.bubble_mask), textlines)
-                    if proposals:
-                        before = len(textlines)
-                        retries = await dispatch_ocr(
-                            primary_ocr_engine, ctx.img_rgb, [quad for quad, _ in proposals],
-                            config.ocr, self.device, runtime_config=config, bubble_mask=ctx.bubble_mask,
-                        )
-                        textlines = accept_ocr_retries(textlines, retries, proposals, ocr_prob_threshold)
-                        logger.info(f"Reader OCR retry: {len(proposals)} crops, {len(textlines) - before} added rows")
+            if self._reader_ocr_review_available(config, ctx):
+                try:
+                    textlines = await self._review_reader_ocr(config, ctx, textlines, ocr_prob_threshold)
+                except Exception as exc:
+                    logger.warning("Reader OCR review unavailable: %s", exc)
+
+            if self._remembered_ocr_available(config, ctx):
+                self._check_cancelled()
+                try:
+                    textlines = await self._retry_remembered_ocr(config, ctx, textlines, ocr_prob_threshold)
+                except Exception as exc:
+                    self._check_cancelled()
+                    logger.warning("Reader OCR style retry unavailable: %s", exc)
 
         finally:
             # 恢复环境变量
@@ -2786,6 +2813,83 @@ class MangaTranslator:
                 del os.environ['MANGA_OCR_RESULT_DIR']
 
         return self._filter_ocr_textlines(config, textlines, ocr_prob_threshold)
+
+    async def _review_reader_ocr(self, config, ctx, textlines, threshold):
+        letters = ''.join(line.text for line in textlines if line.text)
+        latin = sum(c.isascii() and c.isalpha() for c in letters)
+        if letters and latin < .7 * max(1, sum(c.isalpha() for c in letters)):
+            return textlines
+
+        local_primary = config.ocr.ocr == Ocr.ocr48px
+        device = self.device if local_primary else 'cpu'
+        padded = padded_ocr_trials(ctx.img_rgb, textlines, threshold) if local_primary else {}
+        if padded:
+            self._check_cancelled()
+            retries = await dispatch_ocr(
+                Ocr.ocr48px, ctx.img_rgb, [quad for trials in padded.values() for quad in trials],
+                config.ocr, device, runtime_config=config, bubble_mask=ctx.bubble_mask,
+            )
+            textlines = accept_padded_ocr(textlines, padded, retries, threshold)
+
+        proposals = proposed_ocr_lines(ctx.img_rgb, ReaderBalloons(ctx.bubble_mask), textlines)
+        if not proposals:
+            return textlines
+        self._check_cancelled()
+        self._model_usage_timestamps[("ocr", Ocr.ocr48px)] = time.time()
+        retries = await dispatch_ocr(
+            Ocr.ocr48px, ctx.img_rgb, [quad for quad, _ in proposals],
+            config.ocr, device, runtime_config=config, bubble_mask=ctx.bubble_mask,
+        )
+        reviewed = accept_ocr_retries(textlines, retries, proposals, threshold)
+        logger.info("Reader OCR review: %d crops, %d added rows", len(proposals), len(reviewed) - len(textlines))
+        if reviewed and ctx.mask_raw is None:
+            ctx.mask_raw = build_mask_from_textlines(ctx.img_rgb.shape, reviewed)
+        return reviewed
+
+    def _reader_ocr_review_available(self, config, ctx):
+        if (not config.render.mangat_reader_dialogue_style or self.load_text
+                or config.detector.detector == Detector.none
+                or ctx.used_imported_yolo_labels or ctx.bubble_mask is None):
+            return False
+        if config.ocr.ocr == Ocr.ocr48px and ctx.textlines:
+            return True
+        return self._local_reader_ocr_available()
+
+    @staticmethod
+    def _local_reader_ocr_available():
+        model_dir = os.path.join(BASE_PATH, 'models', 'ocr')
+        return all(os.path.isfile(os.path.join(model_dir, name))
+                   for name in ('ocr_ar_48px.ckpt', 'alphabet-all-v7.txt'))
+
+    def _remembered_ocr_available(self, config, ctx):
+        return (bool(config.ocr.mangat_reader_ocr_styles)
+                and not self.load_text and config.detector.detector != Detector.none
+                and not ctx.used_imported_yolo_labels
+                and (config.ocr.ocr == Ocr.ocr48px or self._local_reader_ocr_available()))
+
+    async def _retry_remembered_ocr(self, config, ctx, textlines, threshold):
+        proposals = learned_crops(ctx.img_rgb, config.ocr.mangat_reader_ocr_styles, textlines, threshold)
+        if not proposals:
+            return textlines
+        self._check_cancelled()
+        self._model_usage_timestamps[("ocr", Ocr.ocr48px)] = time.time()
+        retry_config = config.ocr.model_copy(update={"ignore_bubble": 0, "use_model_bubble_filter": False})
+        retries = await dispatch_ocr(
+            Ocr.ocr48px, ctx.img_rgb, proposals, retry_config,
+            self.device if config.ocr.ocr == Ocr.ocr48px else 'cpu',
+            runtime_config=config, bubble_mask=ctx.bubble_mask, cancel_check=self._cancel_check_callback,
+        )
+        additions = accepted_crops(proposals, retries, threshold)
+        if not additions:
+            return textlines
+        raw = build_mask_from_textlines(ctx.img_rgb.shape, additions)
+        if ctx.mask_raw is not None:
+            raw = cv2.bitwise_or(raw, ctx.mask_raw)
+        if ctx.mask is not None:
+            raw = cv2.bitwise_or(raw, ctx.mask)
+        ctx.mask_raw, ctx.mask = raw, None
+        logger.info("Reader OCR style retry: %d crops, %d recovered rows", len(proposals), len(additions))
+        return [*textlines, *additions]
 
     async def _run_textline_merge(self, config: Config, ctx: Context):
         current_time = time.time()
@@ -3111,8 +3215,11 @@ class MangaTranslator:
                 "translation": translated_text,
                 "original_region_count": self._get_context_region_count(region),
             })
-            note = reader_address.checked_note(getattr(region, 'mangat_address_decision', None), translated_text)
+            decision = getattr(region, 'mangat_address_decision', None)
+            note = reader_address.checked_note(decision, translated_text)
             if note:
+                if decision.get('image_reviewed') is True:
+                    note['image_reviewed'] = True
                 entries[-1]['address_decision'] = note
 
         return entries
@@ -3363,9 +3470,10 @@ class MangaTranslator:
         text_regions = getattr(ctx, 'text_regions', None) or []
         reader_cleanup = (
             bool(getattr(getattr(config, 'render', None), 'mangat_reader_dialogue_style', False))
-            and not self.load_text and getattr(ctx, 'bubble_mask', None) is not None and bool(text_regions)
+            and not self.load_text and bool(text_regions)
         )
         if reader_cleanup:
+            ctx.bubble_mask = add_dark_dialogue_rooms(ctx.img_rgb, ctx.bubble_mask, text_regions)
             bubbles = ReaderBalloons(ctx.bubble_mask)
             img_for_inpaint, mask_for_inpaint, flat_mask = flat_dialogue_cleanup(
                 ctx.img_rgb, ctx.mask, bubbles, text_regions,
@@ -3489,7 +3597,13 @@ class MangaTranslator:
             raise RuntimeError("Rendering requires a final inpainted image")
 
         ctx.img_render_alpha = None
-        if config.render.renderer == Renderer.none:
+        render_regions = ctx.text_regions
+        if ctx.reader_cleanup_mask is not None:
+            render_regions = [
+                region for region in render_regions
+                if (region.reader_layout_fallback or {}).get('reason') != 'outside_balloon'
+            ]
+        if config.render.renderer == Renderer.none or not render_regions:
             output = render_base_img
         else:
             # Request debug image for balloon_fill mode when verbose
@@ -3499,7 +3613,7 @@ class MangaTranslator:
                 render_alpha = np.zeros(render_base_img.shape[:2], dtype=np.uint8)
             result = await dispatch_rendering(
                 render_base_img,
-                ctx.text_regions,
+                render_regions,
                 config,
                 ctx.img_rgb,
                 return_debug_img=need_debug_img,
@@ -5026,7 +5140,8 @@ class MangaTranslator:
             logger.info(f"Heatmap generated (shape: {heatmap.shape}), saving to mask_raw.png")
             imwrite_unicode(self._result_path('mask_raw.png'), heatmap, logger)
 
-        if not ctx.textlines:
+        if (not ctx.textlines and not self._reader_ocr_review_available(config, ctx)
+                and not self._remembered_ocr_available(config, ctx)):
             await self._report_progress('skip-no-regions', True)
             ctx.result = ctx.upscaled
             ctx.text_regions = []  # 设置为空列表，以便保存空的JSON
@@ -5536,13 +5651,24 @@ class MangaTranslator:
         if getattr(ctx, 'mangat_address_visual', False):
             from .reader_address_images import select_evidence
 
-            requests = dict(ctx.mangat_address_requests or {})
-            for index in (*targets, *borrowed, *suspects):
-                requests.setdefault(index, 'previous' if index in borrowed else 'panel')
-            for index, view in reader_address.visual_review_candidates(
+            requests = reader_address.visual_review_candidates(ctx.high_quality_batch_data, decisions, original)
+            attributions, switches = reader_address.role_review_candidates(
                 ctx.high_quality_batch_data, decisions, original,
-            ).items():
+            )
+            for index, view in attributions.items():
                 requests.setdefault(index, view)
+            for index, view in (ctx.mangat_address_requests or {}).items():
+                if index not in requests or view == 'previous':
+                    requests[index] = view
+            for index in (*targets, *borrowed):
+                requests.setdefault(index, 'previous' if index in borrowed else 'panel')
+            for index, view in reader_address.unlabelled_exchange_candidates(
+                    ctx.high_quality_batch_data, decisions, original).items():
+                requests.setdefault(index, view)
+            for index, view in switches.items():
+                requests.setdefault(index, view)
+            for index in suspects:
+                requests.setdefault(index, 'panel')
             if requests:
                 evidence, visual_ids = select_evidence(ctx.high_quality_batch_data, requests)
                 self._check_cancelled()
@@ -5551,6 +5677,7 @@ class MangaTranslator:
                     ctx.mangat_address_review_drafts = {index: original[index - 1] for index in sorted(visual_ids)}
                     ctx.mangat_address_image_sent = False
                     ctx.mangat_address_repairs = []
+                    logger.info('Reader image address review: bubble IDs %s, %d crops', sorted(visual_ids), len(evidence))
                 # The signals select crops; they do not decide how to rewrite the dialogue.
                 # A valid "mẹ" beside a child's "Mom" is one example of a false parent-title flag.
                 targets, borrowed, suspects = {}, {}, {}
@@ -5565,7 +5692,17 @@ class MangaTranslator:
                 self._check_cancelled()
                 logger.info('Reader dialogue review unavailable (%s)', type(exc).__name__)
             else:
-                if len(reviewed) == len(translations) and (not visual_ids or ctx.mangat_address_image_sent):
+                if visual_ids:
+                    if ctx.mangat_address_image_sent:
+                        repairs = reader_address.checked_image_repairs(ctx.mangat_address_repairs, visual_ids, original)
+                        for index, (text, note) in repairs.items():
+                            translations[index - 1] = text
+                            if note['self'] or note['address']:
+                                decisions[index] = note
+                            else:
+                                decisions.pop(index, None)
+                        logger.info('Reader image address review accepted bubble IDs %s', sorted(repairs))
+                elif len(reviewed) == len(translations):
                     for index, expected in targets.items():
                         note = ctx.mangat_address_reply.get(index)
                         if (note and reader_address.direction(note) == reader_address.direction(expected)
@@ -5581,15 +5718,6 @@ class MangaTranslator:
                         translations[index - 1] = text
                         if suspects[index]['reason'] == 'alternate address':
                             decisions[index] = ctx.mangat_address_reply[index]
-                    if visual_ids:
-                        for index, (text, note) in reader_address.checked_image_repairs(
-                            ctx.mangat_address_repairs, visual_ids, original,
-                        ).items():
-                            translations[index - 1] = text
-                            if note['self'] or note['address']:
-                                decisions[index] = note
-                            else:
-                                decisions.pop(index, None)
             finally:
                 ctx.mangat_address_review = {}
                 ctx.mangat_parent_title_review = []
@@ -6235,6 +6363,7 @@ class MangaTranslator:
                     logger.warning('Reader page checkpoints unavailable: %s', exc)
 
         max_batch = min(10, resolved_batch_size) if adaptive_limit else resolved_batch_size
+        service_batch_limit = max_batch
         boundaries = slice_batch_indices(
             images_with_configs, max_batch, self._resume_context_pages, self._resume_context_order,
         )
@@ -6253,7 +6382,7 @@ class MangaTranslator:
                         start += 1
                         continue
                     capacity = (1 if start == 0 else adaptive_limit(max_batch)) if adaptive_limit else max_batch
-                    end = min(stop, start + capacity)
+                    end = min(stop, start + min(capacity, service_batch_limit))
                     if priority is not None and start < priority < end:
                         end = priority
                     yield start, end
@@ -6265,8 +6394,8 @@ class MangaTranslator:
             current_batch_items = images_with_configs[batch_start:batch_end]
             self._append_resume_context_before(input_path(current_batch_items[0]))
             start, end = global_offset + batch_start + 1, global_offset + batch_end
-            if adaptive_limit:
-                logger.info("Adaptive Reader batch %s (images %s-%s)", batch_num, start, end)
+            if adaptive_limit or service_batch_limit < max_batch:
+                logger.info("Reader batch %s (images %s-%s)", batch_num, start, end)
             else:
                 logger.info("Processing rolling batch %s/%s (images %s-%s)", batch_num, len(boundaries), start, end)
 
@@ -6276,7 +6405,9 @@ class MangaTranslator:
                 preprocessed_contexts.extend(prefetched)
                 current_batch_items = current_batch_items[1:]
                 prefetched = None
-            preprocessed_contexts.extend(await self._prepare_hq_pages(current_batch_items, checkpoints))
+            preprocessed_contexts.extend(await self._prepare_hq_pages(
+                current_batch_items, checkpoints, reader=reader is not None,
+            ))
 
             next_item = images_with_configs[batch_end:batch_end + 1] if batch_end != priority else []
 
@@ -6306,11 +6437,13 @@ class MangaTranslator:
                             prefetched = cached[0]
 
             async def translate_groups(group, *, allow_prefetch=False):
+                nonlocal service_batch_limit
                 try:
                     await translate_group(group, allow_prefetch=allow_prefetch)
                 except Exception as exc:
                     if reader is not None and len(group) > 1 and self._is_reader_batch_service_error(exc):
                         middle = len(group) // 2
+                        service_batch_limit = min(service_batch_limit, middle)
                         logger.info("Splitting Reader translation batch after a service error: %s + %s pages",
                                     middle, len(group) - middle)
                         for half in (group[:middle], group[middle:]):
@@ -6370,57 +6503,9 @@ class MangaTranslator:
                 
                     continue # BUG FIX: Continue to the next batch instead of returning
 
-                # 阶段三：渲染并保存当前批次
-                for ctx, config in group:
-                    # 检查是否被取消
-                    await asyncio.sleep(0)
-                    self._check_cancelled()  # 检查取消标志
-                    if getattr(ctx, 'translation_error', None):
-                        results.append(ctx)
-                        await report_completed_image_progress()
-                        continue
-                    try:
-                        if hasattr(ctx, 'input'):
-                            from .utils.generic import get_image_md5
-                            image_md5 = get_image_md5(ctx.input)
-                            if not self._restore_image_context(image_md5):
-                                self._set_image_context(config, ctx.input)
-                    
-                        # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
-                        if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
-                            ctx = await self._complete_translation_pipeline(ctx, config)
-                    
-                        # --- BEGIN SAVE LOGIC ---
-                        if save_info and ctx.result:
-                            try:
-                                self._save_and_cleanup_context(ctx, save_info, config, "HQ")
-                            except Exception as save_err:
-                                logger.error(f"Error saving high-quality result for {os.path.basename(ctx.image_name)}: {save_err}")
-                                import traceback
-                                logger.error(traceback.format_exc())
-                        # --- END SAVE LOGIC ---
-
-                        # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                        if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
-                            # 使用循环变量中的config，而不是从ctx中获取
-                            self._save_text_to_file(ctx.image_name, ctx, config)
-
-                        # ✅ 标记成功
-                        if not save_info:
-                            ctx.success = True
-                        # ✅ 清理中间处理图像（保留text_regions等元数据）
-                        self._cleanup_context_memory(ctx, keep_result=True)
-
-                        results.append(ctx)
-                        await report_completed_image_progress()
-                    except Exception as e:
-                        logger.error(f"Error rendering image: {e}")
-                        if not self.ignore_errors:
-                            raise RuntimeError(f"Rendering failed for {os.path.basename(ctx.image_name) if hasattr(ctx, 'image_name') else 'Unknown'}: {e}") from e
-                        ctx = self._mark_context_failure(ctx, e, stage='rendering')
-                        results.append(ctx)
-                        await report_completed_image_progress()
-            
+                await self._render_hq_group(
+                    group, save_info, reader is not None, results, report_completed_image_progress,
+                )
 
             if batch_num == 1 and priority is not None:
                 # Keep the early result out of earlier pages' history. Introduce it
@@ -6445,20 +6530,112 @@ class MangaTranslator:
         return results
 
     @staticmethod
+    def _encode_reader_png(image, source_image):
+        with BytesIO() as stream:
+            save_pil_image(image, stream, source_image=source_image, format='PNG')
+            return stream.getvalue()
+
+    async def _render_hq_group(self, group, save_info, reader, results, report_progress):
+        max_encodes = 10
+        output_format = (save_info or {}).get('format') or ''
+        output_format = output_format.strip().lower()
+        if output_format == 'none':
+            output_format = ''
+        use_encoder = reader and len(group) > 1 and output_format in ('', 'png')
+        encoder = ThreadPoolExecutor(max_encodes, thread_name_prefix='reader-png') if use_encoder else nullcontext()
+        pending = deque()
+
+        async def render_error(ctx, exc):
+            logger.error("Error rendering image: %s", exc)
+            if not self.ignore_errors:
+                name = os.path.basename(getattr(ctx, 'image_name', '') or 'Unknown')
+                raise RuntimeError(f"Rendering failed for {name}: {exc}") from exc
+            results.append(self._mark_context_failure(ctx, exc, stage='rendering'))
+            await report_progress()
+
+        async def finish(ctx, config, encoding=None):
+            try:
+                if save_info and ctx.result:
+                    encoded = None
+                    if encoding is not None:
+                        try:
+                            encoded = encoding.result()
+                        except Exception:
+                            logger.debug("Retrying PNG save on the calling thread", exc_info=True)
+                    self._save_and_cleanup_context(ctx, save_info, config, "HQ", encoded_png=encoded)
+                if (not ctx.skipped and (self.save_text or self.text_output_file)
+                        and ctx.text_regions is not None and ctx.image_name):
+                    self._save_text_to_file(ctx.image_name, ctx, config)
+                if not save_info:
+                    ctx.success = True
+                self._cleanup_context_memory(ctx, keep_result=True)
+            except Exception as exc:
+                await render_error(ctx, exc)
+                return
+            results.append(ctx)
+            await report_progress()
+
+        with encoder as pool:
+            try:
+                for ctx, config in group:
+                    await asyncio.sleep(0)
+                    self._check_cancelled()
+                    while pending and (len(pending) >= max_encodes or pending[0][2].done()):
+                        await finish(*pending.popleft())
+                    if ctx.translation_error:
+                        while pending:
+                            await finish(*pending.popleft())
+                        results.append(ctx)
+                        await report_progress()
+                        continue
+                    try:
+                        if hasattr(ctx, 'input'):
+                            from .utils.generic import get_image_md5
+                            if not self._restore_image_context(get_image_md5(ctx.input)):
+                                self._set_image_context(config, ctx.input)
+                        if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
+                            ctx = await self._complete_translation_pipeline(ctx, config)
+                    except Exception as exc:
+                        while pending:
+                            await finish(*pending.popleft())
+                        await render_error(ctx, exc)
+                        continue
+
+                    suffix = os.path.splitext(ctx.image_name or '')[1].lower()
+                    png_output = output_format == 'png' or (not output_format and suffix == '.png')
+                    if pool is not None and ctx.result and png_output:
+                        encoding = pool.submit(self._encode_reader_png, ctx.result, ctx.input)
+                        pending.append((ctx, config, encoding))
+                    else:
+                        while pending:
+                            await finish(*pending.popleft())
+                        await finish(ctx, config)
+            finally:
+                while pending:
+                    await finish(*pending.popleft())
+
+    @staticmethod
     def _is_reader_batch_service_error(exc):
         seen = set()
-        while exc is not None and id(exc) not in seen:
+        pending = [exc]
+        while pending:
+            exc = pending.pop()
+            if exc is None or id(exc) in seen:
+                continue
             seen.add(id(exc))
             if (isinstance(exc, TimeoutError) or getattr(exc, 'status_code', None) in (502, 503, 504)
                     or re.search(r'\b(?:status|HTTP)\s+(?:502|503|504)\b', str(exc), re.IGNORECASE)):
                 return True
-            exc = exc.__cause__ or exc.__context__
+            if isinstance(exc, APIRotationExhaustedError):
+                pending.extend(exc.candidate_errors)
+            pending.append(exc.__cause__ or exc.__context__)
         return False
 
-    async def _prepare_hq_pages(self, items, checkpoints):
+    async def _prepare_hq_pages(self, items, checkpoints, *, reader=False):
         if not items:
             return []
-        images, failures = self._materialize_batch_inputs(items)
+        # Only decode concurrently. Detection and OCR still use the ordered page loop.
+        images, failures = self._materialize_batch_inputs(items, decode_workers=10 if reader else 1)
         prepared = [(ctx, ctx.config) for ctx in failures]
         for image, config in images:
             await asyncio.sleep(0)

@@ -16,6 +16,7 @@ from .utils.retry import (
     normalize_retry_attempts,
     resolve_total_attempts,
     summarize_exception_message,
+    summarize_response_text,
 )
 
 
@@ -41,6 +42,10 @@ T = TypeVar("T")
 
 class APIRotationExhaustedError(RuntimeError):
     """Raised after all API candidates have exhausted their configured attempts."""
+
+    def __init__(self, message: str, *, candidate_errors: tuple[Exception, ...] = ()):
+        super().__init__(message)
+        self.candidate_errors = candidate_errors
 
 
 @dataclass(frozen=True)
@@ -465,7 +470,7 @@ async def run_with_api_candidates(
         retry_attempts = normalize_retry_attempts(retry_attempts, logger=logger, default=-1)
     max_total_attempts = resolve_total_attempts(retry_attempts)
 
-    last_error: Exception | None = None
+    failures: list[tuple[APIEndpoint, Exception]] = []
     for candidate_index, endpoint in enumerate(candidates, start=1):
         # Another request can put this endpoint on cooldown after the list was built.
         if is_endpoint_unavailable(endpoint):
@@ -479,7 +484,6 @@ async def run_with_api_candidates(
                 record_api_success(endpoint)
                 return result
             except Exception as exc:
-                last_error = exc
                 can_retry_same_candidate = (
                     not is_permanent_api_unavailable_error(exc)
                     and not (len(endpoints) > 1 and is_rate_limit_cooldown_error(exc))
@@ -502,12 +506,9 @@ async def run_with_api_candidates(
                     continue
 
                 record_api_failure(endpoint, exc)
-
+                failures.append((endpoint, exc))
                 if candidate_index >= len(candidates):
-                    raise APIRotationExhaustedError(
-                        f"{provider_name} {operation_name} failed after exhausting "
-                        f"{len(candidates)} API candidate(s): {summarize_exception_message(exc)}"
-                    ) from exc
+                    break
 
                 attempts_text = (
                     "unlimited attempts"
@@ -521,9 +522,16 @@ async def run_with_api_candidates(
                 )
                 break
 
-    if last_error is not None:
+    if failures:
+        details = []
+        for endpoint, error in failures:
+            summary = summarize_exception_message(error)
+            if endpoint.api_key:
+                summary = summary.replace(endpoint.api_key, "[redacted]")
+            details.append(f"{endpoint.label}: {summarize_response_text(summary, limit=240)}")
         raise APIRotationExhaustedError(
-            f"{provider_name} {operation_name} failed after exhausting API candidates: "
-            f"{summarize_exception_message(last_error)}"
-        ) from last_error
+            f"{provider_name} {operation_name} failed after exhausting {len(failures)} API candidate(s): "
+            + " | ".join(details),
+            candidate_errors=tuple(error for _, error in failures),
+        ) from failures[-1][1]
     raise APIRotationExhaustedError(f"{provider_name} {operation_name} failed without an error.")

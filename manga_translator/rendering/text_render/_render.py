@@ -285,6 +285,17 @@ def _document_max_blur_pad(document: RichTextDocument, font_size: int) -> int:
     return int(math.ceil(max(0.0, max_blur) * max(float(font_size), 1.0) * 3.0))
 
 
+def _fits_render_frame(geometry, fit_shape, padding):
+    if fit_shape is None:
+        return True
+    height, width = fit_shape
+    paint_h, paint_w = geometry["paint_height"], geometry["paint_width"]
+    # The measured frame includes whitespace and effects. Give the fit trial
+    # room to trim transparent pixels, but reject oversized buffers before paint.
+    return (paint_h <= 2 * height and paint_w <= 2 * width
+            and padding <= max(height, width) + 16)
+
+
 def _render_rich_text_horizontal(
     font_size: int,
     text: str,
@@ -300,6 +311,7 @@ def _render_rich_text_horizontal(
     letter_spacing: float = 1.0,
     profile_stats: dict | None = None,
     paint_part: str | None = None,
+    fit_shape: tuple[int, int] | None = None,
 ):
     document = ensure_rich_text_document(text)
     stroke_ratio = _resolve_stroke_ratio(config, stroke_width)
@@ -326,6 +338,8 @@ def _render_rich_text_horizontal(
     )
 
     padding = int(max(max_font_size * 2.0, 16))
+    if not _fits_render_frame(geometry, fit_shape, padding):
+        return None
     canvas_w = geometry["paint_width"] + padding * 2
     canvas_h = geometry["paint_height"] + padding * 2
     canvas = np.zeros((max(canvas_h, 1), max(canvas_w, 1), 4), dtype=np.uint8)
@@ -578,6 +592,7 @@ def _render_rich_text_vertical(
     letter_spacing: float = 1.0,
     profile_stats: dict | None = None,
     paint_part: str | None = None,
+    fit_shape: tuple[int, int] | None = None,
 ):
     document = ensure_rich_text_document(text)
     stroke_ratio = _resolve_stroke_ratio(config, stroke_width)
@@ -599,6 +614,8 @@ def _render_rich_text_vertical(
     )
     body_height = geometry["body_height"]
     padding = int(max(font_size * 2.0, 16))
+    if not _fits_render_frame(geometry, fit_shape, padding):
+        return None
     canvas = np.zeros(
         (
             int(max(geometry["paint_height"], 1)) + padding * 2,
@@ -1093,6 +1110,7 @@ def put_text_horizontal(
     letter_spacing: float = 1.0,
     profile_stats: dict | None = None,
     paint_part: str | None = None,
+    fit_shape: tuple[int, int] | None = None,
 ):
     _ = (width, height, lang, hyphenate, region_count)
     document = _coerce_render_document(text)
@@ -1113,6 +1131,7 @@ def put_text_horizontal(
         letter_spacing,
         profile_stats,
         paint_part,
+        fit_shape,
     )
 
 
@@ -1130,6 +1149,7 @@ def put_text_vertical(
     letter_spacing: float = 1.0,
     profile_stats: dict | None = None,
     paint_part: str | None = None,
+    fit_shape: tuple[int, int] | None = None,
 ):
     _ = (h, region_count)
     document = _coerce_render_document(text)
@@ -1148,6 +1168,7 @@ def put_text_vertical(
         letter_spacing,
         profile_stats,
         paint_part,
+        fit_shape,
     )
 
 

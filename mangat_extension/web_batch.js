@@ -288,10 +288,11 @@ const MTWebBatch = (() => {
       const result = await MTReader.inspect(tabId, target, page);
       if (!result?.data) {
         if (!result) throw new Error('Tab đã chuyển chương trong lúc tải ảnh.');
-        const error = readerError(result.error || 'Ảnh trong chương đã thay đổi.');
         const pattern = page.url && MTReader.hostPattern(page.url);
-        if (required.includes(pattern)) error.imagePermission = pattern;
-        throw error;
+        if (required.includes(pattern)) {
+          throw Object.assign(new Error('Cần cấp quyền đọc máy chủ ảnh.'), {imagePermission: pattern});
+        }
+        throw readerError(result.error || 'Ảnh trong chương đã thay đổi.');
       }
       return result.data;
     };
@@ -311,6 +312,7 @@ const MTWebBatch = (() => {
     const release = target.viewer && MTReader.describe(entry.url);
     const source = entry.guidePages ? target.url : release?.release ? release.source : target.source;
     await withLibraryRetry(() => MTTab.sendImages({...target, ...snapshot, source, seriesSource,
+      captureId: progress.captureId,
       ...(target.viewer && {cover: null}),
       backgroundCapture: true, batchCapture: batch.download ?? batch.tabId === undefined}, {
       title: (target.archive && snapshot.title) || seriesTitle || (snapshot.assistedTitle && snapshot.title) || batch.title || snapshot.title,
@@ -359,24 +361,18 @@ const MTWebBatch = (() => {
     if (!expected || !await chrome.permissions.contains({origins: [MTReader.hostPattern(url)]})) return null;
     const tab = await chrome.tabs.create({active: false, url});
     const deadline = Date.now() + 12000;
-    let visited = url;
     try {
       do {
         await MT.sleep(400);
         const current = await chrome.tabs.get(tab.id);
         if (current.pendingUrl || current.status !== 'complete') continue;
-        visited = current.url;
         if (!sameChapter(current.url, url)) return null;
         const result = await inspect(tab.id, MTReader.describe(current.url, current.title));
         if (result) return result;
       } while (Date.now() < deadline);
       return null;
     } finally {
-      const current = await chrome.tabs.get(tab.id).catch(() => null);
-      const address = current?.pendingUrl || current?.url;
-      if (current && !current.active && (address === visited || isOwnedUrl(address, url))) {
-        await chrome.tabs.remove(tab.id).catch(() => {});
-      }
+      await closeTab({tabId: tab.id});
     }
   }
 
@@ -422,8 +418,9 @@ const MTWebBatch = (() => {
     const saved = (await chrome.storage.session.get(TAB))[TAB];
     if (saved?.batchId === batch.id) {
       const tab = await chrome.tabs.get(saved.tabId).catch(() => null);
-      if (tab && !tab.active && isOwnedUrl(tab.pendingUrl || tab.url, saved.url)) return saved;
+      if (tab && isOwnedUrl(tab.pendingUrl || tab.url, saved.url)) return saved;
     }
+    await closeTab(saved, TAB);
     const tab = await chrome.tabs.create({active: false, url: 'about:blank'});
     const owned = {batchId: batch.id, tabId: tab.id};
     await chrome.storage.session.set({[TAB]: owned});
@@ -434,17 +431,18 @@ const MTWebBatch = (() => {
 
   async function closeTab(owned, key) {
     if (!owned) return;
-    const tab = await chrome.tabs.get(owned.tabId).catch(() => null);
-    if (tab && isOwnedUrl(tab.pendingUrl || tab.url, owned.url)) {
-      if (tab.active && owned.previousTabId !== undefined) {
+    // Only callers that created a temporary tab supply its ID. A redirect still belongs to that tab.
+    if (owned.previousTabId !== undefined) {
+      const tab = await chrome.tabs.get(owned.tabId).catch(() => null);
+      if (tab?.active) {
         const previous = await chrome.tabs.get(owned.previousTabId).catch(() => null);
-        if (previous?.windowId === tab.windowId) {
+        if (previous && previous.windowId === tab.windowId) {
           await chrome.tabs.update(previous.id, {active: true}).catch(() => {});
         }
       }
-      await chrome.tabs.remove(owned.tabId).catch(() => {});
     }
-    await chrome.storage.session.remove(key);
+    await chrome.tabs.remove(owned.tabId).catch(() => {});
+    if (key) await chrome.storage.session.remove(key);
   }
 
   async function readOwnedChapter(batch, entry, owned, key) {
@@ -481,6 +479,8 @@ const MTWebBatch = (() => {
     const batch = await read();
     if (batch?.state !== 'running') return;
     let owned;
+    const orderedManhwaBuddy = batch.tabId === undefined && batch.origin === 'https://manhwabuddy.com';
+    let blockedByChapter = false;
     try {
       await closeTab((await chrome.storage.session.get(FOREGROUND))[FOREGROUND], FOREGROUND);
       await chrome.alarms.create(ALARM, {periodInMinutes: 1});
@@ -492,10 +492,20 @@ const MTWebBatch = (() => {
       });
       delete batch.problem;
       for (const entry of batch.chapters) {
+        if (orderedManhwaBuddy && entry.state === 'failed') {
+          blockedByChapter = true;
+          break;
+        }
         if (entry.state !== 'pending') continue;
         if ((await chrome.storage.local.get(PAUSE))[PAUSE] === batch.id) break;
-        progress = {batchId: batch.id, chapter: entry.text};
+        const captureId = crypto.randomUUID();
+        progress = {batchId: batch.id, chapter: entry.text, captureId};
         try {
+          // The card can appear while the reader is still discovering its pages.
+          // An older native host can still accept the actual capture.
+          const target = MTReader.describe(entry.url);
+          await MT.sendNative({kind: 'browser-capture-start', captureId, mode: 'rendered',
+            source: target.source, seriesSource: batch.seriesSource, chapter: entry.number}).catch(() => {});
           if (batch.tabId !== undefined) {
             await readChapter(batch, entry, batch.tabId);
           } else {
@@ -504,8 +514,10 @@ const MTWebBatch = (() => {
           }
           entry.state = 'done';
         } catch (error) {
+          await MT.sendNative({kind: 'browser-capture-stop', captureId}).catch(() => {});
           entry.state = 'failed';
           entry.error = errorText(error);
+          entry.imagePage = error.imagePage;
           entry.imagePermission = error.imagePermission;
           if (entry.guidePages && entry.error.includes('(HTTP 429)')) {
             batch.problem = entry.error;
@@ -513,9 +525,14 @@ const MTWebBatch = (() => {
           }
         }
         await save(batch);
+        if (orderedManhwaBuddy && entry.state === 'failed') {
+          blockedByChapter = true;
+          break;
+        }
         await MT.sleep(600);
       }
-      batch.state = batch.chapters.some(entry => entry.state === 'pending') ? 'paused' : 'done';
+      if (blockedByChapter) batch.problem = 'Đã dừng ở chương lỗi đầu tiên. Tải phần còn lại để thử lại từ chương đó.';
+      batch.state = blockedByChapter || batch.chapters.some(entry => entry.state === 'pending') ? 'paused' : 'done';
     } catch (error) {
       batch.state = 'paused';
       batch.problem = errorText(error);
@@ -543,7 +560,7 @@ const MTWebBatch = (() => {
     return {title: batch.title, origin: batch.origin, state: batch.state, problem: batch.problem,
       counts, total: batch.chapters.length, origins,
       unverified: batch.chapters.filter(row => row.state === 'done' && row.unverifiedTotal).length,
-      failures: failed.slice(0, 5).map(row => ({chapter: row.text, error: row.error})),
+      failures: failed.slice(0, 5).map(row => ({chapter: row.text, number: row.number, page: row.imagePage, error: row.error})),
       progress: progress?.batchId === batch.id ? progress : null,
       pausing: (await chrome.storage.local.get(PAUSE))[PAUSE] === batch.id && batch.state === 'running'};
   }
@@ -582,6 +599,7 @@ const MTWebBatch = (() => {
           if (row.state === 'done') continue;
           row.state = 'pending';
           delete row.error;
+          delete row.imagePage;
           delete row.imagePermission;
         }
         batch.state = 'running';

@@ -1,6 +1,7 @@
 import _bootstrap  # noqa: F401, I001
 
 import asyncio
+import errno
 import json
 from pathlib import Path
 from PIL import Image
@@ -183,6 +184,40 @@ def test_save_race_is_reported_as_skip_without_overwriting(tmp_path):
     assert ctx.skipped is True
     assert ctx.skip_reason == "existing_output_race"
     assert output_path.read_bytes() == b"winner"
+
+
+@pytest.mark.parametrize("existing_output", [False, True])
+def test_disk_full_does_not_publish_a_partial_page(tmp_path, monkeypatch, existing_output):
+    output_path = tmp_path / "006.png"
+    if existing_output:
+        with Image.new("RGB", (2, 2), "white") as previous:
+            previous.save(output_path)
+    previous_bytes = output_path.read_bytes() if existing_output else None
+
+    def interrupted_save(self, stream, **kwargs):
+        stream.write(b"partial image")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    translator = _translator(context_size=0)
+    save_info = {**_save_info(tmp_path), "overwrite": existing_output, "format": "png"}
+    with Image.new("RGB", (2, 2), "black") as page:
+        ctx = Context(image_name=str(tmp_path / "006.jpg"), input=page, result=page)
+        with monkeypatch.context() as patch:
+            patch.setattr(Image.Image, "save", interrupted_save)
+            assert translator._save_and_cleanup_context(ctx, save_info, _config()) is False
+
+        assert ctx.output_path is None
+        assert ctx.translation_error == "Saving failed: 006.png: No space left on device"
+        assert set(tmp_path.iterdir()) == ({output_path} if existing_output else set())
+        if existing_output:
+            assert output_path.read_bytes() == previous_bytes
+
+        ctx.result = page
+        encoded = translator._encode_reader_png(page, page)
+        assert translator._save_and_cleanup_context(ctx, save_info, _config(), encoded_png=encoded)
+        with Image.open(output_path) as result:
+            assert result.getpixel((0, 0)) == (0, 0, 0)
+        assert not list(tmp_path.glob("*.tmp"))
 
 
 @pytest.mark.parametrize(

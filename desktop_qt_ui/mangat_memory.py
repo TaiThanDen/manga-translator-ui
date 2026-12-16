@@ -74,7 +74,7 @@ def read_pages(paths, *, include_translation=False, dialogue=None):
     return result
 
 
-def saved_address_observations(paths, target):
+def saved_address_observations(paths, target, *, image_only=False):
     from manga_translator.reader_address import FIELDS, checked_note
 
     observations = {}
@@ -98,8 +98,11 @@ def saved_address_observations(paths, target):
                 continue
             if matches.get((source, translation)) != [target]:
                 continue
-            if note := checked_note(row.get("address_decision"), translation):
-                key = tuple(note[field].casefold() for field in FIELDS)
+            decision = row.get("address_decision")
+            if note := checked_note(decision, translation):
+                if image_only and decision.get("image_reviewed") is not True:
+                    continue
+                key = (page, source) if image_only else tuple(note[field].casefold() for field in FIELDS)
                 observations.setdefault(key, dict(note, page=str(page), quote=source[:200]))
     return list(observations.values())
 

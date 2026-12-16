@@ -10,6 +10,8 @@ const MTReader = (() => {
   }
 
   const numberedRoutePattern = String.raw`^(/[^/]+(?:/[^/]+)*?)/(?:([0-9]+)-)?(?:chapter|chap|chuong|episode)-([0-9]+(?:[.,-][0-9]+)?[a-z]?)/?$`;
+  const manhwaBuddyOrigin = 'https://manhwabuddy.com';
+  const manhwaBuddyImageOrigin = 'https://img03.manhwabuddy.com';
 
   const archives = {
     'https://www.meekcomic.com': ['comicpress', '/archives/', 'The Meek', '#comic img', '/comics/', '^/comic/[^/?]+/$'],
@@ -50,11 +52,12 @@ const MTReader = (() => {
       const archive = archiveFor(address);
       const route = archive ? null : numberedRoute(address.pathname);
       const seriesSource = route ? new URL(route.series, address.origin).href : '';
+      const manhwaBuddy = address.origin === manhwaBuddyOrigin && /^\/manhwa\/[^/]+$/.test(route?.series || '');
       return {
         url: address.href, source: address.origin + address.pathname + (gunnerPage || archive?.kind === 'rice' ? address.search : ''),
         name: cuu ? 'Cứu Truyện' : mangaPlus ? 'MANGA Plus' : address.hostname,
         title: typeof title === 'string' ? title.trim().slice(0, 400) : '',
-        cuu, cuuManga, archive, globalComix, release: release?.[2], viewer: viewer?.[1], gunner, gunnerPage, mangaPlus, mangadexChapter, route, seriesSource
+        cuu, cuuManga, archive, globalComix, release: release?.[2], viewer: viewer?.[1], gunner, gunnerPage, mangaPlus, mangadexChapter, route, seriesSource, manhwaBuddy
       };
     } catch { return null; }
   }
@@ -306,6 +309,10 @@ const MTReader = (() => {
       /^(?:page|trang)\s*#?\s*(\d+)(?:\s*(?:of|\/)\s*\d+)?$/i;
     const pageNumber = node => {
       const label = node.getAttribute('alt') || node.getAttribute('aria-label') || '';
+      if (target.manhwaBuddy) {
+        const match = label.match(/\sChapter\s+(\d+(?:\.\d+)?[a-z]?)\s+-\s+Page\s+([1-9]\d{0,2})$/i);
+        return match?.[1].toLowerCase() === target.route.number ? Number(match[2]) : null;
+      }
       const position = node.dataset.page || node.closest('[data-page]')?.dataset.page ||
         label.match(pageLabel)?.[1];
       return /^[1-9]\d{0,2}$/.test(position) ? Number(position) : null;
@@ -327,6 +334,9 @@ const MTReader = (() => {
       !!candidateRoot.querySelector('.webcomic-page img[alt*=", Page "]');
     const numberedReader = reader?.matches('main[class*="long-strip" i]') && reader.querySelector('[data-page]');
     const pageNodes = () => [...candidateRoot.querySelectorAll('img, canvas')].filter(node => {
+      if (target.manhwaBuddy) {
+        return !!reader && node.tagName === 'IMG' && !!pageNumber(node) && !!imageURL(node) && visible(node);
+      }
       if (target.viewer) {
         const number = pageNumber(node);
         const asset = webURL(imageURL(node));
@@ -390,6 +400,10 @@ const MTReader = (() => {
       }
       if (pepperNumbers.length || viewerNumbers.length) return advertisedTotal;
       const scope = reader || candidateRoot;
+      if (target.manhwaBuddy && reader) {
+        // Count numbered image slots even if their URLs are still missing or the images are hidden.
+        return [...reader.querySelectorAll('img[alt]')].reduce((max, image) => Math.max(max, pageNumber(image) || 0), 0);
+      }
       const slots = new Set([...scope.querySelectorAll('[data-page]')].map(node => node.dataset.page)
         .filter(value => /^[1-9]\d{0,2}$/.test(value)));
       return chapterNodes().reduce((count, node) => {
@@ -489,15 +503,17 @@ const MTReader = (() => {
         } while (!node && onChapter() && performance.now() < deadline);
       }
       const imagePosition = target.viewer && node && position(scrollArea());
-      const readURL = async address => {
+      const readURLOnce = async (address, retry) => {
         try {
           const response = await fetch(address.href, {
-            credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(20000)
+            credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(20000),
+            cache: retry ? 'reload' : 'default'
           });
           if (address.origin === location.origin && [401, 403].includes(response.status)) {
             return {error: 'Trang chưa cấp quyền đọc ảnh. Kiểm tra đăng nhập và quyền đọc chương trong tab.'};
           }
-          if (!response.ok || !response.body) return {error: 'Máy chủ ảnh trả HTTP ' + response.status + '.'};
+          if (!response.ok || !response.body) return {error: 'Máy chủ ảnh trả HTTP ' + response.status + '.',
+            retryable: response.status === 408 || response.status >= 500};
           const stream = response.body.getReader();
           const chunks = [];
           let total = 0;
@@ -513,8 +529,17 @@ const MTReader = (() => {
             await stream.cancel().catch(() => {});
           }
           return {blob: new Blob(chunks)};
-        } catch {
+        } catch (error) {
+          if (error.name === 'TimeoutError') return {error: 'Hết thời gian tải ảnh.', retryable: true};
           return {error: 'Trình duyệt không đọc được ảnh này từ trang.'};
+        }
+      };
+      const readURL = async address => {
+        for (let attempt = 0; ; attempt++) {
+          const result = await readURLOnce(address, attempt > 0);
+          if (!result.retryable || attempt >= 2 || !onChapter()) return result;
+          await pause(500 * (attempt + 1));
+          if (!onChapter()) return result;
         }
       };
       const exportPage = async () => {
@@ -1021,6 +1046,7 @@ const MTReader = (() => {
     if (origin === 'https://globalcomix.com') {
       origins.push('https://reader-cdn.globalcomix.com/*', 'https://img.globalcomix.com/*');
     }
+    if (origin === manhwaBuddyOrigin) origins.push(hostPattern(manhwaBuddyImageOrigin));
     return origins;
   }
 

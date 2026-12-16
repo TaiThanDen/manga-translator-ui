@@ -463,9 +463,18 @@ RECENT_ADDRESS_TASK = (
 )
 
 
-def recent_address_observations(result, dialogue, pages):
+def address_quote_match(dialogue, page, quote):
     from .mangat_memory import normalize
 
+    excerpt = normalize(quote.replace("[BR]", " "))
+    if not excerpt:
+        return None
+    lines = [(normalize(source), translation) for source, translation in dialogue.get(page, ())]
+    matches = [line for line in lines if line[0] == excerpt] or [line for line in lines if excerpt in line[0]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def recent_address_observations(result, dialogue, pages, image_reviewed=()):
     observations = result.get("address_observations")
     if not isinstance(observations, list):
         return
@@ -475,14 +484,10 @@ def recent_address_observations(result, dialogue, pages):
         page, quote = raw.get("page"), raw.get("quote")
         if type(page) is not int or page not in pages or not isinstance(quote, str):
             continue
-        excerpt = normalize(quote)
-        if not excerpt or len(quote) > 200:
+        if len(quote) > 200:
             continue
-        page_dialogue = [(normalize(source), translation) for source, translation in dialogue.get(page, ())]
-        matches = [translation for source, translation in page_dialogue if source == excerpt]
-        if not matches:
-            matches = [translation for source, translation in page_dialogue if excerpt in source]
-        if len(matches) == 1 and (note := checked_note(raw, matches[0])):
+        match = address_quote_match(dialogue, page, quote)
+        if match and (page, match[0]) not in image_reviewed and (note := checked_note(raw, match[1])):
             yield dict(note, page=str(page), quote=quote.strip())
 
 
@@ -515,6 +520,14 @@ async def _publish_chapter(chapter, language, paths, revision, ask, provider, co
     translator = None
     summaries, found = [], []
     observations = {}
+    image_reviewed = set()
+    if language == "VIN":
+        for observation in saved_address_observations(paths, language, image_only=True):
+            page = int(observation["page"])
+            if match := address_quote_match(dialogue, page, observation["quote"]):
+                image_reviewed.add((page, match[0]))
+                key = tuple(observation[field].casefold() for field in FIELDS)
+                observations.setdefault(key, observation)
     instruction = CHAPTER_MEMORY_TASK + (RECENT_ADDRESS_TASK if language == "VIN" else "")
     try:
         if provider and ask is None:
@@ -545,9 +558,17 @@ async def _publish_chapter(chapter, language, paths, revision, ask, provider, co
             summaries.append(summary.strip()[:1100])
             verifiable = {page: source_pages[page] for page in batch if page in source_pages}
             notes = parse_notes(json.dumps(result), verifiable, True)
-            found.extend((model, note) for note in notes if note[0] != "short")
+            for note in notes:
+                kind, _, _, page, quote = note
+                if kind == "short":
+                    continue
+                if kind == "address" and image_reviewed:
+                    match = address_quote_match(dialogue, page, quote)
+                    if match and (page, match[0]) in image_reviewed:
+                        continue
+                found.append((model, note))
             if language == "VIN":
-                for observation in recent_address_observations(result, dialogue, batch):
+                for observation in recent_address_observations(result, dialogue, batch, image_reviewed):
                     key = tuple(observation[field].casefold() for field in FIELDS)
                     observations.setdefault(key, observation)
     finally:

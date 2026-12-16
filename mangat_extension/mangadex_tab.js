@@ -238,10 +238,10 @@ const MTTab = (() => {
     }
   }
 
-  async function fetchArchiveImage(page, siteOrigin) {
+  async function fetchImageWithRetry(page, siteOrigin, timeout) {
     for (let attempt = 0; ; attempt++) {
       try {
-        const response = await fetchRemoteImage(page, siteOrigin, 60000, attempt ? 'reload' : 'force-cache');
+        const response = await fetchRemoteImage(page, siteOrigin, timeout, attempt ? 'reload' : 'force-cache');
         const chunks = [];
         for await (const chunk of imageChunks(response)) chunks.push(chunk);
         // A disconnected source cannot leave a partial image in the native stream.
@@ -249,7 +249,10 @@ const MTTab = (() => {
       } catch (error) {
         const transient = ['TypeError', 'TimeoutError', 'NetworkError', 'AbortError'].includes(error.name) ||
           error.status === 408 || error.status >= 500;
-        if (!transient || attempt >= 2) throw error;
+        if (!transient || attempt >= 2) {
+          if (error.name === 'TimeoutError') throw new Error('Hết thời gian tải ảnh.', {cause: error});
+          throw error;
+        }
         await MT.sleep(500 * (attempt + 1));
       }
     }
@@ -261,6 +264,26 @@ const MTTab = (() => {
         const chunk = value.subarray(offset, offset + CHUNK);
         await send({kind: 'chunk', data: btoa(String.fromCharCode(...chunk))});
       }
+    }
+  }
+
+  async function acquireImage(page, siteOrigin, readImage, useRemote, strictRemote) {
+    let remoteError;
+    if (useRemote) {
+      try {
+        const response = await fetchImageWithRetry(page, siteOrigin, strictRemote ? 60000 : 25000);
+        return {response};
+      } catch (error) {
+        if (!readImage || strictRemote) throw error;
+        remoteError = error;
+      }
+    }
+    try {
+      return {data: await readImage(page)};
+    } catch (error) {
+      // Keep the original HTTP failure or timeout when the tab fallback fails as well.
+      if (remoteError) error.message = remoteError.message;
+      throw error;
     }
   }
 
@@ -353,23 +376,22 @@ const MTTab = (() => {
         backgroundCapture: snapshot.backgroundCapture} : {id: snapshot.id};
       await send({
         ...capture, kind: 'browser-capture', count: snapshot.pages.length,
+        captureId: snapshot.captureId,
         title: info?.title || snapshot.title, chapter: info?.chapter || snapshot.chapter,
         language: info?.lang || snapshot.lang, group: info?.group || snapshot.group
       });
       for (const [index, page] of snapshot.pages.entries()) {
         onProgress(index + 1, snapshot.pages.length);
-        let response;
-        if (!readImage) response = await fetchRemoteImage(page);
-        else if ((snapshot.archive || snapshot.guideRule) && page.url && remoteOrigins.has(new URL(page.url).origin)) {
-          response = await fetchArchiveImage(page, new URL(snapshot.source).origin);
-        } else if (page.url && remoteOrigins.has(new URL(page.url).origin)) {
-          // Try the tab if the CDN refuses a request made from the popup's origin.
-          response = await fetchRemoteImage(page, new URL(snapshot.source).origin).catch(() => null);
-        }
+        const useRemote = !readImage || page.url && remoteOrigins.has(new URL(page.url).origin);
+        const siteOrigin = readImage && useRemote ? new URL(snapshot.source).origin : undefined;
+        const {response, data} = await acquireImage(page, siteOrigin, readImage, useRemote,
+          snapshot.archive || snapshot.guideRule).catch(error => {
+          error.imagePage = page.number || page.page || index + 1;
+          throw error;
+        });
         if (response) {
           await sendRemoteImage(response, send);
         } else {
-          const data = await readImage(page);
           const encodedChunk = CHUNK * 4 / 3;
           for (let offset = 0; offset < data.length; offset += encodedChunk) {
             await send({kind: 'chunk', data: data.slice(offset, offset + encodedChunk)});

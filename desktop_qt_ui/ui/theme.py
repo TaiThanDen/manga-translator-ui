@@ -108,10 +108,6 @@ class _ButtonMetrics(QObject):
             not isinstance(button, QToolButton) or button.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly
         )
         height = ACTION_BUTTON_HEIGHT if labeled else _ICON_BUTTON_SIZE
-        if labeled:
-            font = button.font()
-            font.setWeight(max(font.weight(), QFont.Weight.DemiBold))
-            button.setFont(font)
         if button.maximumHeight() < height and not labeled:
             return
         if button.minimumHeight() < height <= button.maximumHeight():
@@ -255,19 +251,21 @@ def apply_application_theme(theme: str, app: QApplication | None = None) -> None
 
 
 def apply_charcoal_workspace(page: QWidget) -> None:
-    """Use the catalog's charcoal beneath Fluent's translucent surfaces."""
+    """Keep the workspace canvas in sync with Fluent, independently of the system palette."""
     from qfluentwidgets import CardWidget, isDarkTheme
 
     from ui.mangat_reader_controls import DARK_READER_BACKGROUND
 
     dark = isDarkTheme()
+    canvas = DARK_READER_BACKGROUND if dark else "#f3f6fa"
     page.setProperty("mangatCharcoalWorkspace", True)
     page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
     page.setStyleSheet(f"""
         QWidget[mangatCharcoalWorkspace="true"], QWidget#qt_scrollarea_viewport {{
-            background-color: {DARK_READER_BACKGROUND};
+            background-color: {canvas};
         }}
+    """ + (f"""
         CardWidget {{ background-color: {DARK_READER_BACKGROUND}; border-radius: 5px; }}
-    """ if dark else "")
+    """ if dark else ""))
     for card in page.findChildren(CardWidget):
         card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, dark)

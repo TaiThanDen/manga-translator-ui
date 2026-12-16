@@ -60,6 +60,26 @@ def _image(rgb):
 FALLBACK_WAVE_SECONDS = 0.75
 
 
+def place_region_actions(actions, viewport, available, target):
+    if not available.intersects(target):
+        actions.hide()
+        return
+    if actions.parentWidget() is not viewport:
+        actions.setParent(viewport)
+    actions.adjustSize()
+    width, height = actions.width(), actions.height()
+    if width > available.width() or height > available.height():
+        actions.hide()
+        return
+    x = max(available.left(), min(target.center().x() - width // 2, available.right() - width + 1))
+    y = target.bottom() + 8
+    if y + height > available.bottom() + 1:
+        y = max(available.top(), target.top() - height - 7)
+    actions.move(x, y)
+    actions.show()
+    actions.raise_()
+
+
 class LetteringOverlay(QWidget):
     def __init__(self, viewport, page):
         super().__init__(viewport)
@@ -419,24 +439,7 @@ class LetteringReview(QObject):
         viewport = overlay.parentWidget()
         available = viewport.rect().adjusted(8, 8, -8, -12)
         self.limit_actions(viewport, available)
-        target = overlay.target(overlay.active.bounds).toAlignedRect()
-        if not available.intersects(target):
-            self.actions.hide()
-            return
-        if self.actions.parentWidget() is not viewport:
-            self.actions.setParent(viewport)
-        self.actions.adjustSize()
-        width, height = self.actions.width(), self.actions.height()
-        if width > available.width() or height > available.height():
-            self.actions.hide()
-            return
-        x = max(available.left(), min(target.center().x() - width // 2, available.right() - width + 1))
-        y = target.bottom() + 8
-        if y + height > available.bottom() + 1:
-            y = max(available.top(), target.top() - height - 7)
-        self.actions.move(x, y)
-        self.actions.show()
-        self.actions.raise_()
+        place_region_actions(self.actions, viewport, available, overlay.target(overlay.active.bounds).toAlignedRect())
 
     def limit_actions(self, viewport, available):
         pass
